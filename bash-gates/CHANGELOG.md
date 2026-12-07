@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.2.3](https://github.com/nekottyo-orgs/agent-tools/compare/bash-gates/v0.2.2...bash-gates/v0.2.3) - 2026-12-07
+
+### Changes
+- fix(bash-gates): 独立プロセスグループ kill・reap/kill 同期・一時領域 Drop 削除 (BG-4) by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/106
+
 ## [v0.2.2](https://github.com/nekottyo/agent-tools/compare/bash-gates/v0.2.1...bash-gates/v0.2.2) - 2026-11-18
 
 ### Changes

@@ -7,4 +7,5 @@ license = "MIT"
 
 [dependencies]
 fancy-regex = "0.20.2"
+serde = "1"
 serde_json = "1"

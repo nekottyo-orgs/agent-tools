@@ -59,6 +59,9 @@ if command -v lean >/dev/null 2>&1; then
   (cd "$lean_tmp" && LEAN_PATH="$lean_tmp" lean --run "$LEAN_DIR/Vectors.lean" >/dev/null 2>&1)
   cmp -s "$lean_tmp/bash-gates/lean/vectors.txt" "$LEAN_DIR/vectors.txt"
   assert_eq 0 "$?" "lean. モデルから作り直した表が vectors.txt と一致"
+  lifecycle_out="$(lean "$LEAN_DIR/ChildLifecycle.lean" 2>&1)"
+  assert_eq 0 "$?" "lean. ChildLifecycle の証明が通る"
+  assert_eq '' "$(printf '%s\n' "$lifecycle_out" | grep -E ':[0-9]+:[0-9]+: (warning|error)|sorryAx|ofReduceBool')" "lean. ChildLifecycle に warning と sorry と native_decide が無い"
   rm -rf "$lean_tmp"
 else
   echo "lean が無いので Lean の証明検査を skip"
@@ -84,7 +87,17 @@ BIN="$TOOL_ROOT/../target/release/bash-gates"
 assert_eq 0 "$?" "0. cargo test (Lean のモデルとの突き合わせ) が通る"
 
 TMP_ROOT="$(mktemp -d)"
-trap 'rm -rf "$TMP_ROOT"' EXIT
+cleanup() {
+  for pf in "$CTL"/*.grandchild_pid "$CTL"/*.moved_pid; do
+    [ -f "$pf" ] || continue
+    gpid="$(cat "$pf" 2>/dev/null || true)"
+    if [ -n "$gpid" ] && ps -p "$gpid" -o args= 2>/dev/null | grep -qE 'sleep|python3'; then
+      kill -KILL "$gpid" 2>/dev/null || true
+    fi
+  done
+  rm -rf "$TMP_ROOT"
+}
+trap cleanup EXIT
 CHILD_DIR="$TMP_ROOT/children"
 CTL="$TMP_ROOT/ctl"
 MANIFEST="$TMP_ROOT/manifest.json"
@@ -97,6 +110,36 @@ cat >"$TMP_ROOT/fake.sh" <<'FAKE'
 n="$(basename "$0" .sh)"
 cat >/dev/null
 touch "$FAKE_CTL/$n.ran"
+if [ -f "$FAKE_CTL/$n.move_pgid_sleep" ]; then
+  exec python3 -c '
+import os, sys, time
+os.setpgid(0, os.getpgid(os.getppid()))
+with open(sys.argv[1], "w") as f:
+    f.write(str(os.getpid()))
+time.sleep(float(sys.argv[2]))
+' "$FAKE_CTL/$n.moved_pid" "$(cat "$FAKE_CTL/$n.move_pgid_sleep")"
+fi
+if [ -f "$FAKE_CTL/$n.split_pgid_sleep" ]; then
+  exec python3 -c '
+import os, sys, time
+child_pid = os.getpid()
+gc = os.fork()
+if gc == 0:
+    os.execvp("sleep", ["sleep", sys.argv[3]])
+os.setpgid(0, os.getpgid(os.getppid()))
+for path, pid in ((sys.argv[1], child_pid), (sys.argv[2], gc)):
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        f.write(f"{pid}\n")
+    os.replace(tmp, path)
+time.sleep(float(sys.argv[3]))
+' "$FAKE_CTL/$n.moved_pid" "$FAKE_CTL/$n.grandchild_pid" "$(cat "$FAKE_CTL/$n.split_pgid_sleep")"
+fi
+if [ -f "$FAKE_CTL/$n.grandchild_sleep" ]; then
+  sleep "$(cat "$FAKE_CTL/$n.grandchild_sleep")" &
+  echo $! >"$FAKE_CTL/$n.grandchild_pid"
+  wait
+fi
 [ -f "$FAKE_CTL/$n.sleep" ] && sleep "$(cat "$FAKE_CTL/$n.sleep")"
 [ -f "$FAKE_CTL/$n.err" ] && cat "$FAKE_CTL/$n.err" >&2
 [ -f "$FAKE_CTL/$n.out" ] && cat "$FAKE_CTL/$n.out"
@@ -236,6 +279,113 @@ assert_empty "$out" "7. timeout した子は素通り"
 assert_eq 1 "$([ "$SECONDS" -lt 5 ] && echo 1 || echo 0)" "7. 全体が 5 秒未満で返る (${SECONDS} 秒)"
 assert_eq 0 "$RC" "7. 終了コードは 0"
 
+# 7b. timeout した子の孫プロセス (background sleep) がプロセスグループ kill で確実に消える
+grandchild_alive() { # $1=pid $2=期待する sleep 引数
+  ps -p "$1" -o args= 2>/dev/null | grep -q "sleep $2"
+}
+wait_grandchild_gone() { # $1=pid $2=期待する sleep 引数。消えれば 0、残れば 1
+  local tries=0
+  while [ "$tries" -lt 20 ] && grandchild_alive "$1" "$2"; do
+    sleep 0.05
+    tries=$((tries + 1))
+  done
+  if grandchild_alive "$1" "$2"; then
+    kill -KILL "$1" 2>/dev/null || true
+    return 1
+  fi
+  return 0
+}
+reset; echo 37 >"$CTL/slow.grandchild_sleep"; decision slow deny "遅い孫"
+SECONDS=0
+runo 'slowcmd'
+gpid="$(cat "$CTL/slow.grandchild_pid" 2>/dev/null || true)"
+assert_eq 1 "$([ -n "$gpid" ] && echo 1 || echo 0)" "7b. 孫プロセスが起動した (pid=${gpid:-none})"
+assert_empty "$out" "7b. 孫待ちで timeout した子は素通り"
+assert_eq 1 "$([ "$SECONDS" -lt 5 ] && echo 1 || echo 0)" "7b. 全体が 5 秒未満で返る (${SECONDS} 秒)"
+assert_eq 0 "$RC" "7b. 終了コードは 0"
+wait_grandchild_gone "$gpid" 37
+assert_eq 0 "$?" "7b. timeout 後に孫プロセス (sleep 37) が残っていない"
+
+# 7c. 複数の子が並列のとき、timeout した 1 本のグループだけが終了し、他の生存中/完了済みの子の結果が残る
+reset
+echo 0.1 >"$CTL/a.sleep"
+echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"正常子の確認A","additionalContext":"完了済み文脈A"}}' >"$CTL/a.out"
+echo 1.5 >"$CTL/b.sleep"; decision b deny "遅れて完了B"
+echo 38 >"$CTL/slow.grandchild_sleep"; decision slow deny "遅い孫"
+SECONDS=0
+run_raw '{broken' >"$TMP_ROOT/stdout"
+out="$(cat "$TMP_ROOT/stdout")"
+gpid_par="$(cat "$CTL/slow.grandchild_pid" 2>/dev/null || true)"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "7c. 並列で一部が timeout しても正常な子の判定が残る"
+assert_eq "遅れて完了B" "$(reason "$out")" "7c. timeout 時に生存していた子 b の結果も巻き込まれず残る"
+assert_eq "完了済み文脈A" "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$out")" "7c. timeout 前に完了した子 a の additionalContext も残る"
+assert_eq 1 "$([ "$SECONDS" -lt 5 ] && echo 1 || echo 0)" "7c. 全体が 5 秒未満で返る (${SECONDS} 秒)"
+assert_eq 0 "$RC" "7c. 終了コードは 0"
+assert_eq 1 "$([ -n "$gpid_par" ] && echo 1 || echo 0)" "7c. 並列実行でも孫プロセスが起動した (pid=${gpid_par:-none})"
+wait_grandchild_gone "$gpid_par" 38
+assert_eq 0 "$?" "7c. timeout した子の孫プロセス (sleep 38) だけ終了し残らない"
+
+# 7e. 別プロセスグループへ移動した偽子でも timeout 後に kill(pid) フォールバックで終了しハングしない
+if command -v python3 >/dev/null 2>&1; then
+  moved_alive() { ps -p "$1" -o args= 2>/dev/null | grep -q 'python3'; }
+  wait_moved_gone() {
+    local tries=0
+    while [ "$tries" -lt 20 ] && moved_alive "$1"; do
+      sleep 0.05
+      tries=$((tries + 1))
+    done
+    if moved_alive "$1"; then
+      kill -KILL "$1" 2>/dev/null || true
+      return 1
+    fi
+    return 0
+  }
+  reset; echo 41 >"$CTL/slow.move_pgid_sleep"; decision slow deny "別グループ移動"
+  SECONDS=0
+  runo 'slowcmd'
+  mpid="$(cat "$CTL/slow.moved_pid" 2>/dev/null || true)"
+  assert_eq 1 "$([ -n "$mpid" ] && echo 1 || echo 0)" "7e. 別グループへ移動した偽子が起動した (pid=${mpid:-none})"
+  assert_empty "$out" "7e. 別グループ移動後に timeout した子は素通り"
+  assert_eq 1 "$([ "$SECONDS" -lt 5 ] && echo 1 || echo 0)" "7e. 別グループ移動子でもハングせず 5 秒未満で返る (${SECONDS} 秒)"
+  assert_eq 0 "$RC" "7e. 終了コードは 0"
+  wait_moved_gone "$mpid"
+  assert_eq 0 "$?" "7e. timeout 後に別グループへ移動した偽子が残っていない"
+
+  # 7f. 孫を旧 PGID に残したまま子本体だけが別 PGID へ移動した場合でも、timeout 後に子本体も孫も残らない
+  reset; echo 43 >"$CTL/slow.split_pgid_sleep"; decision slow deny "孫を残して別グループ移動"
+  SECONDS=0
+  runo 'slowcmd'
+  mpid="$(cat "$CTL/slow.moved_pid" 2>/dev/null || true)"
+  gpid="$(cat "$CTL/slow.grandchild_pid" 2>/dev/null || true)"
+  assert_eq 1 "$([ -n "$mpid" ] && echo 1 || echo 0)" "7f. 孫を残して別グループ移動した偽子が起動した (pid=${mpid:-none})"
+  assert_eq 1 "$([ -n "$gpid" ] && echo 1 || echo 0)" "7f. 旧 PGID に残る孫プロセスが起動した (pid=${gpid:-none})"
+  assert_empty "$out" "7f. 孫を残して別グループ移動後に timeout した子は素通り"
+  assert_eq 1 "$([ "$SECONDS" -lt 5 ] && echo 1 || echo 0)" "7f. ハングせず 5 秒未満で返る (${SECONDS} 秒)"
+  assert_eq 0 "$RC" "7f. 終了コードは 0"
+  wait_moved_gone "$mpid"
+  assert_eq 0 "$?" "7f. timeout 後に別グループへ移動した子本体が残っていない"
+  wait_grandchild_gone "$gpid" 43
+  assert_eq 0 "$?" "7f. timeout 後に旧 PGID の孫プロセス (sleep 43) も残っていない"
+fi
+
+# 7d. 境界値: timeout (1 秒) 直前に終わる子は素通りにならず判定が採用される
+reset; echo 0.2 >"$CTL/slow.sleep"; decision slow deny "間に合った"
+runo 'slowcmd'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "7d. timeout 前に終わった子は結果が採用される"
+assert_eq "間に合った" "$(reason "$out")" "7d. timeout 前に終わった子の理由が残る"
+
+# 8. 通常終了・timeout 後に TMPDIR に bash-gates.* の一時ディレクトリが残らない
+ISOLATED_TMP="$TMP_ROOT/isolated-tmp"
+mkdir -p "$ISOLATED_TMP"
+reset; decision a deny "理由A"
+TMPDIR="$ISOLATED_TMP" run 'git status' >/dev/null
+assert_eq "" "$(find "$ISOLATED_TMP" -mindepth 1 -maxdepth 1 -name 'bash-gates.*')" "8. 通常終了後に一時ディレクトリが残らない"
+reset; echo 39 >"$CTL/slow.grandchild_sleep"
+TMPDIR="$ISOLATED_TMP" run 'slowcmd' >/dev/null
+gpid_tmp="$(cat "$CTL/slow.grandchild_pid" 2>/dev/null || true)"
+[ -n "$gpid_tmp" ] && wait_grandchild_gone "$gpid_tmp" 39 || true
+assert_eq "" "$(find "$ISOLATED_TMP" -mindepth 1 -maxdepth 1 -name 'bash-gates.*')" "8. timeout 終了後に一時ディレクトリが残らない"
+
 # 9. バイナリが source より新しくなければ、stdin を読まずに退避側へ exec する。FRESH があれば比べない
 ST="$TMP_ROOT/stale"
 mkdir -p "$ST/bash-gates/src"
@@ -246,6 +396,12 @@ out="$(printf 'IN' | env -u BASH_GATES_FRESH BASH_GATES_DIR="$ST" "$BIN")"
 assert_eq "fallback:IN" "$out" "9. source が新しければ未読の stdin ごと退避側へ exec"
 out="$(printf '{}' | BASH_GATES_DIR="$ST" "$BIN")"
 assert_eq 0 "$(grep -c fallback <<<"$out")" "9. FRESH があれば退避側へ行かない"
+
+# 10. SIGCHLD が SIG_IGN で継承されても、子起動前に SIG_DFL へ戻すため子の終了コードと deny 判定が失われない
+reset; decision a deny "SIGCHLD無視でもdeny"
+out="$(bash -c 'trap "" CHLD; jq -cn --arg c "git status" "{tool_name:\"Bash\",tool_input:{command:\$c}}" | "$1" 2>/dev/null' _ "$BIN")"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision // ""' <<<"$out")" "10. SIGCHLD=SIG_IGN 下でも子の deny 判定が失われない"
+assert_eq "SIGCHLD無視でもdeny" "$(reason "$out")" "10. SIGCHLD=SIG_IGN 下でも子の理由文が返る"
 
 printf '結果: pass=%d fail=%d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

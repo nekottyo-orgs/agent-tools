@@ -83,9 +83,10 @@ Bash の PreToolUse gate 群を 1 つのプロセス `bash-gates` で受ける�
 ### 検証
 
 - 判定部 (`has_word`、`triggered`、`select`) と合成部 (`joined`、`merge`) を Lean のモデル (`lean/BashGates.lean`) に写し、その性質を証明する。証明の対象はモデルで、Rust との一致は `cargo test` が突き合わせ表 (`lean/vectors.txt`) を読んで関数単位で確かめる
-- spawn・timeout・kill・stale 時の exec・JSON の解釈は、Lean のモデルの対象外。serde と Lean の JSON は重複キーなどで挙動が違いうるので、解釈はモデルに入れない
-- 回帰テスト (`tests/bash-gates.test.sh`) は、本物の子を使わない。`BASH_GATES_DIR` に置いた偽の子と小さな manifest で、きっかけ語の照合と合成の規則を確かめる
-- 回帰テストは Lean の証明が warning と sorry なしで通ることと、モデルから作り直した表が commit 済みの表と同じことも確かめる。lean が無ければ Lean の検査を、cargo が無ければ binary を使う検査を skip する
+- 子の回収と timeout kill の同期状態遷移 (`ChildState` / `ChildSlot`) は Lean (`lean/ChildLifecycle.lean`) で不変条件と安全性を証明し、並列子ゲートと独立プロセスグループ kill の並行性は Alloy (`alloy/procgroup.als`) で有界モデル検査する (いずれも `SIGCHLD` 非無視・孫の同一 PGID 残留等を前提とする)
+- OS 境界 (`Command::spawn`・`waitid`/`killpg`/`kill` の実装詳細・猶予超過時の waiter detach・D 状態・スレッド起動失敗時のクリーンアップ)、`stale` 時の `exec`、JSON の解釈は、Lean / Alloy のモデルの対象外。serde と Lean の JSON は重複キーなどで挙動が違いうるので、解釈はモデルに入れない
+- 回帰テスト (`tests/bash-gates.test.sh`) は、本物の子を使わない。`BASH_GATES_DIR` に置いた偽の子と小さな manifest で、きっかけ語の照合、合成の規則、timeout 時のプロセスグループ kill と子単体 kill の併用、`SIGCHLD=SIG_IGN` 復帰、一時領域削除を確かめる
+- 回帰テストは Lean の証明 (`BashGates.lean` と `ChildLifecycle.lean`) が warning と sorry なしで通ることと、モデルから作り直した表が commit 済みの表と同じことも確かめる。lean が無ければ Lean の検査を、cargo が無ければ binary を使う検査を skip する (Alloy は CI 対象外、手元で検査)
 - CI は build と回帰テストを走らせる。commit 5292d80 の時点では、Rust 1.98、Lean v4.35.0、elan v4.2.4 に固定していた
 
 ### Rust で書く
@@ -128,5 +129,6 @@ A〜G は、`src/main.rs` のコメントにある理由から起こした案で
 
 - 子が 0 と 2 以外の非 0 で終わる、exit 0 で出力が壊れている、timeout する、のどれでも素通りになる。その子の gate は、その回は効果を持たない
 - exec が失敗すると、source より古い binary の判定で通る
-- spawn・timeout・kill・stale 時の exec・JSON の解釈は、Lean のモデルでは確かめていない。cargo が無い環境では、回帰テストのうち binary を使う検査が skip される
-- command 全文が一時領域のファイルに書かれる。一時領域は 0700 で作り、終わったら消そうとするが、消える保証は無い。子を待つ thread を作れずに panic すると片付けまで届かず、消すときのエラーも無視する
+- 子の状態遷移は `ChildLifecycle.lean` と `procgroup.als` で検証し、OS 境界 (実際の `spawn`・`waitid`/`killpg`/`kill`・猶予超過時の waiter detach・スレッド起動失敗時処理)・`stale` 時の `exec`・JSON の解釈はモデル外。cargo が無い環境では、回帰テストのうち binary を使う検査が skip される
+- 子を独立プロセスグループ (`process_group(0)`) で起動するため、親 (または親のプロセスグループ) へ送られた `SIGTERM` / `SIGINT` はカーネルから子へ自動伝播しない。親がこれらで終了すると子は独立して残りうる (timeout 時は親が `killpg` の成否に関わらず続けて `kill(pid, SIGKILL)` も発行して子本体と同一プロセスグループの孫を止める)
+- command 全文が一時領域のファイルに書かれる。一時領域は `0700` で作り `TempDir` の `Drop` ガードで削除するため、通常終了・panic (`catch_unwind`)・スレッド起動失敗 (既起動の子を kill して deny 返却)・猶予超過 waiter の detach 時も削除に到達する。ただし親への `SIGKILL` や `remove_dir_all` のエラー時は残りうる (削除時のエラーは無視する)
