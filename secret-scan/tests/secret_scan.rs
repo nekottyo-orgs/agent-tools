@@ -1304,6 +1304,27 @@ fn duplicate_custom_terms_report_each_match_once() {
 }
 
 #[test]
+fn case_insensitive_duplicate_custom_terms_report_each_match_once() {
+    if reference_mode() {
+        return;
+    }
+    let mut p = terms_policy();
+    p["custom_terms"] = json!(["acme", "ACME", "AcMe", "q", "Q", "Café", "café", "CAFÉ"]);
+    let hits = |line: &str| findings(&term_scan(&p, "example/public", "f.md", line)).expect("scanned:true");
+    // ASCII の大小だけが違う重複は 1 語に畳まれ、一致 1 つにつき finding は 1 件
+    for line in ["host: acme", "host: ACME", "host: AcMe", "q", "Q"] {
+        let f = hits(line);
+        assert_eq!(f.len(), 1, "{line}: {f:?}");
+        assert_eq!(f[0]["class"], "custom-terms");
+        assert_eq!(f[0]["rule"], "term");
+    }
+    assert_eq!(hits("acme and ACME").len(), 2);
+    // 非 ASCII 文字を含む語も ASCII 部分だけ fold して重複排除する ("Café" と "café" は 1 件、"CAFÉ" は別語として残る)
+    assert_eq!(hits("café").len(), 1);
+    assert_eq!(hits("CAFÉ").len(), 1);
+}
+
+#[test]
 fn custom_terms_fold_ascii_letters_only() {
     if reference_mode() {
         return;

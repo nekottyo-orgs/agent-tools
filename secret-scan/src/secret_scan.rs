@@ -79,7 +79,8 @@ fn parse_exempts(conf: &Map<String, Value>) -> Result<Vec<Exempt>, String> {
 }
 
 /// policy のトップレベル `custom_terms`。無ければ空。形が違えば bad_policy に倒す。
-/// 同じ語の重複登録は 1 語に畳む (登録順は保つ)。語ごとに同じ class/rule のルールを作るので、
+/// 照合は ASCII の大小を区別しないため、ASCII lowercase をキーにして重複を 1 語に畳み、
+/// 最初に現れた表記と登録順を保つ (非 ASCII は fold しない)。
 /// 重複を残すと同じ一致が語数だけ finding として並び、除外や件数が登録の書き方で変わってしまう。
 fn parse_custom_terms(v: Option<&Value>) -> Result<Vec<String>, String> {
     let Some(v) = v else { return Ok(vec![]) };
@@ -91,7 +92,7 @@ fn parse_custom_terms(v: Option<&Value>) -> Result<Vec<String>, String> {
         if s.is_empty() {
             return Err("custom_terms[] must not be empty".to_string());
         }
-        if seen.insert(s) {
+        if seen.insert(s.to_ascii_lowercase()) {
             terms.push(s.to_string());
         }
     }
@@ -701,5 +702,19 @@ mod tests {
         assert!(parse_args(&a(&["--policy", "p"])).is_err());
         assert!(parse_args(&a(&["--policy"])).is_err());
         assert!(parse_args(&a(&["--x", "1"])).is_err());
+    }
+
+    #[test]
+    fn parse_custom_terms_は_ascii_大小違いを畳み最初の表記を保つ() {
+        let v = json!(["AcMe", "acme", "ACME", "q", "Q", "Café", "café", "CAFÉ", "a.b"]);
+        assert_eq!(
+            parse_custom_terms(Some(&v)).unwrap(),
+            vec!["AcMe", "q", "Café", "CAFÉ", "a.b"]
+        );
+        assert_eq!(parse_custom_terms(None).unwrap(), Vec::<String>::new());
+        assert!(parse_custom_terms(Some(&json!("acme"))).is_err());
+        assert!(parse_custom_terms(Some(&json!(null))).is_err());
+        assert!(parse_custom_terms(Some(&json!(["acme", 1]))).is_err());
+        assert!(parse_custom_terms(Some(&json!([""]))).is_err());
     }
 }
