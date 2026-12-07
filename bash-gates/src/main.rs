@@ -12,7 +12,7 @@
 //   - 親自身が子を起動できないとき (manifest が読めない・子が 0 本・一時領域を作れない・子を起動できない・panic) は
 //     deny。素通りにすると fail-close の gate (secret の検査など) まで黙って止まる
 //   - 子の結果の扱い: exit 2 は stderr を理由とする deny。timeout・signal 終了・0/2 以外の非 0・
-//     exit 0 で壊れた JSON や未知の permissionDecision は、entry の fail_mode (既定 fail_close) に従い
+//     exit 0 で壊れた・不正形式の JSON や未知の permissionDecision は、entry の fail_mode (既定 fail_close) に従い
 //     fail_close なら deny、fail_open なら素通りにする。deny > ask、理由文は同文を 1 つにまとめる
 //   - 子の stdin・stdout・stderr はファイルにする。孫 (jq、lint) がパイプを握ったまま残ると、
 //     子を kill しても読み取りが返らないため
@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -68,6 +68,8 @@ struct Entry {
     substrings: Vec<String>,
     #[serde(default)]
     fail_mode: FailMode,
+    #[serde(default)]
+    fail_mode_reason: Option<String>,
 }
 
 fn default_timeout() -> u64 {
@@ -440,6 +442,14 @@ fn reap_killed_pid_briefly(pid: libc::pid_t, grace: Duration) {
     }
 }
 
+fn is_valid_command_name(cmd: &str) -> bool {
+    if cmd.is_empty() || cmd.contains('/') || cmd.contains('\0') {
+        return false;
+    }
+    let mut comps = Path::new(cmd).components();
+    matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None))
+}
+
 fn validate_entries(entries: &[Entry], path: &Path) -> Result<(), String> {
     if entries.is_empty() {
         return Err(format!(
@@ -448,9 +458,23 @@ fn validate_entries(entries: &[Entry], path: &Path) -> Result<(), String> {
         ));
     }
     for e in entries {
+        if !is_valid_command_name(&e.command) {
+            return Err(format!(
+                "bash-gates: {} の command ({:?}) が単一のファイル名ではない。manifest を直してから再実行すること",
+                path.display(),
+                e.command
+            ));
+        }
         if e.words.is_empty() && e.substrings.is_empty() {
             return Err(format!(
                 "bash-gates: {} の {} にきっかけ語が無い (words と substrings が両方空)。manifest を直してから再実行すること",
+                path.display(),
+                e.command
+            ));
+        }
+        if e.words.iter().any(String::is_empty) || e.substrings.iter().any(String::is_empty) {
+            return Err(format!(
+                "bash-gates: {} の {} の words / substrings に空文字が含まれている。manifest を直してから再実行すること",
                 path.display(),
                 e.command
             ));
@@ -461,6 +485,19 @@ fn validate_entries(entries: &[Entry], path: &Path) -> Result<(), String> {
                 path.display(),
                 e.command,
                 e.timeout
+            ));
+        }
+        if e.via == PARENT
+            && e.fail_mode == FailMode::FailOpen
+            && !e
+                .fail_mode_reason
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty())
+        {
+            return Err(format!(
+                "bash-gates: {} の {} は fail_mode=fail_open だが fail_mode_reason が空または未指定。manifest を直してから再実行すること",
+                path.display(),
+                e.command
             ));
         }
     }
@@ -492,7 +529,7 @@ where
         .into_iter()
         .filter(|e| e.via == PARENT)
         .collect();
-    if let Err(reason) = validate_entries(&entries, &path) {
+    if let Err(reason) = validate_entries(&entries, path) {
         return deny(reason);
     }
     let picked = select(entries, input);
@@ -540,6 +577,66 @@ fn fail_outcome(e: &Entry, name: String, detail: String) -> Option<Outcome> {
     })
 }
 
+// Option<Value> のままだと serde が JSON null を None に潰すため、明示的な null を保持する
+fn some_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
+fn some_hook_output<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ChildHookOutput>, D::Error> {
+    ChildHookOutput::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ChildOutput {
+    #[serde(default, deserialize_with = "some_hook_output")]
+    hook_specific_output: Option<ChildHookOutput>,
+    #[serde(default, deserialize_with = "some_value")]
+    system_message: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ChildHookOutput {
+    #[serde(default, deserialize_with = "some_value")]
+    hook_event_name: Option<Value>,
+    #[serde(default, deserialize_with = "some_value")]
+    permission_decision: Option<Value>,
+    #[serde(default, deserialize_with = "some_value")]
+    permission_decision_reason: Option<Value>,
+    #[serde(default, deserialize_with = "some_value")]
+    additional_context: Option<Value>,
+}
+
+// 機微情報や巨大ペイロードの反射を防ぐため、短い安全な ASCII トークンのみ値を表示する
+fn describe_decision_value(dv: &Value) -> String {
+    match dv {
+        Value::String(s)
+            if s.len() <= 16
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) =>
+        {
+            format!("{s:?}")
+        }
+        Value::String(_) => "文字列 (表示対象外)".into(),
+        Value::Null => "非文字列 (null)".into(),
+        Value::Bool(_) => "非文字列 (boolean)".into(),
+        Value::Number(_) => "非文字列 (number)".into(),
+        Value::Array(_) => "非文字列 (array)".into(),
+        Value::Object(_) => "非文字列 (object)".into(),
+    }
+}
+
+fn expect_string(v: Option<Value>, field: &str) -> Result<Option<String>, String> {
+    match v {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(format!("{field} が文字列ではない")),
+    }
+}
+
 fn parse_child_stdout(e: &Entry, name: String, out_path: &Path) -> Option<Outcome> {
     let Ok(bytes) = fs::read(out_path) else {
         return fail_outcome(e, name, "stdout の読取に失敗".into());
@@ -547,39 +644,56 @@ fn parse_child_stdout(e: &Entry, name: String, out_path: &Path) -> Option<Outcom
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return None;
     }
-    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-        return fail_outcome(e, name, "stdout が JSON として読めない".into());
+    let parsed = match serde_json::from_slice::<ChildOutput>(&bytes) {
+        Ok(p) => p,
+        Err(err) if err.is_data() => {
+            return fail_outcome(e, name, "stdout が許可された JSON 形式ではない".into());
+        }
+        Err(_) => {
+            return fail_outcome(e, name, "stdout が JSON として読めない".into());
+        }
     };
-    if !v.is_object() {
-        return fail_outcome(e, name, "stdout が JSON オブジェクトではない".into());
-    }
-    let h = match v.get("hookSpecificOutput") {
-        None => None,
-        Some(hv) => match hv.as_object() {
-            Some(obj) => Some(obj),
-            None => return fail_outcome(e, name, "hookSpecificOutput が JSON オブジェクトではない".into()),
-        },
+    let sys = match expect_string(parsed.system_message, "systemMessage") {
+        Ok(s) => s.filter(|v| !v.is_empty()),
+        Err(msg) => return fail_outcome(e, name, msg),
     };
-    let decision = match h.and_then(|o| o.get("permissionDecision")) {
-        None => None,
-        Some(dv) => match dv.as_str() {
-            Some("deny") => Some("deny".to_string()),
-            Some("ask") => Some("ask".to_string()),
-            _ => {
-                let shown = dv.as_str().map(|s| format!("{s:?}")).unwrap_or_else(|| dv.to_string());
-                return fail_outcome(e, name, format!("未知の permissionDecision ({shown})"));
+    let (decision, reason, ctx) = match parsed.hook_specific_output {
+        None => (None, String::new(), None),
+        Some(h) => {
+            if let Err(msg) = expect_string(h.hook_event_name, "hookEventName") {
+                return fail_outcome(e, name, msg);
             }
-        },
+            let decision = match h.permission_decision {
+                None => None,
+                Some(dv) => match dv.as_str() {
+                    Some("deny") => Some("deny".to_string()),
+                    Some("ask") => Some("ask".to_string()),
+                    _ => {
+                        let shown = describe_decision_value(&dv);
+                        return fail_outcome(e, name, format!("未知の permissionDecision ({shown})"));
+                    }
+                },
+            };
+            let reason = match expect_string(h.permission_decision_reason, "permissionDecisionReason") {
+                Ok(r) => r.unwrap_or_default(),
+                Err(msg) => return fail_outcome(e, name, msg),
+            };
+            let ctx = match expect_string(h.additional_context, "additionalContext") {
+                Ok(c) => c.filter(|v| !v.is_empty()),
+                Err(msg) => return fail_outcome(e, name, msg),
+            };
+            (decision, reason, ctx)
+        }
     };
-    let s = |o: Option<&serde_json::Map<String, Value>>, k: &str| {
-        o.and_then(|o| o.get(k)).and_then(Value::as_str).map(String::from)
-    };
+    if decision.is_none() && ctx.is_none() && sys.is_none() {
+        return fail_outcome(e, name, "有効な判定・通知を含まない JSON".into());
+    }
     Some(Outcome {
         name,
         decision,
-        reason: s(h, "permissionDecisionReason").unwrap_or_default(),
-        ctx: s(h, "additionalContext"),
-        sys: s(v.as_object(), "systemMessage"),
+        reason,
+        ctx,
+        sys,
     })
 }
 
@@ -849,6 +963,7 @@ mod tests {
                     words: words.clone(),
                     substrings: substrings.clone(),
                     fail_mode: FailMode::FailClose,
+                    fail_mode_reason: None,
                 };
                 let input = serde_json::to_vec(&json!({"tool_input": {"command": raw}})).unwrap();
                 triggered(&entry(), &[raw.as_str()]) == trig && (select(vec![entry()], &input).len() == 1) == sel
@@ -902,6 +1017,18 @@ mod tests {
     fn extra_vectors() {
         if let Some(p) = std::env::var_os("BASH_GATES_EXTRA_VECTORS") {
             check(&fs::read_to_string(p).unwrap());
+        }
+    }
+
+    fn make_entry(command: &str, fail_mode: FailMode, fail_mode_reason: Option<&str>) -> Entry {
+        Entry {
+            command: command.into(),
+            via: PARENT.into(),
+            timeout: 10,
+            words: vec!["git".into()],
+            substrings: vec![],
+            fail_mode,
+            fail_mode_reason: fail_mode_reason.map(String::from),
         }
     }
 
@@ -1388,6 +1515,7 @@ mod tests {
                 words: vec![],
                 substrings: vec![],
                 fail_mode: FailMode::FailClose,
+                fail_mode_reason: None,
             })
             .collect();
 
@@ -1440,6 +1568,7 @@ mod tests {
         assert_eq!(m.dispatched.len(), 2);
         assert!(m.dispatched[1].fail_mode == FailMode::FailClose);
         assert_eq!(m.dispatched[1].timeout, 10);
+        assert!(m.dispatched[1].fail_mode_reason.is_none());
 
         let entries: Vec<Entry> = m.dispatched.into_iter().filter(|e| e.via == PARENT).collect();
         assert!(validate_entries(&entries, Path::new("m.json")).is_ok());
@@ -1457,12 +1586,31 @@ mod tests {
             words: words.into_iter().map(String::from).collect(),
             substrings: substrings.into_iter().map(String::from).collect(),
             fail_mode: FailMode::FailClose,
+            fail_mode_reason: None,
         };
         assert!(validate_entries(&[e_boundary(1, vec!["git"], vec![])], Path::new("m.json")).is_ok());
         assert!(validate_entries(&[e_boundary(300, vec![], vec!["sub"])], Path::new("m.json")).is_ok());
         assert!(validate_entries(&[e_boundary(0, vec!["git"], vec![])], Path::new("m.json")).is_err());
         assert!(validate_entries(&[e_boundary(301, vec!["git"], vec![])], Path::new("m.json")).is_err());
         assert!(validate_entries(&[e_boundary(10, vec![], vec![])], Path::new("m.json")).is_err());
+
+        // 空文字要素の triggers を拒否する
+        assert!(validate_entries(&[e_boundary(10, vec![""], vec![])], Path::new("m.json")).is_err());
+        assert!(validate_entries(&[e_boundary(10, vec!["git", ""], vec![])], Path::new("m.json")).is_err());
+        assert!(validate_entries(&[e_boundary(10, vec![], vec![""])], Path::new("m.json")).is_err());
+        assert!(validate_entries(&[e_boundary(10, vec!["git"], vec![""])], Path::new("m.json")).is_err());
+
+        // command が単一の通常ファイル名であることを検証する
+        for bad_cmd in ["", "/bin/true", "../a.sh", "sub/a.sh", ".", "..", "a.sh/", "a\0.sh"] {
+            let e = make_entry(bad_cmd, FailMode::FailClose, None);
+            assert!(validate_entries(&[e], Path::new("m.json")).is_err(), "command {bad_cmd:?} should be rejected");
+        }
+
+        // fail_mode=fail_open は非空の fail_mode_reason を必須とする
+        assert!(validate_entries(&[make_entry("a.sh", FailMode::FailOpen, None)], Path::new("m.json")).is_err());
+        assert!(validate_entries(&[make_entry("a.sh", FailMode::FailOpen, Some(""))], Path::new("m.json")).is_err());
+        assert!(validate_entries(&[make_entry("a.sh", FailMode::FailOpen, Some("  \t\n "))], Path::new("m.json")).is_err());
+        assert!(validate_entries(&[make_entry("a.sh", FailMode::FailOpen, Some("情報通知専用"))], Path::new("m.json")).is_ok());
     }
 
     #[test]
@@ -1475,6 +1623,7 @@ mod tests {
                 words: vec!["x".into()],
                 substrings: vec![],
                 fail_mode: FailMode::FailClose,
+                fail_mode_reason: None,
             },
             Entry {
                 command: "over_open.sh".into(),
@@ -1483,6 +1632,7 @@ mod tests {
                 words: vec!["x".into()],
                 substrings: vec![],
                 fail_mode: FailMode::FailOpen,
+                fail_mode_reason: Some("テスト用".into()),
             },
         ];
         let out = run_children(Path::new("/nonexistent"), Path::new("/nonexistent"), Path::new("/nonexistent"), &entries);
@@ -1492,5 +1642,110 @@ mod tests {
         assert!(close.reason.contains("over_close"));
         assert!(close.reason.contains("timeout"));
         assert!(out[1].is_none(), "fail_open should allow on checked_add overflow");
+    }
+
+    #[test]
+    fn parse_child_stdout_handles_valid_and_malformed_outputs() {
+        let dir = std::env::temp_dir().join(format!("bash-gates-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("child.out");
+
+        let close_e = make_entry("gate.sh", FailMode::FailClose, None);
+        let open_e = make_entry("gate.sh", FailMode::FailOpen, Some("通知用"));
+
+        // 1. stdout 読取失敗
+        let missing = dir.join("does-not-exist.out");
+        let r = parse_child_stdout(&close_e, "gate".into(), &missing).expect("read fail should deny");
+        assert_eq!(r.decision.as_deref(), Some("deny"));
+        assert!(r.reason.contains("読取に失敗"));
+        assert!(parse_child_stdout(&open_e, "gate".into(), &missing).is_none());
+
+        // 2. 空白のみ stdout -> allow (None)
+        fs::write(&out_path, " \n\t ").unwrap();
+        assert!(parse_child_stdout(&close_e, "gate".into(), &out_path).is_none());
+
+        // 3. 壊れた JSON / 非オブジェクト JSON / 非オブジェクト hookSpecificOutput / 重複キー
+        for bad_payload in [
+            "{broken",
+            "{}{}",
+            "null",
+            "[]",
+            "123",
+            "\"ok\"",
+            "true",
+            r#"{"hookSpecificOutput":null}"#,
+            r#"{"hookSpecificOutput":[]}"#,
+            r#"{"hookSpecificOutput":"deny"}"#,
+            // P8 / P9 / P10 / P11 / P16 相当
+            r#"{"decision":"block","reason":"SECRET_SHOULD_NOT_LEAK"}"#,
+            r#"{"decision":"block","reason":"SECRET_SHOULD_NOT_LEAK","systemMessage":"通知併記"}"#,
+            r#"{"continue":false,"stopReason":"blocked"}"#,
+            r#"{"continue":false,"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"文脈併記"}}"#,
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDesicion":"deny","permissionDecisionReason":"typo"}}"#,
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDesicion":"deny","additionalContext":"文脈併記"}}"#,
+            "{}",
+            r#"{"error":"rate limit"}"#,
+            r#"{"hookSpecificOutput":{}}"#,
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse"}}"#,
+            r#"{"systemMessage":""}"#,
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":""}}"#,
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":123}}"#,
+            r#"{"systemMessage":123}"#,
+            r#"{"hookSpecificOutput":{"hookEventName":123,"permissionDecision":"deny"}}"#,
+            r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":123}}"#,
+            r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecision":"ask"}}"#,
+        ] {
+            fs::write(&out_path, bad_payload).unwrap();
+            let res = parse_child_stdout(&close_e, "gate".into(), &out_path)
+                .unwrap_or_else(|| panic!("fail_close should deny on {bad_payload}"));
+            assert_eq!(res.decision.as_deref(), Some("deny"), "payload={bad_payload}");
+            assert!(!res.reason.contains("SECRET_SHOULD_NOT_LEAK"), "secret leaked in {bad_payload}");
+            assert!(parse_child_stdout(&open_e, "gate".into(), &out_path).is_none(), "fail_open should allow on {bad_payload}");
+        }
+
+        // 4. 未知 permissionDecision (生値反射制限の境界も含む)
+        for (payload, must_contain, must_not_contain) in [
+            (r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}"#, "allow", ""),
+            (r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"block"}}"#, "block", ""),
+            (r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":""}}"#, "未知の permissionDecision", ""),
+            (r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":null}}"#, "非文字列 (null)", ""),
+            (r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":123}}"#, "非文字列 (number)", ""),
+            (r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":true}}"#, "非文字列 (boolean)", ""),
+            (r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":{"leaked_env":"ghp_SUPERSECRET1234"}}}"#, "非文字列 (object)", "ghp_SUPERSECRET1234"),
+            (r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"AKIA_SECRET_TOKEN_XYZ_1234567890"}}"#, "表示対象外", "AKIA_SECRET_TOKEN_XYZ_1234567890"),
+            (r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"bad token!"}}"#, "表示対象外", "bad token!"),
+        ] {
+            fs::write(&out_path, payload).unwrap();
+            let res = parse_child_stdout(&close_e, "gate".into(), &out_path).unwrap();
+            assert_eq!(res.decision.as_deref(), Some("deny"), "payload={payload}");
+            assert!(res.reason.contains(must_contain), "missing {must_contain:?} in {:?} for {payload}", res.reason);
+            if !must_not_contain.is_empty() {
+                assert!(!res.reason.contains(must_not_contain), "unexpectedly reflected {must_not_contain:?} in {:?}", res.reason);
+            }
+            assert!(parse_child_stdout(&open_e, "gate".into(), &out_path).is_none());
+        }
+
+        // 5. 正常ケース (deny / ask / additionalContext のみ / systemMessage のみ)
+        fs::write(&out_path, r#"{"systemMessage":"通知のみ"}"#).unwrap();
+        let sys_only = parse_child_stdout(&close_e, "gate".into(), &out_path).unwrap();
+        assert!(sys_only.decision.is_none());
+        assert_eq!(sys_only.sys.as_deref(), Some("通知のみ"));
+
+        fs::write(&out_path, r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"文脈のみ"}}"#).unwrap();
+        let ctx_only = parse_child_stdout(&close_e, "gate".into(), &out_path).unwrap();
+        assert!(ctx_only.decision.is_none());
+        assert_eq!(ctx_only.ctx.as_deref(), Some("文脈のみ"));
+
+        fs::write(&out_path, r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"拒否理由"}}"#).unwrap();
+        let d = parse_child_stdout(&close_e, "gate".into(), &out_path).unwrap();
+        assert_eq!(d.decision.as_deref(), Some("deny"));
+        assert_eq!(d.reason, "拒否理由");
+
+        fs::write(&out_path, r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"確認理由"}}"#).unwrap();
+        let a = parse_child_stdout(&close_e, "gate".into(), &out_path).unwrap();
+        assert_eq!(a.decision.as_deref(), Some("ask"));
+        assert_eq!(a.reason, "確認理由");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

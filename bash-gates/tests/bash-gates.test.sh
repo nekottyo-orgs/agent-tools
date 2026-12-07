@@ -288,6 +288,53 @@ runo 'git status'
 assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. permissionDecision 空文字も未知として deny"
 assert_contains "$(reason "$out")" "a" "6. 空文字 decision の deny 理由に gate 名が含まれる"
 
+reset; printf ' \n\t ' >"$CTL/a.out"
+out="$(run 'git status')"
+assert_empty "$out" "6. 空白のみの stdout は allow"
+
+reset; echo '{"decision":"block","reason":"SECRET_LEAK"}' >"$CTL/a.out"
+out="$(run 'git status')"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. P8 トップレベル decision:block は deny"
+assert_eq 0 "$(grep -c 'SECRET_LEAK' <<<"$(reason "$out")")" "6. P8 で理由の秘密値を漏らさない"
+
+reset; echo '{"decision":"block","reason":"SECRET_LEAK","systemMessage":"通知併記"}' >"$CTL/a.out"
+out="$(run 'git status')"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. P8 systemMessage 併記の未知キー decision:block も deny"
+
+reset; echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDesicion":"deny","additionalContext":"文脈併記"}}' >"$CTL/a.out"
+out="$(run 'git status')"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. P10 additionalContext 併記の typo キーも deny"
+
+reset; echo '{"continue":false,"stopReason":"blocked"}' >"$CTL/a.out"
+out="$(run 'git status')"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. P9 トップレベル continue:false は deny"
+
+reset; echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDesicion":"deny","permissionDecisionReason":"typo"}}' >"$CTL/a.out"
+out="$(run 'git status')"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. P10 hookSpecificOutput のキー typo は deny"
+
+reset; echo '{}' >"$CTL/a.out"
+out="$(run 'git status')"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. P11a 空オブジェクト {} は deny"
+
+reset; echo '{"error":"rate limit"}' >"$CTL/a.out"
+out="$(run 'git status')"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. P11b 未知エラーオブジェクトは deny"
+
+reset; echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":123}}' >"$CTL/a.out"
+out="$(run 'git status')"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. P16 additionalContext 型不一致は deny"
+
+reset; echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"AKIA_SECRET_TOKEN_XYZ_1234567890"}}' >"$CTL/a.out"
+out="$(run 'git status')"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. 長い未知 permissionDecision は deny"
+assert_eq 0 "$(grep -c 'AKIA_SECRET_TOKEN_XYZ_1234567890' <<<"$(reason "$out")")" "6. 長い未知 permissionDecision の生値を理由に反射しない"
+
+reset; echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":{"leaked_env":"ghp_SUPERSECRET1234"}}}' >"$CTL/a.out"
+out="$(run 'git status')"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. オブジェクト型の未知 permissionDecision は deny"
+assert_eq 0 "$(grep -c 'ghp_SUPERSECRET1234' <<<"$(reason "$out")")" "6. オブジェクト型の未知 permissionDecision の生値を反射しない"
+
 reset; echo "TERM" >"$CTL/a.sig"
 runo 'git status'
 assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. signal 終了も fail-close で deny"
@@ -419,13 +466,29 @@ gpid_tmp="$(cat "$CTL/slow.grandchild_pid" 2>/dev/null || true)"
 [ -n "$gpid_tmp" ] && wait_grandchild_gone "$gpid_tmp" 39 || true
 assert_eq "" "$(find "$ISOLATED_TMP" -mindepth 1 -maxdepth 1 -name 'bash-gates.*')" "7g. timeout 終了後に一時ディレクトリが残らない"
 
-# 8. fail_mode: "fail_open" を明示した子は exit 1 / 壊れた JSON / 未知 decision / timeout で素通り
+# 7h. 並列実行時の timeout: 1 秒の子が timeout した直後に 2 秒の子がまだ残っていても TimedOut が SIGKILL(9) で上書きされない
+cat >"$TMP_ROOT/race.json" <<'J'
+{"dispatched":[
+ {"command":"slow.sh","via":"bash-gates.sh","timeout":1,"words":["slowcmd"]},
+ {"command":"a.sh","via":"bash-gates.sh","timeout":10,"words":["slowcmd"]}]}
+J
+reset; echo 5 >"$CTL/slow.sleep"; echo 2 >"$CTL/a.sleep"
+SECONDS=0
+BASH_GATES_MANIFEST="$TMP_ROOT/race.json" runo 'slowcmd'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "7h. 並列 timeout した子は deny"
+assert_contains "$(reason "$out")" "slow" "7h. 並列 timeout の理由に gate 名が含まれる"
+assert_contains "$(reason "$out")" "timeout" "7h. 並列 timeout の理由に timeout が残る"
+assert_eq 0 "$(grep -c 'signal' <<<"$(reason "$out")")" "7h. 並列 timeout の理由が signal 9 に上書きされない"
+assert_eq 1 "$([ "$SECONDS" -lt 5 ] && echo 1 || echo 0)" "7h. 並列 timeout も 5 秒未満で返る (${SECONDS} 秒)"
+assert_eq 0 "$RC" "7h. 並列 timeout の終了コードは 0"
+
+# 8. fail_mode: "fail_open" を明示した子は exit 1 / 壊れた JSON / 未知 decision / signal / timeout で素通り (exit 2 / unspawned は deny)
 cat >"$TMP_ROOT/open.json" <<'J'
 {"dispatched":[
- {"command":"a.sh","via":"bash-gates.sh","timeout":10,"words":["git"],"fail_mode":"fail_open"},
- {"command":"b.sh","via":"bash-gates.sh","timeout":10,"words":["git"],"fail_mode":"fail_open"},
+ {"command":"a.sh","via":"bash-gates.sh","timeout":10,"words":["git"],"fail_mode":"fail_open","fail_mode_reason":"テスト用 fail_open"},
+ {"command":"b.sh","via":"bash-gates.sh","timeout":10,"words":["git"],"fail_mode":"fail_open","fail_mode_reason":"テスト用 fail_open"},
  {"command":"c.sh","via":"bash-gates.sh","timeout":10,"words":["git"],"fail_mode":"fail_close"},
- {"command":"slow.sh","via":"bash-gates.sh","timeout":1,"words":["slowcmd"],"fail_mode":"fail_open"}]}
+ {"command":"slow.sh","via":"bash-gates.sh","timeout":1,"words":["slowcmd"],"fail_mode":"fail_open","fail_mode_reason":"テスト用 fail_open"}]}
 J
 reset; echo 1 >"$CTL/a.rc"; echo "壊れた" >"$CTL/b.out"
 decision c deny "理由C"
@@ -437,6 +500,21 @@ echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"
 out="$(BASH_GATES_MANIFEST="$TMP_ROOT/open.json" run 'git status')"
 assert_empty "$out" "8. fail_open だけが異常なら stdout 空"
 
+reset; echo "TERM" >"$CTL/a.sig"
+out="$(BASH_GATES_MANIFEST="$TMP_ROOT/open.json" run 'git status')"
+assert_empty "$out" "8. fail_open の signal 終了は素通り"
+
+reset; echo "openでもexit2" >"$CTL/a.err"; echo 2 >"$CTL/a.rc"
+out="$(BASH_GATES_MANIFEST="$TMP_ROOT/open.json" run 'git status')"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "8. fail_open でも exit 2 は deny"
+assert_contains "$(reason "$out")" "openでもexit2" "8. fail_open の exit 2 も stderr が理由文"
+
+reset; chmod -x "$CHILD_DIR/a.sh"
+BASH_GATES_MANIFEST="$TMP_ROOT/open.json" runo 'git status'
+chmod +x "$CHILD_DIR/a.sh"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "8. fail_open でも unspawned は deny"
+assert_contains "$(reason "$out")" "a.sh を起動できない" "8. fail_open の unspawned も起動不能理由を出す"
+
 reset; echo 5 >"$CTL/slow.sleep"
 SECONDS=0
 BASH_GATES_MANIFEST="$TMP_ROOT/open.json" runo 'slowcmd'
@@ -445,11 +523,15 @@ assert_eq 1 "$([ "$SECONDS" -lt 5 ] && echo 1 || echo 0)" "8. fail_open の time
 assert_eq 0 "$RC" "8. fail_open の timeout も exit 0"
 
 # 8b. manifest 検証 (BG-5)
+assert_contains "$(reason "$(BASH_GATES_MANIFEST="$TMP_ROOT/bad.json" run 'ls')")" "読めず" "8b. JSON 構文不正は『読めず』の理由を出す"
+
 cat >"$TMP_ROOT/typo.json" <<'J'
 {"dispatched":[{"command":"a.sh","via":"bash-gates.sh","word":["git"]}]}
 J
 BASH_GATES_MANIFEST="$TMP_ROOT/typo.json" runo 'ls'
 assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "8b. 未知フィールド (word typo) は deny"
+assert_contains "$(reason "$out")" "検証に失敗" "8b. 未知フィールドの理由に『検証に失敗』が含まれる"
+assert_eq 0 "$(grep -c '読めず' <<<"$(reason "$out")")" "8b. 未知フィールドの理由に『読めず』を出さない"
 assert_eq 0 "$RC" "8b. 未知フィールドでも exit 0"
 
 cat >"$TMP_ROOT/notrig.json" <<'J'
@@ -460,6 +542,41 @@ assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "
 assert_contains "$(reason "$out")" "a.sh" "8b. きっかけ語空の理由に entry 名が含まれる"
 assert_contains "$(reason "$out")" "きっかけ語" "8b. きっかけ語空の理由にきっかけ語が無い旨が含まれる"
 assert_eq 0 "$(grep -c '読め' <<<"$(reason "$out")")" "8b. 検証エラーは『読めない』ではなく検証理由を出す"
+
+cat >"$TMP_ROOT/empty_word.json" <<'J'
+{"dispatched":[{"command":"a.sh","via":"bash-gates.sh","timeout":10,"words":[""]}]}
+J
+BASH_GATES_MANIFEST="$TMP_ROOT/empty_word.json" runo 'git status'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "8b. words 空文字列要素は deny"
+assert_eq 0 "$(grep -c '読め' <<<"$(reason "$out")")" "8b. words 空文字列要素の理由に『読め』を出さない"
+assert_eq 0 "$RC" "8b. words 空文字列要素でも exit 0"
+
+cat >"$TMP_ROOT/empty_sub.json" <<'J'
+{"dispatched":[{"command":"a.sh","via":"bash-gates.sh","timeout":10,"substrings":[""]}]}
+J
+BASH_GATES_MANIFEST="$TMP_ROOT/empty_sub.json" runo 'ls'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "8b. substrings 空文字列要素は deny"
+assert_eq 0 "$RC" "8b. substrings 空文字列要素でも exit 0"
+
+for bad_cmd in '' '/bin/true' '../a.sh' 'sub/a.sh'; do
+  jq -cn --arg c "$bad_cmd" '{"dispatched":[{"command":$c,"via":"bash-gates.sh","timeout":10,"words":["git"]}]}' >"$TMP_ROOT/badcmd.json"
+  BASH_GATES_MANIFEST="$TMP_ROOT/badcmd.json" runo 'ls'
+  assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "8b. 不正 command [$bad_cmd] は deny"
+  assert_eq 0 "$(grep -c '読め' <<<"$(reason "$out")")" "8b. 不正 command [$bad_cmd] の理由に『読め』を出さない"
+done
+
+cat >"$TMP_ROOT/open_noreason.json" <<'J'
+{"dispatched":[{"command":"a.sh","via":"bash-gates.sh","timeout":10,"words":["git"],"fail_mode":"fail_open"}]}
+J
+BASH_GATES_MANIFEST="$TMP_ROOT/open_noreason.json" runo 'ls'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "8b. fail_open で fail_mode_reason 欠如は deny"
+assert_contains "$(reason "$out")" "fail_mode_reason" "8b. fail_open 理由欠如の文言に fail_mode_reason が含まれる"
+
+cat >"$TMP_ROOT/open_blankreason.json" <<'J'
+{"dispatched":[{"command":"a.sh","via":"bash-gates.sh","timeout":10,"words":["git"],"fail_mode":"fail_open","fail_mode_reason":"   "}]}
+J
+BASH_GATES_MANIFEST="$TMP_ROOT/open_blankreason.json" runo 'ls'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "8b. fail_open で空白のみ fail_mode_reason は deny"
 
 cat >"$TMP_ROOT/t0.json" <<'J'
 {"dispatched":[{"command":"a.sh","via":"bash-gates.sh","timeout":0,"words":["git"]}]}
@@ -503,6 +620,8 @@ cat >"$TMP_ROOT/badmode.json" <<'J'
 J
 BASH_GATES_MANIFEST="$TMP_ROOT/badmode.json" runo 'git status'
 assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "8b. fail_mode 未知の値は deny"
+assert_contains "$(reason "$out")" "検証に失敗" "8b. fail_mode 未知の値の理由に『検証に失敗』が含まれる"
+assert_eq 0 "$(grep -c '読めず' <<<"$(reason "$out")")" "8b. fail_mode 未知の値の理由に『読めず』を出さない"
 assert_eq 0 "$RC" "8b. fail_mode 未知の値でも exit 0"
 
 # 8c. 現行の本番 manifest 形式 (トップレベル 4 キー・fail_mode 省略・via=github-post-gates.sh 混在) で正常時の挙動が変わらない
