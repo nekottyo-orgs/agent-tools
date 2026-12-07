@@ -113,9 +113,18 @@ fn mask_line(raw_line: &str, inq: &mut Option<char>) -> Option<MaskedLine> {
 
         match c {
             '\\' => {
-                push_char_mapped(&mut masked, &mut byte_map, c, idx);
                 if let Some((next_idx, next_c)) = it.next() {
-                    push_char_mapped(&mut masked, &mut byte_map, next_c, next_idx);
+                    if matches!(
+                        next_c,
+                        '"' | '\'' | ';' | '&' | '|' | '(' | ')' | '{' | '}' | '`' | '$'
+                    ) {
+                        push_str_mapped(&mut masked, &mut byte_map, "__E__", idx);
+                    } else {
+                        push_char_mapped(&mut masked, &mut byte_map, c, idx);
+                        push_char_mapped(&mut masked, &mut byte_map, next_c, next_idx);
+                    }
+                } else {
+                    push_char_mapped(&mut masked, &mut byte_map, c, idx);
                 }
             }
             '"' | '\'' => {
@@ -237,30 +246,51 @@ fn split_unquoted_separators(s: &str) -> Vec<&str> {
 }
 
 /// `start` 位置からクォート外の `;`, `&`, `|`, `\n` まで単純コマンドを切り出す。
+/// `2>&1` や `&>` のようなリダイレクトの `&` は区切りとして扱わない。
 pub fn slice_simple_command(s: &str, start: usize) -> &str {
     let tail = &s[start..];
-    let mut it = tail.char_indices();
+    let mut it = tail.char_indices().peekable();
     let mut q: Option<char> = None;
+    let mut prev: Option<char> = None;
 
     while let Some((idx, c)) = it.next() {
         if let Some(quote) = q {
             if quote == '"' && c == '\\' {
-                let _ = it.next();
+                if let Some((_, next_c)) = it.next() {
+                    prev = Some(next_c);
+                } else {
+                    prev = Some(c);
+                }
+                continue;
             } else if c == quote {
                 q = None;
             }
+            prev = Some(c);
             continue;
         }
         match c {
             '\\' => {
-                let _ = it.next();
+                if let Some((_, next_c)) = it.next() {
+                    prev = Some(next_c);
+                } else {
+                    prev = Some(c);
+                }
+                continue;
             }
             '"' | '\'' => q = Some(c),
-            ';' | '&' | '|' | '\n' => {
+            '&' => {
+                let is_dup_redir = matches!(prev, Some('>' | '<'));
+                let is_both_redir = it.peek().map(|&(_, nc)| nc == '>').unwrap_or(false);
+                if !is_dup_redir && !is_both_redir {
+                    return &tail[..idx];
+                }
+            }
+            ';' | '|' | '\n' => {
                 return &tail[..idx];
             }
             _ => {}
         }
+        prev = Some(c);
     }
     tail
 }
@@ -345,6 +375,74 @@ pub fn cmdpos_match_offset(command: &str, pattern: &str, mode: Mode) -> Option<u
     scan_matches(command, pattern, mode, false)
         .into_iter()
         .find_map(|h| h.cmd_offset)
+}
+
+/// 実行位置で最初に一致した単純コマンドと、その前置文字列 `(seg, prefix)` を返す (wrapper 展開を含む)。
+pub fn extract_first_segment_and_prefix(command: &str, pattern: &str) -> Option<(String, String)> {
+    let re = Regex::new(pattern).ok()?;
+    extract_first_seg_prefix_inner(command, &re, 0)
+}
+
+fn extract_first_seg_prefix_inner(
+    command: &str,
+    pattern: &Regex,
+    depth: usize,
+) -> Option<(String, String)> {
+    if depth > 8 {
+        return None;
+    }
+    let mut indoc = false;
+    let mut delim = String::new();
+    let mut inq: Option<char> = None;
+
+    for (line_start, raw_line) in iter_lines_with_offsets(command) {
+        if indoc {
+            if trim(raw_line) == delim {
+                indoc = false;
+            }
+            continue;
+        }
+        let started_in_quote = inq.is_some();
+        let Some(ml) = mask_line(raw_line, &mut inq) else {
+            continue;
+        };
+
+        for m in pattern.find_iter(&ml.masked) {
+            if let Some(masked_cmd_start) = exec_match_in_masked(&ml.masked, m, Mode::Execute) {
+                if let Some(&orig_start) = ml.byte_map.get(masked_cmd_start) {
+                    let abs_start = line_start + orig_start;
+                    let seg = slice_simple_command(command, abs_start).to_string();
+                    let prefix = command[..abs_start].to_string();
+                    return Some((seg, prefix));
+                }
+            }
+        }
+
+        if !started_in_quote {
+            for wseg in split_unquoted_separators(raw_line) {
+                let trimmed = trim(wseg);
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let peeled = peel_wrapper(trimmed);
+                if peeled != trimmed {
+                    if let Some((seg, inner_prefix)) =
+                        extract_first_seg_prefix_inner(&peeled, pattern, depth + 1)
+                    {
+                        let trimmed_offset = trimmed.as_ptr() as usize - raw_line.as_ptr() as usize;
+                        let outer_prefix = &command[..line_start + trimmed_offset];
+                        return Some((seg, format!("{outer_prefix}{inner_prefix}")));
+                    }
+                }
+            }
+        }
+
+        if let Some(d) = detect_heredoc(&ml) {
+            delim = d;
+            indoc = true;
+        }
+    }
+    None
 }
 
 /// 実行位置にある一致コマンドの単純コマンド文字列をすべて取り出す (wrapper 展開を含む)。
@@ -693,5 +791,26 @@ mod tests {
         let offset = cmdpos_match_offset(cmd, CREATE, Mode::Execute).unwrap();
         assert_eq!(&cmd[offset..], "gh pr create --body-file /tmp/b.md");
         assert_eq!(&cmd[..offset], "echo \"gh pr create\" && ");
+    }
+
+    #[test]
+    fn escaped_semicolon_is_not_treated_as_separator() {
+        assert_eq!(
+            cmdpos_line(r"echo \;gh pr create --title x", CREATE, Mode::Execute),
+            None
+        );
+        assert_eq!(
+            cmdpos_line(r"echo \; gh pr create --title x", CREATE, Mode::Execute),
+            None
+        );
+    }
+
+    #[test]
+    fn descriptor_redirection_keeps_following_flags() {
+        let cmd = "gh pr create --title x 2>&1 --draft";
+        assert_eq!(
+            extract_exec_segments(cmd, CREATE),
+            vec!["gh pr create --title x 2>&1 --draft"]
+        );
     }
 }

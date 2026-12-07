@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::cmdpos::{cmdpos_match_offset, mask_pairs, slice_simple_command, Mode};
+use crate::cmdpos::{extract_first_segment_and_prefix, mask_pairs};
 
 pub const GH_POST_PREFIX: &str = r"(^|[^[:alnum:]_.-])gh([[:space:]]+-[^[:space:]]+([[:space:]]+[^-][^[:space:]]*)?)*[[:space:]]+";
 
@@ -159,6 +159,11 @@ pub fn tokenize(s: &str) -> Vec<String> {
                     if has {
                         tokens.push(std::mem::take(&mut tok));
                         has = false;
+                    }
+                }
+                '#' if !has => {
+                    while i + 1 < len && chars[i + 1] != '\n' {
+                        i += 1;
                     }
                 }
                 '"' | '\'' => {
@@ -409,9 +414,8 @@ pub fn effective_cwd(prefix: &str, cur: &str, home: &str, tmpdir: &str) -> Strin
 /// 実行位置にある `gh` コマンドの種別 (`"pr create"` 等) を返す。
 pub fn cmd_kind(cmd: &str) -> Option<String> {
     let pattern = format!(r"{GH_POST_PREFIX}(pr|issue|release|api)([[:space:]]|$)");
-    let offset = cmdpos_match_offset(cmd, &pattern, Mode::Execute)?;
-    let seg = slice_simple_command(cmd, offset);
-    let masked_seg = mask_pairs(seg);
+    let (seg, _) = extract_first_segment_and_prefix(cmd, &pattern)?;
+    let masked_seg = mask_pairs(&seg);
     let m = gh_kind_re().find(&masked_seg)?.as_str();
     let stripped = gh_strip_prefix_re().replace(m, "");
     let trimmed = stripped.trim();
@@ -425,12 +429,8 @@ pub fn cmd_kind(cmd: &str) -> Option<String> {
 /// 実行位置の `gh` から、その単純コマンドの終わりまで `(seg, prefix)` を返す。
 pub fn cmd_segment_and_prefix(cmd: &str) -> (String, String) {
     let pattern = format!(r"{GH_POST_PREFIX}(pr|issue|release|api)([[:space:]]|$)");
-    let Some(offset) = cmdpos_match_offset(cmd, &pattern, Mode::Execute) else {
-        return (cmd.to_string(), String::new());
-    };
-    let seg = slice_simple_command(cmd, offset).to_string();
-    let prefix = cmd[..offset].to_string();
-    (seg, prefix)
+    extract_first_segment_and_prefix(cmd, &pattern)
+        .unwrap_or_else(|| (cmd.to_string(), String::new()))
 }
 
 /// トークン列から `long_flag` / `short_flag` の値を出現順に抽出する。
@@ -668,11 +668,23 @@ pub fn is_draft_command(seg: &str) -> bool {
         if token == "--" {
             break;
         }
-        match token.as_str() {
-            "-d" | "--draft" | "-d=true" | "--draft=true" => draft = true,
-            t if t.starts_with("-d=") || t.starts_with("--draft=") => draft = false,
-            t if CREATE_VALUE_FLAGS.contains(&t) => skip_next = true,
-            _ => {}
+        if token == "-d" || token == "--draft" {
+            draft = true;
+            continue;
+        }
+        if let Some(val) = token
+            .strip_prefix("--draft=")
+            .or_else(|| token.strip_prefix("-d="))
+        {
+            match val {
+                "1" | "t" | "T" | "TRUE" | "true" | "True" => draft = true,
+                "0" | "f" | "F" | "FALSE" | "false" | "False" => draft = false,
+                _ => draft = false,
+            }
+            continue;
+        }
+        if CREATE_VALUE_FLAGS.contains(&token.as_str()) {
+            skip_next = true;
         }
     }
     draft
@@ -809,6 +821,27 @@ mod tests {
         assert!(!is_draft_command("gh pr create --title \"--draft\""));
         assert!(!is_draft_command("gh pr create --title \"fix -d bug\""));
         assert!(is_draft_command("gh pr create --title \"--draft\" --draft"));
+        assert!(!is_draft_command("gh pr create --title x # --draft"));
+        assert!(is_draft_command(
+            "gh pr create --title \"#notacomment\" --draft"
+        ));
+        assert!(is_draft_command("gh pr create --draft=TRUE"));
+        assert!(!is_draft_command("gh pr create --draft --draft=FALSE"));
+    }
+
+    #[test]
+    fn cmd_kind_and_segment_support_wrappers() {
+        let cmd_wrapped = "bash -c 'gh pr create -R owner/repo --body-file /tmp/b.md'";
+        assert_eq!(cmd_kind(cmd_wrapped).as_deref(), Some("pr create"));
+        let (seg, prefix) = cmd_segment_and_prefix(cmd_wrapped);
+        assert_eq!(seg, "gh pr create -R owner/repo --body-file /tmp/b.md");
+        assert_eq!(prefix, "");
+
+        let cmd_command = "cd /tmp && command gh pr create -R owner/repo --body b";
+        assert_eq!(cmd_kind(cmd_command).as_deref(), Some("pr create"));
+        let (seg2, prefix2) = cmd_segment_and_prefix(cmd_command);
+        assert_eq!(seg2, "gh pr create -R owner/repo --body b");
+        assert_eq!(prefix2, "cd /tmp && ");
     }
 
     #[test]

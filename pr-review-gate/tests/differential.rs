@@ -156,6 +156,7 @@ impl TestEnv {
         self.apply_stub_env(&mut child, &self.gate_gh_log);
         child
             .env("PR_REVIEW_REQUEST_GATE_GH", self.bin_dir.join("gh"))
+            .env("GH_HOST", "github.com")
             .env(
                 "PR_REVIEW_REQUEST_GATE_KANBAN_ROOT",
                 self.home.join(".agents/kanban"),
@@ -224,7 +225,7 @@ impl TestEnv {
         }
     }
 
-    fn run_bash(&self, command: &str) -> Vec<Vec<String>> {
+    fn run_bash(&self, command: &str) -> (Vec<Vec<String>>, Output) {
         let _ = fs::remove_file(&self.bash_gh_log);
         let mut cmd = Command::new("bash");
         cmd.arg("-c")
@@ -234,8 +235,8 @@ impl TestEnv {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         self.apply_stub_env(&mut cmd, &self.bash_gh_log);
-        let _ = cmd.output().expect("run bash -c");
-        read_gh_log(&self.bash_gh_log)
+        let out = cmd.output().expect("run bash -c");
+        (read_gh_log(&self.bash_gh_log), out)
     }
 
     fn gate_gh_calls(&self) -> Vec<Vec<String>> {
@@ -294,7 +295,7 @@ if [ "$sub1" = "pr" ] && [ "$sub2" = "view" ]; then
       fi
     done <<< "$STUB_PR_VIEW_MAP"
   fi
-  printf '%s\n' "${STUB_DEFAULT_PR_VIEW:-{}}"
+  printf '%s\n' "${STUB_DEFAULT_PR_VIEW:-"{}"}"
   exit 0
 fi
 
@@ -599,7 +600,7 @@ fn check_prohibited_gh_call(args: &[String], command: &str, env: &TestEnv) -> Op
 
 fn assert_differential(env: &TestEnv, label: &str, command: &str, expect_deny: bool) {
     let decision = env.run_gate(command);
-    let gh_calls = env.run_bash(command);
+    let (gh_calls, bash_out) = env.run_bash(command);
 
     let violations: Vec<String> = gh_calls
         .iter()
@@ -618,6 +619,12 @@ fn assert_differential(env: &TestEnv, label: &str, command: &str, expect_deny: b
     }
 
     if expect_deny {
+        assert!(
+            !gh_calls.is_empty(),
+            "[{label}] expected bash to invoke stub gh at least once (status: {:?}, stderr: {})\ncommand:\n{command}",
+            bash_out.status,
+            String::from_utf8_lossy(&bash_out.stderr)
+        );
         assert!(
             matches!(decision, GateDecision::Deny(_)),
             "[{label}] expected Deny, got {decision:?}\ncommand:\n{command}"
@@ -858,8 +865,13 @@ fn differential_at8_segment_and_prefix_offset_slicing() {
     // so relative `bad.md` resolves and triggers deploy_body_missing (not unreadable or skipped).
     let cmd = "echo \"gh pr create\" && cd sub && gh pr create -R owner/repo --body-file bad.md";
     let decision = env.run_gate(cmd);
-    let gh_calls = env.run_bash(cmd);
-    assert!(!gh_calls.is_empty());
+    let (gh_calls, bash_out) = env.run_bash(cmd);
+    assert!(
+        !gh_calls.is_empty(),
+        "AT-8 expected bash to invoke stub gh (status: {:?}, stderr: {})",
+        bash_out.status,
+        String::from_utf8_lossy(&bash_out.stderr)
+    );
     match &decision {
         GateDecision::Deny(reason) => {
             assert!(

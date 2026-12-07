@@ -293,21 +293,11 @@ impl<'a> Gate<'a> {
             let repo_opt = bash_post::extract_flag_values_tokenized(
                 seg,
                 "--repo",
-                None,
+                Some("-R"),
                 bash_post::EDIT_VALUE_FLAGS,
             )
             .into_iter()
-            .next()
-            .or_else(|| {
-                bash_post::extract_flag_values_tokenized(
-                    seg,
-                    "",
-                    Some("-R"),
-                    bash_post::EDIT_VALUE_FLAGS,
-                )
-                .into_iter()
-                .next()
-            })
+            .last()
             .unwrap_or_default();
             let missing = self.evaluate_conditions(&pr, &repo_opt);
             if !missing.is_empty() {
@@ -1236,8 +1226,9 @@ fn count_copilot_reviews(value: Option<&Value>) -> usize {
 }
 
 fn split_owner_name(repo: &str) -> (&str, &str) {
-    let owner = repo.split_once('/').map(|(o, _)| o).unwrap_or(repo);
-    let name = repo.rsplit_once('/').map(|(_, n)| n).unwrap_or(repo);
+    let mut parts = repo.rsplit('/');
+    let name = parts.next().unwrap_or(repo);
+    let owner = parts.next().unwrap_or(repo);
     (owner, name)
 }
 
@@ -3141,17 +3132,38 @@ mod tests {
             ),
         );
         assert!(got.unwrap().contains("PR #123"));
-        let recorded = calls.lock().unwrap();
-        assert!(
-            recorded.iter().any(|args| args
-                .windows(2)
-                .any(|w| w[0] == "--repo" && w[1] == "owner/repo")),
-            "expected --repo owner/repo in gh calls: {recorded:?}"
-        );
+        {
+            let recorded = calls.lock().unwrap();
+            assert!(
+                recorded.iter().any(|args| args
+                    .windows(2)
+                    .any(|w| w[0] == "--repo" && w[1] == "owner/repo")),
+                "expected --repo owner/repo in gh calls: {recorded:?}"
+            );
+        }
         assert_eq!(
             pr_number_from_edit("gh pr edit -R owner/repo 123 --add-reviewer alice"),
             Some("123".to_string())
         );
+
+        calls.lock().unwrap().clear();
+        let got_rep = run(
+            &t.env,
+            &gh,
+            &input(
+                "Bash",
+                json!({"command": "gh pr edit 123 -R fake/repo -R owner/repo --add-reviewer alice"}),
+            ),
+        );
+        assert!(got_rep.unwrap().contains("PR #123"));
+        let recorded_rep = calls.lock().unwrap();
+        assert!(
+            recorded_rep.iter().any(|args| args
+                .windows(2)
+                .any(|w| w[0] == "--repo" && w[1] == "owner/repo")),
+            "expected last -R owner/repo in gh calls: {recorded_rep:?}"
+        );
+        assert_eq!(split_owner_name("github.com/owner/repo"), ("owner", "repo"));
     }
 
     #[test]
