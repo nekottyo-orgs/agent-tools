@@ -1,0 +1,34 @@
+# pr-review-gate/ の build と回帰テスト。tool ごとに workflow を分ける。
+# CI の入口は ci-gate.yml に一本化した。PR では ci-gate が変更 path を見て pr-review-gate に当たるときだけ、
+# main への push では ci-gate が全 tool を対象にして、この workflow を workflow_call で呼ぶ。
+# (二重実行しないよう、pull_request と push の trigger は持たない)
+# workspace の root の Cargo.toml (release profile) と Cargo.lock は全 tool に効くので、ci-gate の path 判定で全 tool の変更として扱う。
+# toolchain の version (Rust 1.98) は手元の検証と同じ値に固定する。
+# action は .github/workflows/actions.lock に固定する (gh actions-lock で更新)。uses を tag 表記で書くのは、lockfile が commit と repo の identity を固定するため。
+name: pr-review-gate
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install 1.98 --profile minimal && rustup default 1.98
+
+      # テスト script は --locked でビルドするので、依存は先に取っておく
+      - name: Build
+        run: |
+          cargo fetch --locked
+          cargo build --release --locked -p pr-review-gate
+
+      - name: Test
+        run: bash pr-review-gate/tests/pr-review-gate.test.sh

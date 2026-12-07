@@ -1,0 +1,718 @@
+//! `hooks/_shared/github-post-body.sh` のうち `gh pr create` の本文取得・
+//! コマンド解析・repo/cwd/draft 解決に必要な処理の移植。
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
+use std::path::Path;
+use std::sync::OnceLock;
+
+use regex::Regex;
+
+use crate::cmdpos::{cmdpos_line, Mode};
+
+pub const GH_POST_PREFIX: &str = r"(^|[^[:alnum:]_.-])gh([[:space:]]+-[^[:space:]]+([[:space:]]+[^-][^[:space:]]*)?)*[[:space:]]+";
+
+fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+    cell.get_or_init(|| Regex::new(pattern).expect("static regex"))
+}
+
+fn var_ref_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(
+        &R,
+        r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+    )
+}
+
+fn gh_cmd_any_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(
+        &R,
+        &format!(r"{GH_POST_PREFIX}(pr|issue|release|api)([[:space:]]|$)"),
+    )
+}
+
+fn gh_kind_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(
+        &R,
+        &format!(
+            r"{GH_POST_PREFIX}(pr|issue|release)[[:space:]]+[a-z-]+|{GH_POST_PREFIX}api([[:space:]]|$)"
+        ),
+    )
+}
+
+fn gh_strip_prefix_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(
+        &R,
+        r".*gh([[:space:]]+-[^[:space:]]+([[:space:]]+[^-][^[:space:]]*)?)*[[:space:]]+",
+    )
+}
+
+/// 単純コマンド文字列をシェル引数トークンへ分解する (`_gh_post_tokenize` の移植)。
+pub fn tokenize(s: &str) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len();
+    let mut tokens = Vec::new();
+    let mut q: Option<char> = None;
+    let mut tok = String::new();
+    let mut pre_q = String::new();
+    let mut in_q = String::new();
+    let mut has = false;
+    let mut i = 0;
+
+    while i < len {
+        let c = chars[i];
+        if let Some(quote) = q {
+            if quote == '\'' {
+                if c == '\'' {
+                    tok = format!("{pre_q}{in_q}");
+                    q = None;
+                    pre_q.clear();
+                    in_q.clear();
+                } else {
+                    in_q.push(c);
+                }
+            } else if c == '\\' && i + 1 < len {
+                let next = chars[i + 1];
+                if next == '\n' {
+                    i += 1;
+                } else if matches!(next, '"' | '\\' | '$' | '`') {
+                    in_q.push(next);
+                    i += 1;
+                } else {
+                    in_q.push(c);
+                    in_q.push(next);
+                    i += 1;
+                }
+            } else if c == '"' {
+                tok = format!("{pre_q}{in_q}");
+                q = None;
+                pre_q.clear();
+                in_q.clear();
+            } else {
+                in_q.push(c);
+            }
+        } else {
+            match c {
+                '\\' => {
+                    if i + 1 < len {
+                        let next = chars[i + 1];
+                        i += 1;
+                        if next != '\n' {
+                            tok.push(next);
+                            has = true;
+                        }
+                    } else {
+                        tok.push(c);
+                        has = true;
+                    }
+                }
+                ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' => {
+                    if has {
+                        tokens.push(std::mem::take(&mut tok));
+                        has = false;
+                    }
+                }
+                '"' | '\'' => {
+                    q = Some(c);
+                    pre_q = std::mem::take(&mut tok);
+                    in_q.clear();
+                    has = true;
+                }
+                _ => {
+                    tok.push(c);
+                    has = true;
+                }
+            }
+        }
+        i += 1;
+    }
+    if let Some(quote) = q {
+        tok = format!("{pre_q}{quote}{in_q}");
+    }
+    if has {
+        tokens.push(tok);
+    }
+    tokens
+}
+
+/// トークン列から指定フラグの最初の値を取り出す (`--flag val` / `--flag=val`)。
+pub fn extract_flag_value(cmd: &str, flag: &str) -> String {
+    let tokens = tokenize(cmd);
+    let eq_prefix = format!("{flag}=");
+    for i in 0..tokens.len() {
+        let tok = &tokens[i];
+        if tok == flag {
+            return tokens.get(i + 1).cloned().unwrap_or_default();
+        }
+        if let Some(rest) = tok.strip_prefix(&eq_prefix) {
+            return rest.to_string();
+        }
+    }
+    String::new()
+}
+
+/// 指定されたいずれかのフラグが実トークンとして含まれるか。
+pub fn has_any_flag(cmd: &str, flags: &[&str]) -> bool {
+    let tokens = tokenize(cmd);
+    for tok in &tokens {
+        for f in flags {
+            if tok == f || (tok.starts_with(f) && tok[f.len()..].starts_with('=')) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 相対パス・`~` を基準ディレクトリで解決する。
+pub fn resolve_path(path: &str, cwd: &str, home: &str) -> String {
+    if path == "~" {
+        return home.to_string();
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return format!("{home}/{rest}");
+    }
+    if path.starts_with('/') {
+        return path.to_string();
+    }
+    if !cwd.is_empty() {
+        return format!("{cwd}/{path}");
+    }
+    path.to_string()
+}
+
+/// `$NAME` / `${NAME}` を prefix の単独代入と HOME / TMPDIR から展開する。
+pub fn expand_assigned_vars(value: &str, prefix: &str, home: &str, tmpdir: &str) -> String {
+    let mut current = value.to_string();
+    let mut seen: HashSet<String> = HashSet::new();
+    for _ in 0..8 {
+        let Some(caps) = var_ref_re().captures(&current) else {
+            break;
+        };
+        let tok = caps.get(0).unwrap().as_str().to_string();
+        let name = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .unwrap()
+            .as_str()
+            .to_string();
+        if !seen.insert(name.clone()) {
+            break;
+        }
+        let escaped_name = regex::escape(&name);
+        let assign_count_re = Regex::new(&format!(r"(^|[^[:alnum:]_]){escaped_name}=")).unwrap();
+        let n: usize = prefix
+            .split('\n')
+            .map(|line| assign_count_re.find_iter(line).count())
+            .sum();
+
+        let lit: String = if n == 0 {
+            let env_val = match name.as_str() {
+                "HOME" => home,
+                "TMPDIR" => tmpdir,
+                _ => break,
+            };
+            if env_val.is_empty() {
+                break;
+            }
+            env_val.to_string()
+        } else if n == 1 {
+            let for_read_re = Regex::new(&format!(
+                r"(^|[[:space:]])(for|read)([[:space:]].*)?[[:space:]]{escaped_name}([[:space:];]|$)"
+            ))
+            .unwrap();
+            if prefix.split('\n').any(|line| for_read_re.is_match(line)) {
+                break;
+            }
+            let assign_val_re = Regex::new(&format!(
+                r#"(^|.*[[:space:];&|])(export[[:space:]]+)?{escaped_name}=("([^"`]*)"|'([^']*)'|([^[:space:];&|"'`()]+))([[:space:];&|]|$).*"#
+            ))
+            .unwrap();
+            let found = prefix.split('\n').find_map(|line| {
+                let c = assign_val_re.captures(line)?;
+                c.get(4)
+                    .or_else(|| c.get(5))
+                    .or_else(|| c.get(6))
+                    .map(|m| m.as_str().to_string())
+            });
+            let Some(val) = found else {
+                break;
+            };
+            if val.contains("$(") || val.contains('`') || val.is_empty() {
+                break;
+            }
+            val
+        } else {
+            break;
+        };
+
+        current = current.replacen(&tok, &lit, 1);
+    }
+    current
+}
+
+/// 直書きの値が hook から読める形か。
+pub fn inline_readable(value: &str) -> bool {
+    !(value.is_empty()
+        || value.starts_with('"')
+        || value.starts_with('\'')
+        || value.contains('$')
+        || value.starts_with("<<"))
+}
+
+/// `gh` より前のコマンド列の `cd <dir>` を解決して基準ディレクトリを返す。
+pub fn effective_cwd(prefix: &str, cur: &str, home: &str, tmpdir: &str) -> String {
+    if prefix.chars().all(|c| c.is_whitespace()) {
+        return cur.to_string();
+    }
+    let chars: Vec<char> = prefix.chars().collect();
+    let len = chars.len();
+    let mut stmts: Vec<String> = Vec::new();
+    let mut q: Option<char> = None;
+    let mut seg = String::new();
+    let mut i = 0;
+
+    while i < len {
+        let c = chars[i];
+        if let Some(quote) = q {
+            if quote == '"' && c == '\\' && i + 1 < len {
+                seg.push(c);
+                seg.push(chars[i + 1]);
+                i += 2;
+                continue;
+            } else if c == quote {
+                q = None;
+            }
+            seg.push(c);
+        } else {
+            match c {
+                '"' | '\'' => {
+                    q = Some(c);
+                    seg.push(c);
+                }
+                '\\' => {
+                    if i + 1 < len {
+                        seg.push(c);
+                        seg.push(chars[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    seg.push(c);
+                }
+                ';' | '&' | '|' | '\n' => {
+                    if !seg.chars().all(|ch| ch.is_whitespace()) {
+                        stmts.push(std::mem::take(&mut seg));
+                    } else {
+                        seg.clear();
+                    }
+                }
+                _ => seg.push(c),
+            }
+        }
+        i += 1;
+    }
+    if !seg.chars().all(|ch| ch.is_whitespace()) {
+        stmts.push(seg);
+    }
+
+    let mut current = cur.to_string();
+    for stmt in stmts {
+        let tokens = tokenize(&stmt);
+        if tokens.is_empty() {
+            continue;
+        }
+        match tokens[0].as_str() {
+            "if" | "for" | "while" | "until" | "case" | "(" | "{" => {
+                return cur.to_string();
+            }
+            "cd" => {
+                let mut idx = 1usize;
+                while idx < tokens.len() {
+                    match tokens[idx].as_str() {
+                        "-P" | "-L" => idx += 1,
+                        "--" => {
+                            idx += 1;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                let raw_target = if idx >= tokens.len() {
+                    home.to_string()
+                } else {
+                    tokens[idx].clone()
+                };
+                if raw_target == "-" {
+                    return cur.to_string();
+                }
+                let target = expand_assigned_vars(&raw_target, prefix, home, tmpdir);
+                if !inline_readable(&target) {
+                    return cur.to_string();
+                }
+                current = resolve_path(&target, &current, home);
+            }
+            _ => {}
+        }
+    }
+    current
+}
+
+/// 実行位置にある `gh` コマンドの種別 (`"pr create"` 等) を返す。
+pub fn cmd_kind(cmd: &str) -> Option<String> {
+    let pattern = format!(r"{GH_POST_PREFIX}(pr|issue|release|api)([[:space:]]|$)");
+    let n = cmdpos_line(cmd, &pattern, Mode::Execute)?;
+    let line = cmd.split('\n').nth(n - 1)?;
+    let m = gh_kind_re().find(line)?.as_str();
+    let stripped = gh_strip_prefix_re().replace(m, "");
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(normalized)
+}
+
+/// 実行位置の `gh` から、その単純コマンドの終わりまで `(seg, prefix)` を返す。
+pub fn cmd_segment_and_prefix(cmd: &str) -> (String, String) {
+    let pattern = format!(r"{GH_POST_PREFIX}(pr|issue|release|api)([[:space:]]|$)");
+    let Some(n) = cmdpos_line(cmd, &pattern, Mode::Execute) else {
+        return (cmd.to_string(), String::new());
+    };
+    let lines: Vec<&str> = cmd.split('\n').collect();
+    let Some(&first_line) = lines.get(n - 1) else {
+        return (cmd.to_string(), String::new());
+    };
+    let Some(m) = gh_cmd_any_re().find(first_line) else {
+        return (cmd.to_string(), String::new());
+    };
+    let m_str = m.as_str();
+    let rest_lines = lines[n - 1..].join("\n");
+    let after_m = &rest_lines[m.end()..];
+    let chars: Vec<char> = after_m.chars().collect();
+    let mut out = String::from(m_str);
+    let mut q: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(quote) = q {
+            if quote == '"' && c == '\\' {
+                out.push(c);
+                if i + 1 < chars.len() {
+                    i += 1;
+                    out.push(chars[i]);
+                }
+                i += 1;
+                continue;
+            } else if c == quote {
+                q = None;
+            }
+        } else {
+            match c {
+                '"' | '\'' => q = Some(c),
+                '\\' => {
+                    out.push(c);
+                    if i + 1 < chars.len() {
+                        i += 1;
+                        out.push(chars[i]);
+                    }
+                    i += 1;
+                    continue;
+                }
+                ';' | '&' | '|' | '\n' => break,
+                _ => {}
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    let prefix = cmd
+        .split_once(&out)
+        .map(|(p, _)| p.to_string())
+        .unwrap_or_default();
+    (out, prefix)
+}
+
+fn has_escaped_newlines(body: &str) -> bool {
+    !body.contains('\n') && body.matches("\\n").count() >= 2
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BashBodyResult {
+    /// rc=0: 本文を取れた (`invalid_utf8` のときは `deploy_body_is_missing` 扱い)。
+    Ok { body: String, invalid_utf8: bool },
+    /// rc=1: 対象外。
+    NotTarget,
+    /// rc=2: 本文フラグはあるが読めない / JSON エスケープが残る。
+    Unreadable { reason: String },
+    /// rc=3: 書き込みだが散文を持たない。
+    NoProse,
+}
+
+fn unreadable_reason(detail: &str, escaped_body: bool) -> String {
+    let suffix = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(" [詳細: {detail}]")
+    };
+    if escaped_body {
+        format!(
+            "GitHub へ投稿する本文に、JSON 文字列用のエスケープが残っている (改行がリテラルの \\n のままで、実際の改行を 1 つも含まない)。本文中のリテラルの \\n を実際の改行へ戻し (jq -r で元の JSON から取り出すか、printf '%b' でエスケープを解く)、同じ投稿をやり直す。この gate に迂回路は無い。{suffix}"
+        )
+    } else {
+        format!(
+            "GitHub へ投稿する本文を hook が読めない形 (ヒアドキュメント・変数展開・stdin・複数行クォート・存在しないファイル) で渡している。本文を一度ファイルに書き出し、gh pr/issue は --body-file <path>、gh api は -F body=@<path> か --input <path> で渡してから、同じ投稿をやり直す。パスはリテラルで書く。変数を使うなら同じ呼び出しの中で gh より前にリテラルを 1 回だけ代入する (hook は展開前のコマンド文字列しか見られない)。gh issue/pr close の --comment はファイルを受け取れないので、gh issue/pr comment <番号> --body-file <path> で先に投稿してから、--comment を付けずに close する。この gate に迂回路は無い。{suffix}"
+        )
+    }
+}
+
+fn read_body_file(path_str: &str, eff_cwd: &str, home: &str) -> Result<(String, bool), String> {
+    let resolved = resolve_path(path_str, eff_cwd, home);
+    let path = Path::new(&resolved);
+    let mut file = File::open(path)
+        .map_err(|_| unreadable_reason(&format!("ファイルが読めない: {resolved}"), false))?;
+    let mut bytes = Vec::new();
+    if let Err(e) = file.read_to_end(&mut bytes) {
+        if e.kind() == ErrorKind::IsADirectory || e.raw_os_error() == Some(21) {
+            return Ok((String::new(), false));
+        }
+        // bash `cat "$path" 2>/dev/null || true` returns empty string on read error after `[ -r "$path" ]`.
+        return Ok((String::new(), false));
+    }
+    // bash `[ ! -r "$path" ]` also fails if path exists? Wait: File::open succeeds iff readable.
+    let _ = fs::metadata(path);
+    match String::from_utf8(bytes) {
+        // bash の $(cat "$path") と同じく末尾の連続する \n を除去する。
+        Ok(s) => Ok((s.trim_end_matches('\n').to_string(), false)),
+        Err(e) => {
+            let lossy = String::from_utf8_lossy(e.as_bytes())
+                .trim_end_matches('\n')
+                .to_string();
+            Ok((lossy, true))
+        }
+    }
+}
+
+/// `gh pr create` 用の `_gh_post_body_from_bash_regular` 移植。
+pub fn extract_create_body(
+    seg: &str,
+    prefix: &str,
+    cwd: &str,
+    home: &str,
+    tmpdir: &str,
+) -> BashBodyResult {
+    if !has_any_flag(
+        seg,
+        &[
+            "--body",
+            "-b",
+            "--body-file",
+            "-F",
+            "--comment",
+            "-c",
+            "--notes",
+            "-n",
+            "--notes-file",
+        ],
+    ) {
+        return BashBodyResult::NoProse;
+    }
+
+    let eff_cwd = effective_cwd(prefix, cwd, home, tmpdir);
+
+    let mut file = extract_flag_value(seg, "--body-file");
+    if file.is_empty() {
+        file = extract_flag_value(seg, "--notes-file");
+    }
+    if file.is_empty() {
+        file = extract_flag_value(seg, "-F");
+    }
+
+    let (body, invalid_utf8) = if !file.is_empty() {
+        if file == "-" {
+            return BashBodyResult::Unreadable {
+                reason: unreadable_reason("stdin (-) は検査不可", false),
+            };
+        }
+        let expanded = expand_assigned_vars(&file, prefix, home, tmpdir);
+        if !inline_readable(&expanded) {
+            return BashBodyResult::Unreadable {
+                reason: unreadable_reason(
+                    &format!("ファイルパスを展開できない: {expanded}"),
+                    false,
+                ),
+            };
+        }
+        match read_body_file(&expanded, &eff_cwd, home) {
+            Ok(res) => res,
+            Err(reason) => return BashBodyResult::Unreadable { reason },
+        }
+    } else {
+        // bash の value="$(gh_post_extract_flag_value ...)" と同じく末尾の連続する \n を除去する。
+        let mut value = extract_flag_value(seg, "--body")
+            .trim_end_matches('\n')
+            .to_string();
+        if value.is_empty() {
+            value = extract_flag_value(seg, "-b")
+                .trim_end_matches('\n')
+                .to_string();
+        }
+        if value.is_empty() {
+            value = extract_flag_value(seg, "--notes")
+                .trim_end_matches('\n')
+                .to_string();
+        }
+        if value.is_empty() {
+            value = extract_flag_value(seg, "-n")
+                .trim_end_matches('\n')
+                .to_string();
+        }
+        if !inline_readable(&value) {
+            return BashBodyResult::Unreadable {
+                reason: unreadable_reason("直書き本文を展開・解釈できない", false),
+            };
+        }
+        (value, false)
+    };
+
+    if body.is_empty() {
+        return BashBodyResult::NoProse;
+    }
+    if has_escaped_newlines(&body) {
+        return BashBodyResult::Unreadable {
+            reason: unreadable_reason("改行なしでリテラルの \\n が 2 か所以上", true),
+        };
+    }
+    BashBodyResult::Ok { body, invalid_utf8 }
+}
+
+/// `gh pr create` のトークン列から `--draft` / `-d` の最後の指定を読む。
+pub fn is_draft_command(seg: &str) -> bool {
+    let mut draft = false;
+    for token in tokenize(seg) {
+        match token.as_str() {
+            "-d" | "--draft" | "-d=true" | "--draft=true" => draft = true,
+            "-d=false" | "--draft=false" => draft = false,
+            _ => {}
+        }
+    }
+    draft
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_draft_command_matches_shell_token_scan() {
+        assert!(is_draft_command("gh pr create --draft=false --draft"));
+        assert!(!is_draft_command("gh pr create --draft --draft=false"));
+        assert!(!is_draft_command("gh pr create --draft=yes"));
+        assert!(!is_draft_command(r#"gh pr create --title "x --draft""#));
+        assert!(is_draft_command("gh pr create --draft false"));
+        assert!(is_draft_command("gh pr create -d=false -d=true"));
+        assert!(!is_draft_command("gh pr create -d=true -d=false"));
+    }
+
+    #[test]
+    fn tokenize_handles_quotes_escapes_and_unclosed() {
+        assert_eq!(
+            tokenize(r#"gh pr create --title "a \"b\" c" --body 'x --draft'"#),
+            vec![
+                "gh",
+                "pr",
+                "create",
+                "--title",
+                "a \"b\" c",
+                "--body",
+                "x --draft"
+            ]
+        );
+        assert_eq!(
+            tokenize("gh pr create --body \"unclosed"),
+            vec!["gh", "pr", "create", "--body", "\"unclosed"]
+        );
+    }
+
+    #[test]
+    fn expand_assigned_vars_handles_quotes_and_rejects_ambiguous() {
+        assert_eq!(
+            expand_assigned_vars("$GH_REPO", r#"GH_REPO="acme/widget""#, "/home/u", "/tmp"),
+            "acme/widget"
+        );
+        assert_eq!(
+            expand_assigned_vars("$GH_HOST", "GH_HOST='github.com'", "/home/u", "/tmp"),
+            "github.com"
+        );
+        // 2 回代入は展開しない
+        assert_eq!(
+            expand_assigned_vars("$GH_REPO", "GH_REPO=a/b; GH_REPO=c/d", "/home/u", "/tmp"),
+            "$GH_REPO"
+        );
+        // コマンド置換は展開しない
+        assert_eq!(
+            expand_assigned_vars("$GH_REPO", "GH_REPO=$(echo a/b)", "/home/u", "/tmp"),
+            "$GH_REPO"
+        );
+    }
+
+    #[test]
+    fn extract_create_body_strips_trailing_newlines_like_command_substitution() {
+        let dir = std::env::temp_dir().join(format!("prg-bash-post-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let escaped = dir.join("escaped.md");
+        fs::write(&escaped, "line1\\nline2\\nline3\n\n").unwrap();
+        for flag in ["--body-file", "-F"] {
+            let cmd = format!("gh pr create -R acme/widget {flag} {}", escaped.display());
+            match extract_create_body(&cmd, "", "/tmp", "/home/u", "/tmp") {
+                BashBodyResult::Unreadable { reason } => {
+                    assert!(
+                        reason.contains("改行なしでリテラルの \\n が 2 か所以上"),
+                        "{reason}"
+                    );
+                }
+                other => panic!("expected Unreadable for {flag}, got {other:?}"),
+            }
+        }
+
+        let only_nl = dir.join("only-nl.md");
+        fs::write(&only_nl, "\n\n").unwrap();
+        let cmd_empty = format!(
+            "gh pr create -R acme/widget --body-file {}",
+            only_nl.display()
+        );
+        assert_eq!(
+            extract_create_body(&cmd_empty, "", "/tmp", "/home/u", "/tmp"),
+            BashBodyResult::NoProse
+        );
+
+        let inline_escaped = "gh pr create -R acme/widget --body 'line1\\nline2\\nline3\n\n'";
+        match extract_create_body(inline_escaped, "", "/tmp", "/home/u", "/tmp") {
+            BashBodyResult::Unreadable { reason } => {
+                assert!(
+                    reason.contains("改行なしでリテラルの \\n が 2 か所以上"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected Unreadable for inline trailing nl, got {other:?}"),
+        }
+
+        let inline_only_nl = "gh pr create -R acme/widget --body '\n'";
+        match extract_create_body(inline_only_nl, "", "/tmp", "/home/u", "/tmp") {
+            BashBodyResult::Unreadable { reason } => {
+                assert!(
+                    reason.contains("直書き本文を展開・解釈できない"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected Unreadable for inline only nl, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

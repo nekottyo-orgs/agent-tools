@@ -15,6 +15,7 @@ bash_gates=false
 herdr_timeline=false
 inbox_core=false
 secret_scan=false
+pr_review_gate=false
 
 case "${1-}" in
   '')
@@ -41,6 +42,11 @@ case "${1-}" in
           secret_scan=true
           ;;
       esac
+      case "$file" in
+        pr-review-gate/*|Cargo.toml|Cargo.lock|.github/workflows/pr-review-gate.yml|.github/workflows/actions.lock)
+          pr_review_gate=true
+          ;;
+      esac
     done
     ;;
   --all)
@@ -49,6 +55,7 @@ case "${1-}" in
     herdr_timeline=true
     inbox_core=true
     secret_scan=true
+    pr_review_gate=true
     ;;
   *)
     printf 'usage: %s [--all]\n' "$0" >&2
@@ -60,3 +67,4 @@ printf 'bash_gates=%s\n' "$bash_gates"
 printf 'herdr_timeline=%s\n' "$herdr_timeline"
 printf 'inbox_core=%s\n' "$inbox_core"
 printf 'secret_scan=%s\n' "$secret_scan"
+printf 'pr_review_gate=%s\n' "$pr_review_gate"
