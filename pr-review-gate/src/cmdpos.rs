@@ -35,11 +35,11 @@ fn assignment_re() -> &'static Regex {
 }
 fn heredoc_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    re(&R, r#"<<-?[ \t]*['"]?[A-Za-z_][A-Za-z0-9_]*"#)
+    re(&R, r#"<<-?[ \t]*([^ \t\n;&|()<>$`]+)"#)
 }
 fn heredoc_prefix_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    re(&R, r#"^<<-?[ \t]*['"]?"#)
+    re(&R, r#"^<<-?[ \t]*"#)
 }
 fn peel_passthrough_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -64,6 +64,8 @@ struct MaskedLine {
     byte_map: Vec<usize>,
     /// `masked` 内の閉じた `__Q__` の開始バイト位置と内側文字列。
     closed_quotes: Vec<(usize, String)>,
+    /// `raw_line` 内で最初に非クォート状態が始まるバイト位置。
+    unquoted_tail_start: usize,
 }
 
 fn push_char_mapped(masked: &mut String, byte_map: &mut Vec<usize>, c: char, orig_byte: usize) {
@@ -88,6 +90,7 @@ fn mask_line(raw_line: &str, inq: &mut Option<char>) -> Option<MaskedLine> {
     let mut quote_inner = String::new();
     let mut quote_orig_start = 0usize;
     let started_in_quote = inq.is_some();
+    let mut first_close_after: Option<usize> = None;
 
     while let Some((idx, c)) = it.next() {
         if let Some(q) = *inq {
@@ -105,6 +108,9 @@ fn mask_line(raw_line: &str, inq: &mut Option<char>) -> Option<MaskedLine> {
                 push_str_mapped(&mut masked, &mut byte_map, "__Q__", quote_orig_start);
                 closed_quotes.push((q_masked_start, std::mem::take(&mut quote_inner)));
                 *inq = None;
+                if started_in_quote && first_close_after.is_none() {
+                    first_close_after = Some(idx + c.len_utf8());
+                }
             } else {
                 quote_inner.push(c);
             }
@@ -116,7 +122,7 @@ fn mask_line(raw_line: &str, inq: &mut Option<char>) -> Option<MaskedLine> {
                 if let Some((next_idx, next_c)) = it.next() {
                     if matches!(
                         next_c,
-                        '"' | '\'' | ';' | '&' | '|' | '(' | ')' | '{' | '}' | '`' | '$'
+                        '"' | '\'' | ';' | '&' | '|' | '(' | ')' | '{' | '}' | '`' | '$' | '<'
                     ) {
                         push_str_mapped(&mut masked, &mut byte_map, "__E__", idx);
                     } else {
@@ -145,10 +151,17 @@ fn mask_line(raw_line: &str, inq: &mut Option<char>) -> Option<MaskedLine> {
         push_str_mapped(&mut masked, &mut byte_map, "__Q__", quote_orig_start);
     }
 
+    let unquoted_tail_start = if started_in_quote {
+        first_close_after.unwrap_or(raw_line.len())
+    } else {
+        0
+    };
+
     Some(MaskedLine {
         masked,
         byte_map,
         closed_quotes,
+        unquoted_tail_start,
     })
 }
 
@@ -176,6 +189,38 @@ fn unescape_double_quoted(s: &str) -> String {
     out
 }
 
+fn extract_leading_quoted_arg(s: &str) -> Option<String> {
+    let mut chars = s.char_indices();
+    let (_, quote) = chars.next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    if quote == '\'' {
+        for (idx, c) in chars {
+            if c == '\'' {
+                let tail = &s[idx + 1..];
+                if tail.is_empty() || tail.starts_with([' ', '\t']) {
+                    return Some(s[1..idx].to_string());
+                }
+                return None;
+            }
+        }
+        return None;
+    }
+    while let Some((idx, c)) = chars.next() {
+        if c == '\\' {
+            let _ = chars.next();
+        } else if c == '"' {
+            let tail = &s[idx + 1..];
+            if tail.is_empty() || tail.starts_with([' ', '\t']) {
+                return Some(unescape_double_quoted(&s[1..idx]));
+            }
+            return None;
+        }
+    }
+    None
+}
+
 /// wrapper を剥がせるだけ剥がす。剥がせなければ入力をそのまま返す。
 fn peel_wrapper(input: &str) -> String {
     let mut seg = input.to_string();
@@ -190,7 +235,11 @@ fn peel_wrapper(input: &str) -> String {
             while let Some(opt) = shell_opt_re().find(&rest) {
                 rest = trim(&rest[opt.end()..]).to_string();
             }
-            seg = rest;
+            if let Some(extracted) = extract_leading_quoted_arg(&rest) {
+                seg = extracted;
+            } else {
+                seg = rest;
+            }
             continue;
         }
         let chars: Vec<char> = seg.chars().collect();
@@ -213,45 +262,18 @@ fn peel_wrapper(input: &str) -> String {
     }
 }
 
-/// クォート外の `;`, `&`, `|` で文字列を分割する。
-fn split_unquoted_separators(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut it = s.char_indices();
-    let mut q: Option<char> = None;
-    let mut seg_start = 0usize;
-
-    while let Some((idx, c)) = it.next() {
-        if let Some(quote) = q {
-            if quote == '"' && c == '\\' {
-                let _ = it.next();
-            } else if c == quote {
-                q = None;
-            }
-            continue;
-        }
-        match c {
-            '\\' => {
-                let _ = it.next();
-            }
-            '"' | '\'' => q = Some(c),
-            ';' | '&' | '|' => {
-                out.push(&s[seg_start..idx]);
-                seg_start = idx + c.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    out.push(&s[seg_start..]);
-    out
+fn is_redirect_amp(prev: Option<char>, next: Option<char>) -> bool {
+    matches!(prev, Some('>' | '<')) || next == Some('>')
 }
 
-/// `start` 位置からクォート外の `;`, `&`, `|`, `\n` まで単純コマンドを切り出す。
+/// クォート外の `;`, `&`, `|` で文字列を分割する。
 /// `2>&1` や `&>` のようなリダイレクトの `&` は区切りとして扱わない。
-pub fn slice_simple_command(s: &str, start: usize) -> &str {
-    let tail = &s[start..];
-    let mut it = tail.char_indices().peekable();
+fn split_unquoted_separators(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut it = s.char_indices().peekable();
     let mut q: Option<char> = None;
     let mut prev: Option<char> = None;
+    let mut seg_start = 0usize;
 
     while let Some((idx, c)) = it.next() {
         if let Some(quote) = q {
@@ -270,22 +292,130 @@ pub fn slice_simple_command(s: &str, start: usize) -> &str {
         }
         match c {
             '\\' => {
+                let _ = it.next();
+                prev = None;
+                continue;
+            }
+            '"' | '\'' => q = Some(c),
+            '&' => {
+                let next_c = it.peek().map(|&(_, nc)| nc);
+                if !is_redirect_amp(prev, next_c) {
+                    out.push(&s[seg_start..idx]);
+                    seg_start = idx + c.len_utf8();
+                }
+            }
+            ';' | '|' => {
+                out.push(&s[seg_start..idx]);
+                seg_start = idx + c.len_utf8();
+            }
+            _ => {}
+        }
+        prev = Some(c);
+    }
+    out.push(&s[seg_start..]);
+    out
+}
+
+fn is_inside_backtick_at(s: &str, pos: usize) -> bool {
+    let line_start = s[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let mut it = s[line_start..pos].chars();
+    let mut q: Option<char> = None;
+    let mut in_bt = false;
+    while let Some(c) = it.next() {
+        match q {
+            Some('\'') => {
+                if c == '\'' {
+                    q = None;
+                }
+            }
+            Some('"') => {
+                if c == '\\' {
+                    let _ = it.next();
+                } else if c == '"' {
+                    q = None;
+                } else if c == '`' {
+                    in_bt = !in_bt;
+                }
+            }
+            Some(_) => {}
+            None => match c {
+                '\\' => {
+                    let _ = it.next();
+                }
+                '\'' | '"' => q = Some(c),
+                '`' => in_bt = !in_bt,
+                _ => {}
+            },
+        }
+    }
+    in_bt
+}
+
+/// `start` 位置からクォート外の `;`, `&`, `|`, `\n` および外側の `)`, `` ` ``, `}` まで単純コマンドを切り出す。
+/// `2>&1` や `&>` のようなリダイレクトの `&`、および内側の `$(...)` / `` `...` `` / `${...}` は区切りとして扱わない。
+pub fn slice_simple_command(s: &str, start: usize) -> &str {
+    let tail = &s[start..];
+    let started_in_backtick = is_inside_backtick_at(s, start);
+    let mut it = tail.char_indices().peekable();
+    let mut q: Option<char> = None;
+    let mut prev: Option<char> = None;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut in_inline_backtick = false;
+
+    while let Some((idx, c)) = it.next() {
+        if let Some(quote) = q {
+            if quote == '"' && c == '\\' {
                 if let Some((_, next_c)) = it.next() {
                     prev = Some(next_c);
                 } else {
                     prev = Some(c);
                 }
                 continue;
+            } else if c == quote {
+                q = None;
+            }
+            prev = Some(c);
+            continue;
+        }
+        match c {
+            '\\' => {
+                let _ = it.next();
+                prev = None;
+                continue;
             }
             '"' | '\'' => q = Some(c),
-            '&' => {
-                let is_dup_redir = matches!(prev, Some('>' | '<'));
-                let is_both_redir = it.peek().map(|&(_, nc)| nc == '>').unwrap_or(false);
-                if !is_dup_redir && !is_both_redir {
+            '`' => {
+                if started_in_backtick {
+                    return &tail[..idx];
+                }
+                in_inline_backtick = !in_inline_backtick;
+            }
+            '(' if !in_inline_backtick => {
+                paren_depth += 1;
+            }
+            ')' if !in_inline_backtick => {
+                if paren_depth == 0 {
+                    return &tail[..idx];
+                }
+                paren_depth -= 1;
+            }
+            '{' if !in_inline_backtick => {
+                brace_depth += 1;
+            }
+            '}' if !in_inline_backtick => {
+                if brace_depth == 0 {
+                    return &tail[..idx];
+                }
+                brace_depth -= 1;
+            }
+            '&' if paren_depth == 0 && brace_depth == 0 && !in_inline_backtick => {
+                let next_c = it.peek().map(|&(_, nc)| nc);
+                if !is_redirect_amp(prev, next_c) {
                     return &tail[..idx];
                 }
             }
-            ';' | '|' | '\n' => {
+            ';' | '|' | '\n' if paren_depth == 0 && brace_depth == 0 && !in_inline_backtick => {
                 return &tail[..idx];
             }
             _ => {}
@@ -327,21 +457,55 @@ fn exec_match_in_masked(masked: &str, m: regex::Match<'_>, mode: Mode) -> Option
     }
 }
 
-fn detect_heredoc(ml: &MaskedLine) -> Option<String> {
+fn detect_heredoc(ml: &MaskedLine, raw_line: &str) -> Option<String> {
+    let bytes = ml.masked.as_bytes();
     for m in heredoc_re().find_iter(&ml.masked) {
+        if m.start() > 0 && bytes[m.start() - 1] == b'<' {
+            continue;
+        }
         let prefix_len = heredoc_prefix_re()
             .find(&ml.masked[m.start()..m.end()])
             .map(|p| p.end())
             .unwrap_or(0);
         let delim_start = m.start() + prefix_len;
-        let d = &ml.masked[delim_start..m.end()];
-        if d == "__Q__" {
-            if let Some((_, inner)) = ml.closed_quotes.iter().find(|(pos, _)| *pos == delim_start) {
-                return Some(inner.clone());
+        let delim_end = m.end();
+        let mut resolved = String::new();
+        let mut i = delim_start;
+        let mut valid = true;
+        while i < delim_end {
+            if ml.masked[i..].starts_with("__Q__") {
+                if let Some((_, inner)) = ml.closed_quotes.iter().find(|(pos, _)| *pos == i) {
+                    resolved.push_str(inner);
+                    i += 5;
+                } else {
+                    valid = false;
+                    break;
+                }
+            } else if ml.masked[i..].starts_with("__E__") {
+                if let Some(&orig_bs) = ml.byte_map.get(i) {
+                    if let Some(ch) = raw_line[orig_bs + 1..].chars().next() {
+                        resolved.push(ch);
+                    }
+                }
+                i += 5;
+            } else if ml.masked.as_bytes()[i] == b'\\' {
+                i += 1;
+                if i < delim_end {
+                    let ch = ml.masked[i..].chars().next().unwrap();
+                    resolved.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    resolved.push('\\');
+                }
+            } else {
+                let ch = ml.masked[i..].chars().next().unwrap();
+                resolved.push(ch);
+                i += ch.len_utf8();
             }
-            continue;
         }
-        return Some(d.to_string());
+        if valid {
+            return Some(resolved);
+        }
     }
     None
 }
@@ -350,6 +514,146 @@ fn detect_heredoc(ml: &MaskedLine) -> Option<String> {
 struct MatchHit {
     line: usize,
     cmd_offset: Option<usize>,
+}
+
+enum WalkCtrl {
+    Continue,
+    Stop,
+}
+
+enum WalkEvent<'a> {
+    Direct {
+        line_nr: usize,
+        abs_start: usize,
+    },
+    Wrapper {
+        line_nr: usize,
+        wrapper_abs_start: usize,
+        peeled: &'a str,
+    },
+}
+
+struct PendingQuote {
+    start_line: usize,
+    abs_start: usize,
+    buf: String,
+}
+
+fn walk_command(
+    command: &str,
+    pattern: &Regex,
+    mode: Mode,
+    mut on_event: impl FnMut(WalkEvent<'_>) -> WalkCtrl,
+) {
+    let mut indoc = false;
+    let mut delim = String::new();
+    let mut inq: Option<char> = None;
+    let mut pending_quote: Option<PendingQuote> = None;
+
+    for (idx, (line_start, raw_line)) in iter_lines_with_offsets(command).into_iter().enumerate() {
+        let line_nr = idx + 1;
+        if indoc {
+            if trim(raw_line) == delim {
+                indoc = false;
+            }
+            continue;
+        }
+        let started_in_quote = inq.is_some();
+        let Some(ml) = mask_line(raw_line, &mut inq) else {
+            if let Some(pq) = pending_quote.as_mut() {
+                pq.buf.push('\n');
+                pq.buf.push_str(raw_line);
+            }
+            continue;
+        };
+
+        for m in pattern.find_iter(&ml.masked) {
+            if let Some(masked_cmd_start) = exec_match_in_masked(&ml.masked, m, mode) {
+                if let Some(&orig_start) = ml.byte_map.get(masked_cmd_start) {
+                    let abs_start = line_start + orig_start;
+                    if matches!(
+                        on_event(WalkEvent::Direct { line_nr, abs_start }),
+                        WalkCtrl::Stop
+                    ) {
+                        return;
+                    }
+                }
+            }
+        }
+
+        if mode != Mode::NoPeel {
+            if started_in_quote {
+                if let Some(mut pq) = pending_quote.take() {
+                    pq.buf.push('\n');
+                    pq.buf.push_str(&raw_line[..ml.unquoted_tail_start]);
+                    let trimmed = trim(&pq.buf);
+                    if !trimmed.is_empty() {
+                        let peeled = peel_wrapper(trimmed);
+                        if peeled != trimmed {
+                            let trim_lead = trimmed.as_ptr() as usize - pq.buf.as_ptr() as usize;
+                            if matches!(
+                                on_event(WalkEvent::Wrapper {
+                                    line_nr: pq.start_line,
+                                    wrapper_abs_start: pq.abs_start + trim_lead,
+                                    peeled: &peeled,
+                                }),
+                                WalkCtrl::Stop
+                            ) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let tail = &raw_line[ml.unquoted_tail_start..];
+            let segs = split_unquoted_separators(tail);
+            let ends_in_quote = inq.is_some();
+            let complete_count = if ends_in_quote {
+                segs.len().saturating_sub(1)
+            } else {
+                segs.len()
+            };
+
+            for wseg in &segs[..complete_count] {
+                let trimmed = trim(wseg);
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let peeled = peel_wrapper(trimmed);
+                if peeled != trimmed {
+                    let trimmed_offset = trimmed.as_ptr() as usize - raw_line.as_ptr() as usize;
+                    if matches!(
+                        on_event(WalkEvent::Wrapper {
+                            line_nr,
+                            wrapper_abs_start: line_start + trimmed_offset,
+                            peeled: &peeled,
+                        }),
+                        WalkCtrl::Stop
+                    ) {
+                        return;
+                    }
+                }
+            }
+
+            if ends_in_quote {
+                if let Some(last_seg) = segs.last() {
+                    let trimmed = last_seg.trim_start_matches([' ', '\t']);
+                    let trimmed_offset = trimmed.as_ptr() as usize - raw_line.as_ptr() as usize;
+                    pending_quote = Some(PendingQuote {
+                        start_line: line_nr,
+                        abs_start: line_start + trimmed_offset,
+                        buf: trimmed.to_string(),
+                    });
+                }
+            }
+        }
+
+        if let Some(d) = detect_heredoc(&ml, raw_line) {
+            delim = d;
+            indoc = true;
+        }
+    }
 }
 
 /// 実行位置で最初に一致した行番号 (1 始まり)。
@@ -391,58 +695,30 @@ fn extract_first_seg_prefix_inner(
     if depth > 8 {
         return None;
     }
-    let mut indoc = false;
-    let mut delim = String::new();
-    let mut inq: Option<char> = None;
-
-    for (line_start, raw_line) in iter_lines_with_offsets(command) {
-        if indoc {
-            if trim(raw_line) == delim {
-                indoc = false;
+    let mut found = None;
+    walk_command(command, pattern, Mode::Execute, |ev| match ev {
+        WalkEvent::Direct { abs_start, .. } => {
+            let seg = slice_simple_command(command, abs_start).to_string();
+            let prefix = command[..abs_start].to_string();
+            found = Some((seg, prefix));
+            WalkCtrl::Stop
+        }
+        WalkEvent::Wrapper {
+            wrapper_abs_start,
+            peeled,
+            ..
+        } => {
+            if let Some((seg, inner_prefix)) =
+                extract_first_seg_prefix_inner(peeled, pattern, depth + 1)
+            {
+                let outer_prefix = &command[..wrapper_abs_start];
+                found = Some((seg, format!("{outer_prefix}{inner_prefix}")));
+                return WalkCtrl::Stop;
             }
-            continue;
+            WalkCtrl::Continue
         }
-        let started_in_quote = inq.is_some();
-        let Some(ml) = mask_line(raw_line, &mut inq) else {
-            continue;
-        };
-
-        for m in pattern.find_iter(&ml.masked) {
-            if let Some(masked_cmd_start) = exec_match_in_masked(&ml.masked, m, Mode::Execute) {
-                if let Some(&orig_start) = ml.byte_map.get(masked_cmd_start) {
-                    let abs_start = line_start + orig_start;
-                    let seg = slice_simple_command(command, abs_start).to_string();
-                    let prefix = command[..abs_start].to_string();
-                    return Some((seg, prefix));
-                }
-            }
-        }
-
-        if !started_in_quote {
-            for wseg in split_unquoted_separators(raw_line) {
-                let trimmed = trim(wseg);
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let peeled = peel_wrapper(trimmed);
-                if peeled != trimmed {
-                    if let Some((seg, inner_prefix)) =
-                        extract_first_seg_prefix_inner(&peeled, pattern, depth + 1)
-                    {
-                        let trimmed_offset = trimmed.as_ptr() as usize - raw_line.as_ptr() as usize;
-                        let outer_prefix = &command[..line_start + trimmed_offset];
-                        return Some((seg, format!("{outer_prefix}{inner_prefix}")));
-                    }
-                }
-            }
-        }
-
-        if let Some(d) = detect_heredoc(&ml) {
-            delim = d;
-            indoc = true;
-        }
-    }
-    None
+    });
+    found
 }
 
 /// 実行位置にある一致コマンドの単純コマンド文字列をすべて取り出す (wrapper 展開を含む)。
@@ -464,53 +740,20 @@ fn extract_exec_segments_inner(
     if depth > 8 {
         return;
     }
-    let mut indoc = false;
-    let mut delim = String::new();
-    let mut inq: Option<char> = None;
-
-    for (line_start, raw_line) in iter_lines_with_offsets(command) {
-        if indoc {
-            if trim(raw_line) == delim {
-                indoc = false;
-            }
-            continue;
+    walk_command(command, pattern, Mode::Execute, |ev| match ev {
+        WalkEvent::Direct { abs_start, .. } => {
+            out.push(
+                slice_simple_command(command, abs_start)
+                    .trim_end_matches([' ', '\t'])
+                    .to_string(),
+            );
+            WalkCtrl::Continue
         }
-        let started_in_quote = inq.is_some();
-        let Some(ml) = mask_line(raw_line, &mut inq) else {
-            continue;
-        };
-
-        for m in pattern.find_iter(&ml.masked) {
-            if let Some(masked_cmd_start) = exec_match_in_masked(&ml.masked, m, Mode::Execute) {
-                if let Some(&orig_start) = ml.byte_map.get(masked_cmd_start) {
-                    let abs_start = line_start + orig_start;
-                    out.push(
-                        slice_simple_command(command, abs_start)
-                            .trim_end_matches([' ', '\t'])
-                            .to_string(),
-                    );
-                }
-            }
+        WalkEvent::Wrapper { peeled, .. } => {
+            extract_exec_segments_inner(peeled, pattern, depth + 1, out);
+            WalkCtrl::Continue
         }
-
-        if !started_in_quote {
-            for wseg in split_unquoted_separators(raw_line) {
-                let wseg = trim(wseg);
-                if wseg.is_empty() {
-                    continue;
-                }
-                let peeled = peel_wrapper(wseg);
-                if peeled != wseg {
-                    extract_exec_segments_inner(&peeled, pattern, depth + 1, out);
-                }
-            }
-        }
-
-        if let Some(d) = detect_heredoc(&ml) {
-            delim = d;
-            indoc = true;
-        }
-    }
+    });
 }
 
 fn iter_lines_with_offsets(command: &str) -> Vec<(usize, &str)> {
@@ -529,74 +772,59 @@ fn iter_lines_with_offsets(command: &str) -> Vec<(usize, &str)> {
 }
 
 fn scan_matches(command: &str, pattern: &str, mode: Mode, all: bool) -> Vec<MatchHit> {
-    let pattern = match Regex::new(pattern) {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
+    let Ok(pattern) = Regex::new(pattern) else {
+        return Vec::new();
     };
-    let mut out = Vec::new();
-    let mut indoc = false;
-    let mut delim = String::new();
-    let mut inq: Option<char> = None;
+    scan_matches_inner(command, &pattern, mode, 0, all)
+}
 
-    for (idx, (line_start, raw_line)) in iter_lines_with_offsets(command).into_iter().enumerate() {
-        let nr = idx + 1;
-        if indoc {
-            if trim(raw_line) == delim {
-                indoc = false;
-            }
-            continue;
-        }
-        let started_in_quote = inq.is_some();
-        let Some(ml) = mask_line(raw_line, &mut inq) else {
-            continue;
-        };
-
-        let mut emitted = false;
-        for m in pattern.find_iter(&ml.masked) {
-            if let Some(masked_cmd_start) = exec_match_in_masked(&ml.masked, m, mode) {
-                let cmd_offset = ml.byte_map.get(masked_cmd_start).map(|o| line_start + *o);
-                out.push(MatchHit {
-                    line: nr,
-                    cmd_offset,
-                });
-                emitted = true;
-                if !all {
-                    return out;
-                }
-            }
-        }
-
-        if mode != Mode::NoPeel && !started_in_quote {
-            for wseg in split_unquoted_separators(raw_line) {
-                let wseg = trim(wseg);
-                if wseg.is_empty() {
-                    continue;
-                }
-                let peeled = peel_wrapper(wseg);
-                if peeled == wseg {
-                    continue;
-                }
-                let hits = scan_matches(&peeled, pattern.as_str(), mode, all);
-                if !hits.is_empty() {
-                    if !emitted {
-                        out.push(MatchHit {
-                            line: nr,
-                            cmd_offset: None,
-                        });
-                    }
-                    if !all {
-                        return out;
-                    }
-                    break;
-                }
-            }
-        }
-
-        if let Some(d) = detect_heredoc(&ml) {
-            delim = d;
-            indoc = true;
-        }
+fn scan_matches_inner(
+    command: &str,
+    pattern: &Regex,
+    mode: Mode,
+    depth: usize,
+    all: bool,
+) -> Vec<MatchHit> {
+    if depth > 8 {
+        return Vec::new();
     }
+    let mut out = Vec::new();
+    let mut last_emitted_line: Option<usize> = None;
+    walk_command(command, pattern, mode, |ev| match ev {
+        WalkEvent::Direct { line_nr, abs_start } => {
+            out.push(MatchHit {
+                line: line_nr,
+                cmd_offset: Some(abs_start),
+            });
+            last_emitted_line = Some(line_nr);
+            if all {
+                WalkCtrl::Continue
+            } else {
+                WalkCtrl::Stop
+            }
+        }
+        WalkEvent::Wrapper {
+            line_nr, peeled, ..
+        } => {
+            if last_emitted_line == Some(line_nr) && all {
+                return WalkCtrl::Continue;
+            }
+            let hits = scan_matches_inner(peeled, pattern, mode, depth + 1, all);
+            if !hits.is_empty() {
+                if last_emitted_line != Some(line_nr) {
+                    out.push(MatchHit {
+                        line: line_nr,
+                        cmd_offset: None,
+                    });
+                    last_emitted_line = Some(line_nr);
+                }
+                if !all {
+                    return WalkCtrl::Stop;
+                }
+            }
+            WalkCtrl::Continue
+        }
+    });
     out
 }
 
@@ -811,6 +1039,75 @@ mod tests {
         assert_eq!(
             extract_exec_segments(cmd, CREATE),
             vec!["gh pr create --title x 2>&1 --draft"]
+        );
+    }
+
+    #[test]
+    fn regression_round1_wrapper_redirect_and_slice_and_quotes_and_heredoc() {
+        // Logic MUST-1: split_unquoted_separators keeps 2>&1 / &> inside wrapper
+        assert_eq!(
+            extract_exec_segments("command gh pr create --draft 2>&1 --reviewer alice", CREATE),
+            vec!["gh pr create --draft 2>&1 --reviewer alice"]
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "env gh pr create --draft &>/dev/null --reviewer alice",
+                CREATE
+            ),
+            vec!["gh pr create --draft &>/dev/null --reviewer alice"]
+        );
+
+        // Logic MUST-2: wrapper on line where multiline quote closes
+        let mq_wrapper = "echo \"hello\nworld\" && bash -c 'gh pr create --title \"no draft\"'";
+        assert_eq!(cmdpos_line(mq_wrapper, CREATE, Mode::Execute), Some(2));
+        assert_eq!(
+            extract_exec_segments(mq_wrapper, CREATE),
+            vec!["gh pr create --title \"no draft\""]
+        );
+
+        // Security MUST-2: multiline bash -c '...'
+        let ml_bash_c = "bash -c '\ngh pr create --title x\n'";
+        assert_eq!(cmdpos_line(ml_bash_c, CREATE, Mode::Execute), Some(1));
+        assert_eq!(
+            extract_exec_segments(ml_bash_c, CREATE),
+            vec!["gh pr create --title x"]
+        );
+
+        // Logic MUST-4: partially quoted heredoc delimiter
+        let pq_heredoc1 = "cat <<\"\"EOF\nhello\nEOF\ngh pr create --title x";
+        assert_eq!(cmdpos_line(pq_heredoc1, CREATE, Mode::Execute), Some(4));
+        let pq_heredoc2 = "cat <<'E'OF\nhello\nEOF\ngh pr create --title x";
+        assert_eq!(cmdpos_line(pq_heredoc2, CREATE, Mode::Execute), Some(4));
+        let pq_heredoc3 = "cat <<E'O'F\nhello\nEOF\ngh pr create --title x";
+        assert_eq!(cmdpos_line(pq_heredoc3, CREATE, Mode::Execute), Some(4));
+        // Also non-quoted delimiter with hyphen, here-string, escaped <<
+        let hyphen_heredoc = "cat <<EOF-1\nhello\nEOF-1\ngh pr create --title x";
+        assert_eq!(cmdpos_line(hyphen_heredoc, CREATE, Mode::Execute), Some(4));
+        let herestring = "cat <<<EOF\ngh pr create --title x";
+        assert_eq!(cmdpos_line(herestring, CREATE, Mode::Execute), Some(2));
+        let escaped_lt = "echo \\<<EOF\ngh pr create --title x";
+        assert_eq!(cmdpos_line(escaped_lt, CREATE, Mode::Execute), Some(2));
+
+        // Security MUST-1: slice_simple_command stops at ), `, } outside quotes (respecting nesting)
+        assert_eq!(
+            extract_exec_segments("echo $(gh pr create --title x) --draft", CREATE),
+            vec!["gh pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments("echo `gh pr create --title x` --draft", CREATE),
+            vec!["gh pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments("cat <(gh pr create --title x) --draft", CREATE),
+            vec!["gh pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments("gh pr create --title $(date) --draft", CREATE),
+            vec!["gh pr create --title $(date) --draft"]
+        );
+        assert_eq!(
+            extract_exec_segments("gh pr create --title `date` --draft", CREATE),
+            vec!["gh pr create --title `date` --draft"]
         );
     }
 }

@@ -118,7 +118,7 @@ pub enum CiClass {
     Pending,
 }
 
-/// statusCheckRollup の conclusion / state を連結して分類する (現行 awk/grep と同じ部分一致)。
+/// statusCheckRollup の conclusion / state / status を連結して分類する。
 pub fn classify_checks(checks: &[String]) -> Option<CiClass> {
     let joined = checks.join(" ");
     if joined.is_empty() {
@@ -130,8 +130,17 @@ pub fn classify_checks(checks: &[String]) -> Option<CiClass> {
         "CANCELLED",
         "ACTION_REQUIRED",
         "ERROR",
+        "STARTUP_FAILURE",
+        "STALE",
     ];
-    let pending = ["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED"];
+    let pending = [
+        "PENDING",
+        "IN_PROGRESS",
+        "QUEUED",
+        "EXPECTED",
+        "WAITING",
+        "REQUESTED",
+    ];
     if failure.iter().any(|p| joined.contains(p)) {
         Some(CiClass::Failure)
     } else if pending.iter().any(|p| joined.contains(p)) {
@@ -141,15 +150,17 @@ pub fn classify_checks(checks: &[String]) -> Option<CiClass> {
     }
 }
 
-/// jq の `.conclusion // .state // ""` 相当。
+/// CheckRun の `conclusion` (空文字・null でない場合) -> StatusContext の `state` -> CheckRun の `status` の順に参照する。
 pub fn check_classification(value: &serde_json::Value) -> String {
-    jq_or_string(value.get("conclusion"))
-        .or_else(|| jq_or_string(value.get("state")))
+    jq_or_nonempty_string(value.get("conclusion"))
+        .or_else(|| jq_or_nonempty_string(value.get("state")))
+        .or_else(|| jq_or_nonempty_string(value.get("status")))
         .unwrap_or_default()
 }
 
-fn jq_or_string(value: Option<&serde_json::Value>) -> Option<String> {
+fn jq_or_nonempty_string(value: Option<&serde_json::Value>) -> Option<String> {
     match value {
+        Some(serde_json::Value::String(s)) if s.is_empty() => None,
         Some(serde_json::Value::String(s)) => Some(s.clone()),
         Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) | None => None,
         Some(other) => Some(other.to_string()),
@@ -317,6 +328,38 @@ mod tests {
             .collect();
         assert_eq!(checks, vec!["SUCCESS", "PENDING", "IN_PROGRESS", ""]);
         assert_eq!(classify_checks(&checks), Some(CiClass::Pending));
+    }
+
+    #[test]
+    fn regression_round1_checkrun_empty_conclusion_and_status() {
+        let v = json!([
+            {"__typename": "CheckRun", "name": "CI", "status": "IN_PROGRESS", "conclusion": ""},
+        ]);
+        let checks: Vec<String> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(check_classification)
+            .collect();
+        assert_eq!(classify_checks(&checks), Some(CiClass::Pending));
+
+        for status in ["IN_PROGRESS", "QUEUED", "WAITING", "REQUESTED"] {
+            let item = json!({"__typename": "CheckRun", "status": status, "conclusion": ""});
+            assert_eq!(
+                classify_checks(&[check_classification(&item)]),
+                Some(CiClass::Pending),
+                "{status}"
+            );
+        }
+        for concl in ["STARTUP_FAILURE", "STALE"] {
+            let item =
+                json!({"__typename": "CheckRun", "status": "COMPLETED", "conclusion": concl});
+            assert_eq!(
+                classify_checks(&[check_classification(&item)]),
+                Some(CiClass::Failure),
+                "{concl}"
+            );
+        }
     }
 
     #[test]

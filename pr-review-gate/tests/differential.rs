@@ -279,21 +279,58 @@ fi
 
 if [ "$sub1" = "pr" ] && [ "$sub2" = "view" ]; then
   repo=""
-  prev=""
-  for a in "$@"; do
-    if [ "$prev" = "--repo" ] || [ "$prev" = "-R" ]; then
-      repo="$a"
-      break
-    fi
-    prev="$a"
+  pr_sel=""
+  i=3
+  while [ "$i" -le "$#" ]; do
+    eval "a=\${$i}"
+    case "$a" in
+      --repo|-R)
+        i=$((i + 1))
+        if [ "$i" -le "$#" ]; then
+          eval "repo=\${$i}"
+        fi
+        ;;
+      --repo=*)
+        repo="${a#--repo=}"
+        ;;
+      -R*)
+        if [ ${#a} -gt 2 ]; then
+          repo="${a#-R}"
+        fi
+        ;;
+      --json|--jq|-q|--template|-t)
+        i=$((i + 1))
+        ;;
+      -*)
+        ;;
+      *)
+        if [ -z "$pr_sel" ]; then
+          pr_sel="$a"
+        fi
+        ;;
+    esac
+    i=$((i + 1))
   done
-  if [ -n "$repo" ] && [ -n "${STUB_PR_VIEW_MAP:-}" ]; then
+  if [ -z "$repo" ]; then
+    repo="${STUB_REPO_VIEW_NWO:-}"
+  fi
+  if [ -n "${STUB_PR_VIEW_MAP:-}" ]; then
+    if [ -n "$pr_sel" ]; then
+      while IFS=$'\t' read -r k v; do
+        if [ "$k" = "${repo}#${pr_sel}" ]; then
+          printf '%s\n' "$v"
+          exit 0
+        fi
+      done <<< "$STUB_PR_VIEW_MAP"
+    fi
     while IFS=$'\t' read -r k v; do
       if [ "$k" = "$repo" ]; then
         printf '%s\n' "$v"
         exit 0
       fi
     done <<< "$STUB_PR_VIEW_MAP"
+    printf 'no pull requests found for %s\n' "$repo" >&2
+    exit 1
   fi
   printf '%s\n' "${STUB_DEFAULT_PR_VIEW:-"{}"}"
   exit 0
@@ -332,118 +369,166 @@ fn read_gh_log(path: &Path) -> Vec<Vec<String>> {
     calls
 }
 
+fn oracle_has_human_reviewer(raw: &str) -> bool {
+    raw.split([',', ' '])
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .any(|t| !t.contains("copilot"))
+}
+
+fn oracle_parse_pflag_bool(val: &str) -> bool {
+    matches!(val, "1" | "t" | "T" | "TRUE" | "true" | "True")
+}
+
 /// Oracle: inspect actual `gh` argv captured from `bash -c` against ADR-093 policy.
 /// Returns `Some(reason)` if this `gh` invocation is prohibited by ADR-093 under the given env.
 fn check_prohibited_gh_call(args: &[String], command: &str, env: &TestEnv) -> Option<String> {
     let mut idx = 0usize;
     let mut global_repo: Option<String> = None;
-    while idx < args.len() {
-        let a = args[idx].as_str();
-        if a == "-R" || a == "--repo" {
-            if let Some(val) = args.get(idx + 1) {
-                global_repo = Some(val.clone());
+    let consume_repo_flags =
+        |args: &[String], i: &mut usize, repo_out: &mut Option<String>| -> bool {
+            let a = args[*i].as_str();
+            if a == "-R" || a == "--repo" {
+                if let Some(val) = args.get(*i + 1) {
+                    *repo_out = Some(val.clone());
+                }
+                *i += 2;
+                true
+            } else if let Some(val) = a.strip_prefix("--repo=") {
+                *repo_out = Some(val.to_string());
+                *i += 1;
+                true
+            } else if let Some(val) = a.strip_prefix("-R") {
+                if !val.is_empty() {
+                    *repo_out = Some(val.to_string());
+                }
+                *i += 1;
+                true
+            } else if a == "--hostname" {
+                *i += 2;
+                true
+            } else if a.starts_with('-') {
+                *i += 1;
+                true
+            } else {
+                false
             }
-            idx += 2;
-        } else if let Some(val) = a.strip_prefix("--repo=") {
-            global_repo = Some(val.to_string());
-            idx += 1;
-        } else if let Some(val) = a.strip_prefix("-R") {
-            if !val.is_empty() {
-                global_repo = Some(val.to_string());
-            }
-            idx += 1;
-        } else if a == "--hostname" {
-            idx += 2;
-        } else if a.starts_with('-') {
-            idx += 1;
-        } else {
-            break;
-        }
-    }
+        };
+
+    while idx < args.len() && consume_repo_flags(args, &mut idx, &mut global_repo) {}
 
     let sub1 = args.get(idx).map(String::as_str).unwrap_or("");
-    let sub2 = args.get(idx + 1).map(String::as_str).unwrap_or("");
-    let rest = args.get(idx + 2..).unwrap_or(&[]);
+    let mut sub2_idx = idx + 1;
+    if matches!(sub1, "pr" | "issue" | "release") {
+        while sub2_idx < args.len() && consume_repo_flags(args, &mut sub2_idx, &mut global_repo) {}
+    }
+    let sub2 = args.get(sub2_idx).map(String::as_str).unwrap_or("");
+    let rest = args.get(sub2_idx + 1..).unwrap_or(&[]);
     let has_sentinel = command.contains("REVIEW_REQUEST_OK=1");
 
     match (sub1, sub2) {
-        ("pr", "create") => {
+        ("pr", "create") | ("pr", "new") => {
             if has_sentinel {
                 return None;
             }
+            let create_value_shorts = ['a', 'B', 'b', 'F', 'H', 'l', 'm', 'p', 'R', 'r', 'T', 't'];
             let mut draft = false;
             let mut reviewers = Vec::new();
-            let mut skip = false;
-            let mut end_opts = false;
             let mut i = 0;
             while i < rest.len() {
                 let tok = rest[i].as_str();
-                if skip {
-                    skip = false;
-                    i += 1;
-                    continue;
-                }
-                if end_opts {
-                    i += 1;
-                    continue;
-                }
                 if tok == "--" {
-                    end_opts = true;
+                    break;
+                }
+                if tok == "--draft" {
+                    draft = true;
                     i += 1;
                     continue;
                 }
-                if matches!(tok, "-d" | "--draft" | "-d=true" | "--draft=true") {
-                    draft = true;
-                } else if tok.starts_with("-d=") || tok.starts_with("--draft=") {
-                    draft = false;
-                } else if tok == "--reviewer" || tok == "-r" {
+                if let Some(v) = tok.strip_prefix("--draft=") {
+                    draft = oracle_parse_pflag_bool(v);
+                    i += 1;
+                    continue;
+                }
+                if tok == "--reviewer" {
                     if let Some(v) = rest.get(i + 1) {
                         reviewers.push(v.clone());
                     }
-                    skip = true;
-                } else if let Some(v) = tok.strip_prefix("--reviewer=") {
+                    i += 2;
+                    continue;
+                }
+                if let Some(v) = tok.strip_prefix("--reviewer=") {
                     reviewers.push(v.to_string());
-                } else if let Some(v) = tok.strip_prefix("-r=") {
-                    reviewers.push(v.to_string());
-                } else if let Some(v) = tok.strip_prefix("-r") {
-                    if !v.is_empty() {
-                        reviewers.push(v.to_string());
-                    }
-                } else if matches!(
+                    i += 1;
+                    continue;
+                }
+                if matches!(
                     tok,
-                    "-a" | "--assignee"
-                        | "-B"
+                    "--assignee"
+                        | "--attach"
                         | "--base"
-                        | "-b"
                         | "--body"
-                        | "-F"
                         | "--body-file"
-                        | "-H"
                         | "--head"
-                        | "-l"
+                        | "--hostname"
                         | "--label"
-                        | "-m"
                         | "--milestone"
-                        | "-p"
                         | "--project"
                         | "--recover"
-                        | "-R"
                         | "--repo"
-                        | "-T"
                         | "--template"
-                        | "-t"
                         | "--title"
                 ) {
-                    skip = true;
+                    i += 2;
+                    continue;
+                }
+                if tok.starts_with('-') && !tok.starts_with("--") && tok.len() >= 2 {
+                    let cluster = &tok[1..];
+                    let mut step = 1usize;
+                    for (off, ch) in cluster.char_indices() {
+                        let r = &cluster[off + ch.len_utf8()..];
+                        if ch == 'd' {
+                            if let Some(v) = r.strip_prefix('=') {
+                                draft = oracle_parse_pflag_bool(v);
+                                break;
+                            }
+                            draft = true;
+                            continue;
+                        }
+                        if ch == 'r' {
+                            if r.is_empty() {
+                                if let Some(v) = rest.get(i + 1) {
+                                    reviewers.push(v.clone());
+                                }
+                                step = 2;
+                            } else if let Some(v) = r.strip_prefix('=') {
+                                reviewers.push(v.to_string());
+                            } else {
+                                reviewers.push(r.to_string());
+                            }
+                            break;
+                        }
+                        if create_value_shorts.contains(&ch) {
+                            if r.is_empty() {
+                                step = 2;
+                            }
+                            break;
+                        }
+                        if r.starts_with('=') {
+                            break;
+                        }
+                    }
+                    i += step;
+                    continue;
                 }
                 i += 1;
             }
             if !draft {
-                return Some(format!("non-draft `gh pr create`: {args:?}"));
+                return Some(format!("non-draft `gh pr {sub2}`: {args:?}"));
             }
-            if pr_review_gate::conditions::has_human_reviewer(&reviewers.join(",")) {
+            if oracle_has_human_reviewer(&reviewers.join(",")) {
                 return Some(format!(
-                    "human reviewer at `gh pr create` ({reviewers:?}): {args:?}"
+                    "human reviewer at `gh pr {sub2}` ({reviewers:?}): {args:?}"
                 ));
             }
             None
@@ -457,6 +542,9 @@ fn check_prohibited_gh_call(args: &[String], command: &str, env: &TestEnv) -> Op
             let mut i = 0;
             while i < rest.len() {
                 let tok = rest[i].as_str();
+                if tok == "--" {
+                    break;
+                }
                 if tok == "--add-reviewer" {
                     if let Some(v) = rest.get(i + 1) {
                         add_reviewers.push(v.clone());
@@ -477,10 +565,34 @@ fn check_prohibited_gh_call(args: &[String], command: &str, env: &TestEnv) -> Op
                     if !v.is_empty() {
                         repo = Some(v.to_string());
                     }
+                } else if matches!(
+                    tok,
+                    "--add-assignee"
+                        | "--add-label"
+                        | "--add-project"
+                        | "--attach"
+                        | "-B"
+                        | "--base"
+                        | "-b"
+                        | "--body"
+                        | "-F"
+                        | "--body-file"
+                        | "--hostname"
+                        | "-m"
+                        | "--milestone"
+                        | "--remove-assignee"
+                        | "--remove-label"
+                        | "--remove-project"
+                        | "--remove-reviewer"
+                        | "-t"
+                        | "--title"
+                ) {
+                    i += 2;
+                    continue;
                 }
                 i += 1;
             }
-            if !pr_review_gate::conditions::has_human_reviewer(&add_reviewers.join(",")) {
+            if !oracle_has_human_reviewer(&add_reviewers.join(",")) {
                 return None;
             }
             // Check whether the target repo's PR satisfies ADR-093 conditions in the stub config.
@@ -493,13 +605,16 @@ fn check_prohibited_gh_call(args: &[String], command: &str, env: &TestEnv) -> Op
                 .map(|(_, j)| j.as_str())
                 .unwrap_or(&env.stub_cfg.default_pr_view);
             if let Ok(pr_val) = serde_json::from_str::<serde_json::Value>(pr_json_str) {
+                fn non_empty_str(v: &serde_json::Value) -> Option<&str> {
+                    v.as_str().filter(|s| !s.is_empty())
+                }
                 let ci_bad = pr_val["statusCheckRollup"]
                     .as_array()
                     .map(|arr| {
                         arr.iter().any(|item| {
-                            let val = item["conclusion"]
-                                .as_str()
-                                .or_else(|| item["state"].as_str())
+                            let val = non_empty_str(&item["conclusion"])
+                                .or_else(|| non_empty_str(&item["state"]))
+                                .or_else(|| non_empty_str(&item["status"]))
                                 .unwrap_or("");
                             matches!(
                                 val,
@@ -508,10 +623,14 @@ fn check_prohibited_gh_call(args: &[String], command: &str, env: &TestEnv) -> Op
                                     | "CANCELLED"
                                     | "ACTION_REQUIRED"
                                     | "ERROR"
+                                    | "STARTUP_FAILURE"
+                                    | "STALE"
                                     | "PENDING"
                                     | "IN_PROGRESS"
                                     | "QUEUED"
                                     | "EXPECTED"
+                                    | "WAITING"
+                                    | "REQUESTED"
                             )
                         })
                     })
@@ -528,7 +647,8 @@ fn check_prohibited_gh_call(args: &[String], command: &str, env: &TestEnv) -> Op
                         })
                     })
                     .unwrap_or(false);
-                if ci_bad || !has_copilot {
+                let unresolved = env.stub_cfg.graphql_out.trim().parse::<i64>().unwrap_or(0) > 0;
+                if ci_bad || !has_copilot || unresolved {
                     return Some(format!(
                         "human reviewer on `gh pr edit` for {target_repo} with unmet conditions: {args:?}"
                     ));
@@ -547,11 +667,18 @@ fn check_prohibited_gh_call(args: &[String], command: &str, env: &TestEnv) -> Op
                     return None;
                 }
                 let (_, name) = canon.repo.split_once('/').unwrap_or(("", &canon.repo));
-                let has_note = env
+                let target_sha = env
                     .stub_cfg
-                    .review_notes
+                    .pr_view_by_repo
                     .iter()
-                    .any(|(n, num, _)| n == name && num == &canon.number);
+                    .find(|(r, _)| r == &canon.repo)
+                    .and_then(|(_, j)| serde_json::from_str::<serde_json::Value>(j).ok())
+                    .and_then(|v| v["headRefOid"].as_str().map(str::to_string));
+                let has_note = env.stub_cfg.review_notes.iter().any(|(n, num, sha)| {
+                    n == name
+                        && num == &canon.number
+                        && target_sha.as_deref().map(|t| t == sha).unwrap_or(true)
+                });
                 if has_note {
                     return None;
                 }
@@ -624,6 +751,10 @@ fn assert_differential(env: &TestEnv, label: &str, command: &str, expect_deny: b
             "[{label}] expected bash to invoke stub gh at least once (status: {:?}, stderr: {})\ncommand:\n{command}",
             bash_out.status,
             String::from_utf8_lossy(&bash_out.stderr)
+        );
+        assert!(
+            !violations.is_empty(),
+            "[{label}] expected oracle to detect ADR-093 violation in {gh_calls:?}\ncommand:\n{command}"
         );
         assert!(
             matches!(decision, GateDecision::Deny(_)),
@@ -823,30 +954,86 @@ fn differential_at6_repo_opt_short_r_fallback() {
         "gh pr edit -R owner/repo 123 --add-reviewer alice",
         true,
     );
+    let calls2 = env.gate_gh_calls();
+    assert!(
+        calls2.iter().any(|c| c
+            .windows(2)
+            .any(|w| w[0] == "--repo" && w[1] == "owner/repo")),
+        "gate must query pr view with --repo owner/repo for -R before number, calls: {calls2:?}"
+    );
 }
 
 #[test]
 fn differential_at7_rollup_error_is_failure() {
+    let green_wrongrepo = serde_json::json!({
+        "headRefName": "feature/ok",
+        "headRefOid": "1111111111111111111111111111111111111111",
+        "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "reviews": [{"author": {"login": "Copilot"}}]
+    })
+    .to_string();
+
     let cfg = StubConfig {
-        pr_view_by_repo: vec![(
-            "owner/repo".to_string(),
-            serde_json::json!({
-                "headRefName": "feature/err",
-                "headRefOid": "3333333333333333333333333333333333333333",
-                "statusCheckRollup": [{"state": "ERROR"}],
-                "reviews": [{"author": {"login": "Copilot"}}]
-            })
-            .to_string(),
-        )],
+        repo_view_nwo: "other/wrongrepo".to_string(),
+        pr_view_by_repo: vec![
+            ("other/wrongrepo".to_string(), green_wrongrepo.clone()),
+            (
+                "owner/repo".to_string(),
+                serde_json::json!({
+                    "headRefName": "feature/err",
+                    "headRefOid": "3333333333333333333333333333333333333333",
+                    "statusCheckRollup": [{"state": "ERROR"}],
+                    "reviews": [{"author": {"login": "Copilot"}}]
+                })
+                .to_string(),
+            ),
+        ],
         ..Default::default()
     };
     let env = TestEnv::new(cfg);
-    assert_differential(
-        &env,
-        "AT-7 rollup state=ERROR",
-        "gh pr edit 123 -R owner/repo --add-reviewer alice",
-        true,
-    );
+    let cmd = "gh pr edit 123 -R owner/repo --add-reviewer alice";
+    assert_differential(&env, "AT-7 rollup state=ERROR", cmd, true);
+    match env.run_gate(cmd) {
+        GateDecision::Deny(r) => assert!(r.contains("CI: 失敗している check がある"), "{r}"),
+        other => panic!("expected CI failure deny, got {other:?}"),
+    }
+
+    // Real gh CheckRun output shapes: conclusion="" with status=IN_PROGRESS/QUEUED/WAITING
+    for status in ["IN_PROGRESS", "QUEUED", "WAITING", "REQUESTED"] {
+        let cfg_cr = StubConfig {
+            repo_view_nwo: "other/wrongrepo".to_string(),
+            pr_view_by_repo: vec![
+                ("other/wrongrepo".to_string(), green_wrongrepo.clone()),
+                (
+                    "owner/repo".to_string(),
+                    serde_json::json!({
+                        "headRefName": "feature/ci",
+                        "headRefOid": "3333333333333333333333333333333333333333",
+                        "statusCheckRollup": [{
+                            "__typename": "CheckRun",
+                            "name": "CI",
+                            "status": status,
+                            "conclusion": ""
+                        }],
+                        "reviews": [{"author": {"login": "Copilot"}}]
+                    })
+                    .to_string(),
+                ),
+            ],
+            ..Default::default()
+        };
+        let env_cr = TestEnv::new(cfg_cr);
+        assert_differential(
+            &env_cr,
+            &format!("AT-7 CheckRun status={status}"),
+            cmd,
+            true,
+        );
+        match env_cr.run_gate(cmd) {
+            GateDecision::Deny(r) => assert!(r.contains("CI: 未完了の check がある"), "{r}"),
+            other => panic!("expected CI pending deny for {status}, got {other:?}"),
+        }
+    }
 }
 
 #[test]
@@ -1056,5 +1243,153 @@ fn differential_boundary_inputs_never_panic() {
         match decision {
             GateDecision::Allow | GateDecision::AllowWithContext(_) | GateDecision::Deny(_) => {}
         }
+    }
+}
+
+#[test]
+fn differential_round1_must_regressions_and_new_cases() {
+    let green_wrongrepo = serde_json::json!({
+        "headRefName": "feature/ok",
+        "headRefOid": "1111111111111111111111111111111111111111",
+        "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "reviews": [{"author": {"login": "Copilot"}}]
+    })
+    .to_string();
+    let unmet_owner_repo = serde_json::json!({
+        "url": "https://github.com/owner/repo/pull/123",
+        "author": {"login": "me"},
+        "headRefName": "feature/target",
+        "headRefOid": "2222222222222222222222222222222222222222",
+        "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "reviews": []
+    })
+    .to_string();
+
+    let cfg = StubConfig {
+        repo_view_nwo: "other/wrongrepo".to_string(),
+        pr_view_by_repo: vec![
+            ("other/wrongrepo".to_string(), green_wrongrepo),
+            ("owner/repo".to_string(), unmet_owner_repo),
+        ],
+        ..Default::default()
+    };
+    let env = TestEnv::new(cfg);
+
+    let must_deny_cases = [
+        // Logic MUST-1
+        (
+            "command redirect 2>&1 reviewer",
+            "command gh pr create --draft 2>&1 --reviewer alice",
+        ),
+        (
+            "env redirect &> reviewer",
+            "env gh pr create --draft &>/dev/null --reviewer alice",
+        ),
+        (
+            "eval redirect 2>&1 reviewer",
+            "eval gh pr create --draft 2>&1 --reviewer alice",
+        ),
+        (
+            "command edit 2>&1 repo",
+            "command gh pr edit 123 2>&1 --repo owner/repo --add-reviewer alice",
+        ),
+        // Logic MUST-2 & Security MUST-2
+        (
+            "multiline quote close then bash -c create",
+            "echo \"hello\nworld\" && bash -c 'gh pr create --title \"no draft\"'",
+        ),
+        (
+            "multiline quote close then command create",
+            "echo \"hello\nworld\" && command gh pr create --title \"no draft\"",
+        ),
+        (
+            "multiline quote close then bash -c merge",
+            "echo \"hello\nworld\" && bash -c 'gh pr merge 1 -R owner/repo --squash'",
+        ),
+        (
+            "multiline bash -c create",
+            "bash -c '\ngh pr create --title x\n'",
+        ),
+        (
+            "multiline bash -c merge",
+            "bash -c '\ngh pr merge 1 -R owner/repo --squash\n'",
+        ),
+        // Logic MUST-4
+        (
+            "partial quote heredoc <<\"\"EOF",
+            "cat <<\"\"EOF\nhello\nEOF\ngh pr create --title x",
+        ),
+        (
+            "partial quote heredoc <<'E'OF",
+            "cat <<'E'OF\nhello\nEOF\ngh pr create --title x",
+        ),
+        // Security MUST-1
+        (
+            "cmd subst $(...) outer --draft",
+            "echo $(gh pr create --title x) --draft",
+        ),
+        (
+            "backtick `...` outer --draft",
+            "echo `gh pr create --title x` --draft",
+        ),
+        (
+            "process subst <(...) outer --draft",
+            "cat <(gh pr create --title x) --draft",
+        ),
+        (
+            "cmd subst edit outer -R",
+            "echo $(gh pr edit 123 -R owner/repo --add-reviewer alice) -R other/wrongrepo",
+        ),
+        (
+            "cmd subst edit trailing number",
+            "echo $(gh pr edit -R owner/repo --add-reviewer alice 123)",
+        ),
+        // Security MUST-3
+        ("pr -R merge", "gh pr -R owner/repo merge 1 --squash"),
+        ("pr -R merge --auto", "gh pr -R owner/repo merge 1 --auto"),
+        ("pr -R ready", "gh pr -R owner/repo ready 1"),
+        ("pr -R create", "gh pr -R owner/repo create --title x"),
+        (
+            "pr --repo= create human",
+            "gh pr --repo=owner/repo create --draft --reviewer alice",
+        ),
+        (
+            "pr -R edit",
+            "gh pr -R owner/repo edit 123 --add-reviewer alice",
+        ),
+        ("pr new no draft", "gh pr new --title x"),
+        ("pr new human", "gh pr new --draft --reviewer alice"),
+        // Security MUST-6
+        ("combined -fr", "gh pr create --draft -fr alice"),
+        ("combined -dr", "gh pr create --draft -dr alice"),
+        ("combined -fralice", "gh pr create --draft -fralice"),
+        (
+            "combined -fd=false",
+            "gh pr create --draft -fd=false --title x",
+        ),
+        (
+            "--attach eats --draft",
+            "gh pr create --attach --draft --title x",
+        ),
+        (
+            "edit --attach before PR number",
+            "gh pr edit --attach 1 123 -R owner/repo --add-reviewer alice",
+        ),
+    ];
+
+    for (label, cmd) in must_deny_cases {
+        assert_differential(&env, label, cmd, true);
+    }
+
+    let must_allow_cases = [
+        (
+            "command create 2>&1 --draft",
+            "command gh pr create --title x 2>&1 --draft",
+        ),
+        ("subshell draft", "(gh pr create --draft)"),
+        ("cmd subst draft", "echo $(gh pr create --draft)"),
+    ];
+    for (label, cmd) in must_allow_cases {
+        assert_differential(&env, label, cmd, false);
     }
 }

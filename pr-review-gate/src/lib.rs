@@ -41,6 +41,7 @@ use messages::{
 };
 
 const GH_PREFIX: &str = r"(^|[^[:alnum:]_.-])gh([[:space:]]+-[^[:space:]]+([[:space:]]+[^-][^[:space:]]*)?)*[[:space:]]+";
+const PR_PREFIX: &str = r"(^|[^[:alnum:]_.-])gh([[:space:]]+-[^[:space:]]+([[:space:]]+[^-][^[:space:]]*)?)*[[:space:]]+pr([[:space:]]+-[^[:space:]]+([[:space:]]+[^-][^[:space:]]*)?)*[[:space:]]+";
 
 pub struct Env {
     pub gh_program: String,
@@ -173,7 +174,7 @@ impl<'a> Gate<'a> {
         }
 
         // (3) 自 PR の draft 解除・merge
-        let ready_merge = format!(r"{GH_PREFIX}pr[[:space:]]+(ready|merge)([[:space:]]|$)");
+        let ready_merge = format!(r"{PR_PREFIX}(ready|merge)([[:space:]]|$)");
         if cmdpos_line(&cmd, &ready_merge, Mode::Any).is_some() {
             let trimmed = trim_outer_whitespace(&cmd);
             let canon = match canonical_ready_merge(&trimmed) {
@@ -224,8 +225,8 @@ impl<'a> Gate<'a> {
             }
         }
 
-        let create_pat = format!(r"{GH_PREFIX}pr[[:space:]]+create([[:space:]]|$)");
-        let edit_pat = format!(r"{GH_PREFIX}pr[[:space:]]+edit([[:space:]]|$)");
+        let create_pat = format!(r"{PR_PREFIX}(create|new)([[:space:]]|$)");
+        let edit_pat = format!(r"{PR_PREFIX}edit([[:space:]]|$)");
         let create_segs = extract_exec_segments(&cmd, &create_pat);
         let edit_segs = extract_exec_segments(&cmd, &edit_pat);
         let is_create = !create_segs.is_empty();
@@ -1264,10 +1265,22 @@ fn pr_number_from_url(cmd: &str) -> Option<String> {
 
 fn pr_number_from_edit(cmd: &str) -> Option<String> {
     let tokens = bash_post::tokenize(cmd);
-    let edit_pos = tokens
-        .windows(2)
-        .position(|w| w[0] == "pr" && w[1] == "edit")?;
-    let mut i = edit_pos + 2;
+    let pr_pos = tokens.iter().position(|t| t == "pr")?;
+    let mut i = pr_pos + 1;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "-R" || tok == "--repo" || tok == "--hostname" {
+            i += 2;
+        } else if tok.starts_with('-') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if tokens.get(i).map(String::as_str) != Some("edit") {
+        return None;
+    }
+    i += 1;
     let mut end_opts = false;
     while i < tokens.len() {
         let tok = tokens[i].as_str();
@@ -3193,5 +3206,172 @@ mod tests {
             ),
         );
         assert!(got.unwrap().contains("CI: 失敗している check がある"));
+    }
+
+    #[test]
+    fn regression_round1_all_must_cases() {
+        let t = test_env();
+        let gh_green = FnGh(|args: &[String]| {
+            if args.first().map(String::as_str) == Some("pr") {
+                Some(
+                    json!({
+                        "headRefName": "feature/x",
+                        "headRefOid": "abcdef123456",
+                        "statusCheckRollup": [{"__typename": "CheckRun", "status": "IN_PROGRESS", "conclusion": ""}],
+                        "reviews": [{"author": {"login": "Copilot"}}]
+                    })
+                    .to_string(),
+                )
+            } else {
+                None
+            }
+        });
+
+        // Logic MUST-1: wrapper + 2>&1 / &>
+        assert!(run(
+            &t.env,
+            &gh_green,
+            &input(
+                "Bash",
+                json!({"command": "command gh pr create --draft 2>&1 --reviewer alice"})
+            )
+        )
+        .is_some());
+        assert!(run(
+            &t.env,
+            &gh_green,
+            &input(
+                "Bash",
+                json!({"command": "env gh pr create --draft &>/dev/null --reviewer alice"})
+            )
+        )
+        .is_some());
+        assert_eq!(
+            run(
+                &t.env,
+                &gh_green,
+                &input(
+                    "Bash",
+                    json!({"command": "command gh pr create --title x 2>&1 --draft"})
+                )
+            ),
+            None
+        );
+
+        // Logic MUST-2 & Security MUST-2: multiline quote close + wrapper, multiline bash -c
+        assert!(run(
+            &t.env,
+            &gh_green,
+            &input(
+                "Bash",
+                json!({"command": "echo \"a\nb\" && bash -c 'gh pr create --title x'"})
+            )
+        )
+        .is_some());
+        assert!(run(
+            &t.env,
+            &gh_green,
+            &input(
+                "Bash",
+                json!({"command": "echo \"a\nb\" && bash -c 'gh pr merge 1 -R owner/repo --squash'"})
+            )
+        )
+        .is_some());
+        assert!(run(
+            &t.env,
+            &gh_green,
+            &input(
+                "Bash",
+                json!({"command": "bash -c '\ngh pr create --title x\n'"})
+            )
+        )
+        .is_some());
+        assert!(run(
+            &t.env,
+            &gh_green,
+            &input(
+                "Bash",
+                json!({"command": "bash -c '\ngh pr merge 1 -R owner/repo --squash\n'"})
+            )
+        )
+        .is_some());
+
+        // Logic MUST-4: partial-quote heredoc delim
+        assert!(run(
+            &t.env,
+            &gh_green,
+            &input(
+                "Bash",
+                json!({"command": "cat <<\"\"EOF\nhi\nEOF\ngh pr create --title x"})
+            )
+        )
+        .is_some());
+
+        // Security MUST-1: $(...) / `...` / <(...) slice termination
+        assert!(run(
+            &t.env,
+            &gh_green,
+            &input(
+                "Bash",
+                json!({"command": "echo $(gh pr create --title x) --draft"})
+            )
+        )
+        .is_some());
+        assert!(run(
+            &t.env,
+            &gh_green,
+            &input(
+                "Bash",
+                json!({"command": "echo `gh pr create --title x` --draft"})
+            )
+        )
+        .is_some());
+
+        // Security MUST-3: gh pr -R <repo> <subcmd> & gh pr new
+        for cmd in [
+            "gh pr -R owner/repo merge 1 --squash",
+            "gh pr -R owner/repo merge 1 --auto",
+            "gh pr -R owner/repo ready 1",
+            "gh pr -R owner/repo create --title x",
+            "gh pr --repo=owner/repo create --draft --reviewer alice",
+            "gh pr -R owner/repo edit 123 --add-reviewer alice",
+            "gh pr new --title x",
+            "gh pr new --draft --reviewer alice",
+        ] {
+            assert!(
+                run(&t.env, &gh_green, &input("Bash", json!({"command": cmd}))).is_some(),
+                "expected deny for {cmd}"
+            );
+        }
+
+        // Security MUST-4: CheckRun IN_PROGRESS with empty conclusion
+        assert!(run(
+            &t.env,
+            &gh_green,
+            &input(
+                "Bash",
+                json!({"command": "gh pr edit 123 -R owner/repo --add-reviewer alice"})
+            )
+        )
+        .unwrap()
+        .contains("CI: 未完了の check がある"));
+
+        // Security MUST-6: --attach and combined short flags
+        for cmd in [
+            "gh pr create --draft -fr alice",
+            "gh pr create --draft -dr alice",
+            "gh pr create --draft -fralice",
+            "gh pr create --draft -fd=false --title x",
+            "gh pr create --attach --draft --title x",
+        ] {
+            assert!(
+                run(&t.env, &gh_green, &input("Bash", json!({"command": cmd}))).is_some(),
+                "expected deny for {cmd}"
+            );
+        }
+        assert_eq!(
+            pr_number_from_edit("gh pr edit --attach 1 999 -R owner/repo --add-reviewer alice"),
+            Some("999".to_string())
+        );
     }
 }
