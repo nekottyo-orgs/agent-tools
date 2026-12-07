@@ -693,11 +693,10 @@ fn diff_cases() -> Vec<DiffCase> {
         ),
         ("hunk ごとに行番号を取り直す", r, "+++ b/f.md\n@@ -1,0 +5,2 @@\n+x\n+8.8.8.8\n@@ -9 +20 @@\n+8.8.4.4\n", vec![("f.md", 6), ("f.md", 20)]),
         ("hunk が無ければ行番号は 0 から数える", r, "+++ b/f.md\n+x\n+8.8.8.8\n", vec![("f.md", 1)]),
-        ("hunk が終わった後の +++ は file header として読む", r, "+++ b/a.md\n@@ -0,0 +1 @@\n+x\n+++ b/b.md\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("b.md", 1)]),
         (
             "削除行と文脈行も数えて hunk の終わりを決め、行番号は文脈行でも進める",
             r,
-            "+++ b/a.md\n@@ -1,2 +1,2 @@\n-x\n y\n+8.8.8.8\n+++ b/b.md\n@@ -0,0 +1 @@\n+8.8.4.4\n",
+            "+++ b/a.md\n@@ -1,2 +1,2 @@\n-x\n y\n+8.8.8.8\ndiff --git a/b.md b/b.md\n--- /dev/null\n+++ b/b.md\n@@ -0,0 +1 @@\n+8.8.4.4\n",
             vec![("a.md", 2), ("b.md", 1)],
         ),
         // hunk の中の `+` 始まりの行は、内容が `++ ` で始まっていても追加行として読む (従来の実装も同じ)
@@ -744,7 +743,7 @@ fn diff_cases() -> Vec<DiffCase> {
         (
             "exempt は差分内のファイルごとに効く",
             "example/docs",
-            "+++ b/docs/a.md\n@@ -0,0 +1 @@\n+8.8.8.8\n+++ b/src/a.md\n@@ -0,0 +1 @@\n+8.8.8.8\n",
+            "diff --git a/docs/a.md b/docs/a.md\n--- /dev/null\n+++ b/docs/a.md\n@@ -0,0 +1 @@\n+8.8.8.8\ndiff --git a/src/a.md b/src/a.md\n--- /dev/null\n+++ b/src/a.md\n@@ -0,0 +1 @@\n+8.8.8.8\n",
             vec![("src/a.md", 1)],
         ),
     ]
@@ -760,6 +759,8 @@ fn diff_cases_rust_only() -> Vec<DiffCase> {
         // /dev/null の判定は、quote や tab を戻す前の文字列で行う。git は /dev/null をそのまま出すので、これらは別名の file
         ("quote した /dev/null は別名の file として走査する", r, "+++ \"/dev/null\"\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("/dev/null", 1)]),
         ("tab の後ろに文字がある /dev/null は別名の file として走査する", r, "+++ /dev/null\tx\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("/dev/null", 1)]),
+        // SS-5: 従来の実装は hunk 後の +++ で path を切り替えるが、Rust 実装は最初の path を保つ
+        ("hunk が終わった後の +++ では path を切り替えない", r, "+++ b/a.md\n@@ -0,0 +1 @@\n+x\n+++ b/b.md\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("a.md", 1)]),
     ]
 }
 
@@ -993,6 +994,7 @@ fn failure_reports_machine_readable_token() {
     let marker = ["ctx", "marker", "value"].concat();
     let invalid_utf8 = b"+++ b/f.md\n@@ -0,0 +1 @@\n+\xff\xfe\n".to_vec();
     let bad_header = format!("+++ b/f.md\n@@ -1x +1 @@ {marker}\n+x\n").into_bytes();
+    let bad_diff = format!("Binary files a/{marker} and /dev/null differ\n+{marker}\n").into_bytes();
     let cases: Vec<(&str, Out, &str)> = vec![
         ("引数が足りない", run_cli(&[], b""), "bad_arguments"),
         ("--repo が空", run_cli(&["--policy", p.to_str().unwrap(), "--repo", ""], b""), "bad_arguments"),
@@ -1003,6 +1005,7 @@ fn failure_reports_machine_readable_token() {
         ("policy が読めない", scan(&t.0.join("none.json"), "example/repo", b""), "bad_policy"),
         ("不正な UTF-8", scan(&p, "example/repo", invalid_utf8), "invalid_utf8"),
         ("読めない hunk header", scan(&p, "example/repo", bad_header), "bad_hunk_header"),
+        ("バイナリ削除後の不正な行", scan(&p, "example/repo", bad_diff), "bad_diff"),
     ];
     let ng: Vec<String> = cases
         .iter()
@@ -1827,4 +1830,579 @@ fn restricted_comment_keys_exit_2() {
         assert_fail_with_token(&scan(&p, "example/repo", TRIGGER_DIFF), "bad_policy", desc);
         assert_fail_with_token(&scan(&p, "example/unlisted", TRIGGER_DIFF), "bad_policy", &format!("{desc} (unlisted)"));
     }
+}
+
+// ---------------------------------------------------------------------------
+// SS-4: バイナリ diff の fail-close
+// ---------------------------------------------------------------------------
+
+fn binary_policy() -> Value {
+    json!({
+        "version": 1,
+        "repos": {
+            "example/repo": {"exempt": []},
+            "example/bin-exempt": {
+                "exempt": [
+                    {"paths": ["*.png", "assets/**"], "classes": ["binary"]},
+                    {"paths": ["docs/**"], "classes": ["net-*"]}
+                ]
+            },
+            "example/terms-only": {"profile": "public", "terms_only": true}
+        },
+        "custom_terms": ["acme"]
+    })
+}
+
+#[test]
+fn binary_addition_and_modification_fail_closed_with_finding() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let p = t.file("policy.json", &binary_policy().to_string());
+
+    // バイナリ .env 追加 (git diff --cached の実出力形)
+    let env_add = "diff --git a/.env b/.env\nnew file mode 100644\nindex 0000000..db12d84\nBinary files /dev/null and b/.env differ\n";
+    let f = findings(&scan(&p, "example/repo", env_add)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], ".env");
+    assert_eq!(f[0]["line"], 0);
+    assert_eq!(f[0]["class"], "binary");
+    assert_eq!(f[0]["rule"], "binary-file");
+
+    // バイナリ変更 (.p12)
+    let p12_mod = "diff --git a/certs/prod.p12 b/certs/prod.p12\nindex db12d84..74aba66 100644\nBinary files a/certs/prod.p12 and b/certs/prod.p12 differ\n";
+    let f = findings(&scan(&p, "example/repo", p12_mod)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "certs/prod.p12");
+    assert_eq!(f[0]["class"], "binary");
+    assert_eq!(f[0]["rule"], "binary-file");
+
+    // " and " や空白や quote を含むパスでも新側パスを正確に取り出す
+    let spaced = "diff --git a/foo and bar.bin b/foo and bar.bin\nindex 1111111..2222222\nBinary files a/foo and bar.bin and b/foo and bar.bin differ\n";
+    let f = findings(&scan(&p, "example/repo", spaced)).expect("scanned:true");
+    assert_eq!(f[0]["file"], "foo and bar.bin");
+
+    let quoted = "diff --git \"a/\\346\\227\\245.p12\" \"b/\\346\\227\\245.p12\"\nnew file mode 100644\nBinary files /dev/null and \"b/\\346\\227\\245.p12\" differ\n";
+    let f = findings(&scan(&p, "example/repo", quoted)).expect("scanned:true");
+    assert_eq!(f[0]["file"], "日.p12");
+
+    // ファイル名が `x and /dev/null` の追加を誤って削除とみなさない
+    let tricky_add = "diff --git \"a/x and /dev/null\" \"b/x and /dev/null\"\nnew file mode 100644\nBinary files /dev/null and b/x and /dev/null differ\n";
+    let f = findings(&scan(&p, "example/repo", tricky_add)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "x and /dev/null");
+
+    // terms_only repo でも未免除バイナリは止める
+    let f = findings(&scan(&p, "example/terms-only", env_add)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["class"], "binary");
+}
+
+#[test]
+fn git_binary_patch_addition_and_modification_fail_closed() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let p = t.file("policy.json", &binary_policy().to_string());
+
+    // GIT binary patch 追加 (実 git の encode_85 出力形: `[A-Za-z]` 先頭)
+    let patch = concat!(
+        "diff --git a/.env b/.env\n",
+        "new file mode 100644\n",
+        "index 0000000000000000000000000000000000000000..db12d84d7d09898766cc3d68c37aa7d58f6c3702\n",
+        "GIT binary patch\n",
+        "literal 12\n",
+        "Tcmc~u&B@7UD9<m-NihNd9l8W>\n",
+        "\n",
+        "literal 0\n",
+        "HcmV?d00001\n",
+    );
+    let f = findings(&scan(&p, "example/repo", patch)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], ".env");
+    assert_eq!(f[0]["class"], "binary");
+    assert_eq!(f[0]["rule"], "git-binary-patch");
+    assert_eq!(f[0]["value"], "GIT binary patch");
+
+    // GIT binary patch delta 変更 (new file mode 無し)
+    let delta_mod = concat!(
+        "diff --git a/certs/prod.p12 b/certs/prod.p12\n",
+        "index db12d84d7d09898766cc3d68c37aa7d58f6c3702..74aba66d7d09898766cc3d68c37aa7d58f6c3702\n",
+        "GIT binary patch\n",
+        "delta 10\n",
+        "RcmX@fc!qJpN#=;iC;%711OEU3\n",
+        "\n",
+        "delta 6\n",
+        "NcmX@Zc#?6#NdO7s0`UL<\n",
+    );
+    let f = findings(&scan(&p, "example/repo", delta_mod)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "certs/prod.p12");
+    assert_eq!(f[0]["rule"], "git-binary-patch");
+    assert_eq!(f[0]["value"], "GIT binary patch");
+
+    // deleted file mode でも literal 0 でない payload があれば fail-close
+    let spoofed_del = concat!(
+        "diff --git a/x.bin b/x.bin\n",
+        "deleted file mode 100644\n",
+        "index db12d84d7d09898766cc3d68c37aa7d58f6c3702..0000000000000000000000000000000000000000\n",
+        "GIT binary patch\n",
+        "literal 12\n",
+        "Tcmc~u&B@7UD9<m-NihNd9l8W>\n",
+    );
+    let f = findings(&scan(&p, "example/repo", spoofed_del)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["rule"], "git-binary-patch");
+}
+
+#[test]
+fn binary_deletion_passes_without_finding() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let p = t.file("policy.json", &binary_policy().to_string());
+
+    let bin_del = "diff --git a/old.p12 b/old.p12\ndeleted file mode 100644\nindex 1111111..0000000\nBinary files a/old.p12 and /dev/null differ\n";
+    assert_json(&scan(&p, "example/repo", bin_del), json!({"findings": [], "scanned": true}));
+
+    let patch_del = concat!(
+        "diff --git a/old.p12 b/old.p12\n",
+        "deleted file mode 100644\n",
+        "index b4e23e0ed77896955d401f5b6ebac636229a158b..0000000000000000000000000000000000000000\n",
+        "GIT binary patch\n",
+        "literal 0\n",
+        "HcmV?d00001\n",
+        "\n",
+        "literal 11\n",
+        "ScmYe!NX$!5O<_pN%mV-zz61mS\n",
+    );
+    assert_json(&scan(&p, "example/repo", patch_del), json!({"findings": [], "scanned": true}));
+
+    // バイナリ削除の後ろに hunk や + 行を注入する細工は exit 2 (fail-close)
+    let injected = format!("{bin_del}@@ -0,0 +1 @@\n+aws_access_key_id = {}\n", akid("AKIA", 99));
+    let out = scan(&p, "example/repo", &injected);
+    assert_eq!(out.code, Some(2), "stdout={} stderr={}", out.stdout, out.stderr);
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn binary_exempt_paths_only_pass_when_explicitly_exempted() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let p = t.file("policy.json", &binary_policy().to_string());
+
+    // *.png / assets/** で binary class を明示免除した path は通過
+    let png = "diff --git a/img/logo.png b/img/logo.png\nnew file mode 100644\nBinary files /dev/null and b/img/logo.png differ\n";
+    assert_json(&scan(&p, "example/bin-exempt", png), json!({"findings": [], "scanned": true}));
+
+    let asset = "diff --git a/assets/font.woff2 b/assets/font.woff2\nnew file mode 100644\nGIT binary patch\nliteral 4\nMcmZQz00000\n";
+    assert_json(&scan(&p, "example/bin-exempt", asset), json!({"findings": [], "scanned": true}));
+
+    // docs/** は net-* だけ免除なので、docs/.env の binary は止める
+    let docs_env = "diff --git a/docs/.env b/docs/.env\nnew file mode 100644\nBinary files /dev/null and b/docs/.env differ\n";
+    let f = findings(&scan(&p, "example/bin-exempt", docs_env)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "docs/.env");
+    assert_eq!(f[0]["class"], "binary");
+}
+
+#[test]
+fn mixed_text_and_binary_diff_reports_all_findings() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let p = t.file("policy.json", &binary_policy().to_string());
+    let key = akid("AKIA", 501);
+    let diff = format!(
+        concat!(
+            "diff --git a/src/config.rs b/src/config.rs\n",
+            "--- /dev/null\n",
+            "+++ b/src/config.rs\n",
+            "@@ -0,0 +1 @@\n",
+            "+let k = \"{key}\";\n",
+            "diff --git a/old.p12 b/old.p12\n",
+            "deleted file mode 100644\n",
+            "Binary files a/old.p12 and /dev/null differ\n",
+            "diff --git a/.env b/.env\n",
+            "new file mode 100644\n",
+            "Binary files /dev/null and b/.env differ\n",
+            "diff --git a/src/host.txt b/src/host.txt\n",
+            "--- /dev/null\n",
+            "+++ b/src/host.txt\n",
+            "@@ -0,0 +1 @@\n",
+            "+dns=8.8.8.8\n",
+        ),
+        key = key
+    );
+    let f = findings(&scan(&p, "example/repo", &diff)).expect("scanned:true");
+    let summary: Vec<(&str, &str)> = f
+        .iter()
+        .map(|x| (x["file"].as_str().unwrap(), x["rule"].as_str().unwrap()))
+        .collect();
+    assert_eq!(summary, vec![("src/config.rs", "aws-akid"), ("src/host.txt", "ipv4"), (".env", "binary-file")]);
+}
+
+// ---------------------------------------------------------------------------
+// SS-5: hunk 外 +++ 堅牢化
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ss5_crafted_out_of_hunk_plus_does_not_discard_or_exempt_credentials() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let p = t.file("policy.json", &policy_json().to_string());
+    let key = akid("AKIA", 601);
+
+    // 1. 空 hunk (@@ -0,0 +1,0 @@) の後の `+++ /dev/null` でも path を捨てず credential を検出する
+    let crafted_git = format!(
+        "diff --git a/src/a.txt b/src/a.txt\n--- /dev/null\n+++ b/src/a.txt\n@@ -0,0 +1,0 @@\n+++ /dev/null\n+aws_access_key_id = {key}\n"
+    );
+    let f = findings(&scan(&p, "example/repo", &crafted_git)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "src/a.txt");
+    assert_eq!(f[0]["rule"], "aws-akid");
+
+    // 2. diff --git なしの synthetic 形でも同様
+    let crafted_short = format!("+++ b/src/a.txt\n@@ -0,0 +1,0 @@\n+++ /dev/null\n+aws_access_key_id = {key}\n");
+    let f = findings(&scan(&p, "example/repo", &crafted_short)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "src/a.txt");
+    assert_eq!(f[0]["rule"], "aws-akid");
+
+    // 3. 空 hunk 後の `+++ b/docs/a.md` や `--- a/docs/a.md\n+++ b/docs/a.md` で免除 path へ切り替わらない
+    let exempt_spoof = "diff --git a/src/a.txt b/src/a.txt\n--- /dev/null\n+++ b/src/a.txt\n@@ -0,0 +1,0 @@\n--- a/docs/a.md\n+++ b/docs/a.md\n+resolver=8.8.8.8\n";
+    let f = findings(&scan(&p, "example/docs", exempt_spoof)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "src/a.txt");
+    assert_eq!(f[0]["rule"], "ipv4");
+
+    // 4. 先頭からヘッダ無しで `@@ -0,0 +1,0 @@` → `+++ /dev/null` → credential は exit 2 (fail-close)
+    let no_header = format!("@@ -0,0 +1,0 @@\n+++ /dev/null\n+aws_access_key_id = {key}\n");
+    let out = scan(&p, "example/repo", &no_header);
+    assert_eq!(out.code, Some(2), "stdout={} stderr={}", out.stdout, out.stderr);
+    assert!(out.stdout.is_empty());
+
+    // 5. diff --git 内で `---` も deleted mode も無い `+++ /dev/null` は exit 2 (fail-close)
+    let unpaired_null = format!("diff --git a/f.txt b/f.txt\n+++ /dev/null\n@@ -0,0 +1 @@\n+aws_access_key_id = {key}\n");
+    let out = scan(&p, "example/repo", &unpaired_null);
+    assert_eq!(out.code, Some(2), "stdout={} stderr={}", out.stdout, out.stderr);
+    assert!(out.stdout.is_empty());
+
+    // 6. 陽性対照: ファイル本文に `+++ /dev/null` と AKIA キーを含む実 git diff は引き続き検出する
+    let real_diff = format!(
+        "diff --git a/notes.txt b/notes.txt\nnew file mode 100644\nindex 0000000..1234567\n--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1,2 @@\n++++ /dev/null\n+aws_access_key_id = {key}\n"
+    );
+    let f = findings(&scan(&p, "example/repo", &real_diff)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "notes.txt");
+    assert_eq!(f[0]["line"], 2);
+    assert_eq!(f[0]["rule"], "aws-akid");
+}
+
+#[test]
+fn ss4_and_ss5_cross_check_regressions_and_mutation_guards() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let policy = json!({
+        "version": 1,
+        "repos": {
+            "example/repo": {"exempt": []},
+            "example/bin-exempt": {
+                "exempt": [
+                    {"paths": ["assets/**"], "classes": ["binary"]},
+                    {"paths": ["docs/**"], "classes": ["net-*"]}
+                ]
+            },
+            "example/rule-exempt": {
+                "exempt": [
+                    {"paths": ["only-file/**"], "classes": ["binary/binary-file"]},
+                    {"paths": ["only-patch/**"], "classes": ["binary/git-binary-patch"]},
+                    {"paths": ["wildcard/**"], "classes": ["*"]}
+                ]
+            },
+            "example/star-all": {
+                "exempt": [{"paths": ["*"], "classes": ["*"]}]
+            }
+        }
+    });
+    let p = t.file("policy.json", &policy.to_string());
+    let key = akid("AKIA", 701);
+
+    let assert_exit2 = |desc: &str, diff: &str, expected_token: &str| {
+        let out = scan(&p, "example/repo", diff);
+        assert_eq!(out.code, Some(2), "{desc}: stdout={} stderr={}", out.stdout, out.stderr);
+        assert!(out.stdout.is_empty(), "{desc}: stdout={}", out.stdout);
+        let tok_line = format!("secret-scan: error={expected_token}");
+        assert!(
+            out.stderr.lines().any(|l| l == tok_line),
+            "{desc}: missing {tok_line} in stderr={}",
+            out.stderr
+        );
+    };
+
+    // Must #1: path 末尾が ` and /dev/null` のバイナリ変更・rename+変更が素通りしない
+    let mod_dev_null = "diff --git a/x and /dev/null b/x and /dev/null\nindex fe0f113..09152ec\nBinary files a/x and /dev/null and b/x and /dev/null differ\n";
+    let f = findings(&scan(&p, "example/repo", mod_dev_null)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "x and /dev/null");
+    assert_eq!(f[0]["rule"], "binary-file");
+    assert_eq!(f[0]["value"], "binary file");
+
+    let rename_dev_null = concat!(
+        "diff --git a/normal.bin b/y and /dev/null\n",
+        "similarity index 53%\n",
+        "rename from normal.bin\n",
+        "rename to y and /dev/null\n",
+        "index 49633fe..bce14ab\n",
+        "Binary files a/normal.bin and b/y and /dev/null differ\n",
+    );
+    let f = findings(&scan(&p, "example/repo", rename_dev_null)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "y and /dev/null");
+    assert_eq!(f[0]["rule"], "binary-file");
+
+    // Must #1 + 変異 #2: new file mode で `Binary files ... and /dev/null differ` は削除扱いしない
+    let new_and_null = "diff --git a/.env b/.env\nnew file mode 100644\nBinary files a/.env and /dev/null differ\n";
+    let f = findings(&scan(&p, "example/repo", new_and_null)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], ".env");
+    assert_eq!(f[0]["rule"], "binary-file");
+
+    // Must #1: deleted file mode でも非ゼロ index なら削除扱いしない
+    let non_null_idx_del = "diff --git a/.env b/.env\ndeleted file mode 100644\nindex 1111111..2222222\nBinary files a/.env and /dev/null differ\n";
+    let f = findings(&scan(&p, "example/repo", non_null_idx_del)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], ".env");
+
+    // Must #2 (Security #3): mnemonicPrefix (`c/` / `i/`) や quote 含むパスで誤 exempt されない
+    let mnem_binary_files = "diff --git c/x and b/assets/y.bin i/x and b/assets/y.bin\nindex 5908422..1c8f067\nBinary files c/x and b/assets/y.bin and i/x and b/assets/y.bin differ\n";
+    let f = findings(&scan(&p, "example/bin-exempt", mnem_binary_files)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "x and b/assets/y.bin");
+
+    let mnem_patch = concat!(
+        "diff --git c/secret b/assets/x i/secret b/assets/x\n",
+        "new file mode 100644\n",
+        "GIT binary patch\n",
+        "literal 12\n",
+        "Tcmc~u\n",
+    );
+    let f = findings(&scan(&p, "example/bin-exempt", mnem_patch)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "secret b/assets/x");
+
+    let mnem_and_assets = "diff --git c/secret and assets/x i/secret and assets/x\nindex 1111111..2222222\nBinary files c/secret and assets/x and i/secret and assets/x differ\n";
+    let f = findings(&scan(&p, "example/bin-exempt", mnem_and_assets)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "secret and assets/x");
+
+    let quoted_rename = "Binary files a/old.bin and \"b/secret and b/assets/x\\346\\227\\245\" differ\n";
+    let f = findings(&scan(&p, "example/bin-exempt", quoted_rename)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "secret and b/assets/x日");
+
+    // 曖昧な Binary files 行は `<unknown>` になり `*` exempt でも素通りしない
+    let ambig = "Binary files a/old.bin and b/evil and b/assets/y.bin differ\n";
+    let f = findings(&scan(&p, "example/star-all", ambig)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "<unknown>");
+    assert_eq!(f[0]["rule"], "binary-file");
+
+    // Must #2 (Security #2): Section::BinaryPatch 内の不正行・hunk 注入を exit 2 (bad_diff) で止める
+    let del_patch_prefix = concat!(
+        "diff --git a/old.bin b/old.bin\n",
+        "deleted file mode 100644\n",
+        "index 1111111..0000000\n",
+        "GIT binary patch\n",
+        "literal 0\n",
+        "HcmV?d00001\n\n",
+    );
+    assert_exit2(
+        "BinaryPatch literal 0 + hunk",
+        &format!("{del_patch_prefix}@@ -0,0 +1 @@\n+aws_access_key_id = {key}\n"),
+        "bad_diff",
+    );
+    assert_exit2(
+        "BinaryPatch literal 0 + Binary files",
+        &format!("{del_patch_prefix}Binary files /dev/null and b/.env differ\n"),
+        "bad_diff",
+    );
+    let exempt_patch_inject = format!(
+        "diff --git a/assets/logo.png b/assets/logo.png\nnew file mode 100644\nGIT binary patch\nliteral 4\nMcmZQz00000\n\n--- /dev/null\n+++ b/src/secret.rs\n@@ -0,0 +1 @@\n+aws_access_key_id = {key}\n"
+    );
+    let out_exempt = scan(&p, "example/bin-exempt", &exempt_patch_inject);
+    assert_eq!(out_exempt.code, Some(2));
+    assert!(out_exempt.stdout.is_empty());
+    assert_exit2(
+        "BinaryPatch non-base85 @@ line",
+        "diff --git a/a.bin b/a.bin\nnew file mode 100644\nGIT binary patch\nliteral 10\n@@bad-hunk-looking-base85\n\n",
+        "bad_diff",
+    );
+    assert_exit2(
+        "BinaryPatch +secret line",
+        &format!("diff --git a/a.bin b/a.bin\nnew file mode 100644\nGIT binary patch\nliteral 10\n+aws_access_key_id = {key}\n"),
+        "bad_diff",
+    );
+
+    // Must #4 (Security #4): rename to / copy to と new file mode / b_path の矛盾を fail-close
+    assert_exit2(
+        "new file mode + rename to",
+        "diff --git a/.env b/.env\nnew file mode 100644\nrename to assets/fake.png\nBinary files /dev/null and b/.env differ\n",
+        "bad_diff",
+    );
+    assert_exit2(
+        "new file mode + copy to",
+        "diff --git a/.env b/.env\nnew file mode 100644\ncopy to assets/fake.png\nGIT binary patch\nliteral 12\nTcmc~u\n",
+        "bad_diff",
+    );
+    assert_exit2(
+        "deleted file mode + new file mode",
+        "diff --git a/x.bin b/x.bin\ndeleted file mode 100644\nnew file mode 100644\nindex 1111111..0000000\nGIT binary patch\nliteral 0\nHcmV?d00001\n",
+        "bad_diff",
+    );
+    let spoof_rename = "diff --git a/.env b/.env\nrename to assets/fake.png\nBinary files a/.env and b/.env differ\n";
+    let f = findings(&scan(&p, "example/bin-exempt", spoof_rename)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "<unknown>");
+    let spoof_parsed = "diff --git a/.env b/.env\nnew file mode 100644\nBinary files /dev/null and b/assets/logo.png differ\n";
+    let f = findings(&scan(&p, "example/bin-exempt", spoof_parsed)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "<unknown>");
+
+    // Must #3 (Logic #3 / Security #5): Section::Start の裸の `+` 行で Body へ遷移しない
+    assert_exit2(
+        "Start bare + then @@",
+        &format!("+\n@@ -0,0 +1 @@\n+aws_access_key_id = {key}\n"),
+        "bad_diff",
+    );
+    assert_exit2(
+        "Start +junk then @@",
+        &format!("+junk\n@@ -0,0 +1 @@\n+aws_access_key_id = {key}\n"),
+        "bad_diff",
+    );
+
+    // Should: DiffHeader / UnifiedHeader の矛盾遷移を fail-close
+    assert_exit2(
+        "new file mode + +++ /dev/null",
+        &format!("diff --git a/f.txt b/f.txt\nnew file mode 100644\n--- /dev/null\n+++ /dev/null\n@@ -0,0 +1 @@\n+aws_access_key_id = {key}\n"),
+        "bad_diff",
+    );
+    assert_exit2(
+        "UnifiedHeader bare + before +++",
+        &format!("--- /dev/null\n+aws_access_key_id = {key}\n"),
+        "bad_diff",
+    );
+    assert_exit2(
+        "DiffHeader bare + before +++",
+        &format!("diff --git a/f.txt b/f.txt\n+aws_access_key_id = {key}\n"),
+        "bad_diff",
+    );
+
+    // 変異 #1: flush_pending (deleted + null index + GIT binary patch が literal 0 無しで EOF / 次ファイル)
+    let flush_eof = "diff --git a/x.bin b/x.bin\ndeleted file mode 100644\nindex 1111111..0000000\nGIT binary patch\n";
+    let f = findings(&scan(&p, "example/repo", flush_eof)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "x.bin");
+    assert_eq!(f[0]["rule"], "git-binary-patch");
+    let flush_next = concat!(
+        "diff --git a/x.bin b/x.bin\ndeleted file mode 100644\nindex 1111111..0000000\nGIT binary patch\n",
+        "diff --git a/ok.txt b/ok.txt\n--- /dev/null\n+++ b/ok.txt\n@@ -0,0 +1 @@\n+hello\n"
+    );
+    let f = findings(&scan(&p, "example/repo", flush_next)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "x.bin");
+    assert_eq!(f[0]["rule"], "git-binary-patch");
+
+    // 変異 #3: binary rename+modify / copy+modify で rename_to / copy_to が path 決定に使われる
+    let rename_spaced = concat!(
+        "diff --git a/old.bin b/foo and bar.bin\n",
+        "similarity index 80%\n",
+        "rename from old.bin\n",
+        "rename to foo and bar.bin\n",
+        "index 1111111..2222222\n",
+        "Binary files a/old.bin and b/foo and bar.bin differ\n",
+    );
+    let f = findings(&scan(&p, "example/repo", rename_spaced)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "foo and bar.bin");
+
+    let copy_exempt = concat!(
+        "diff --git a/old.bin b/assets/copied and ok.bin\n",
+        "similarity index 80%\n",
+        "copy from old.bin\n",
+        "copy to assets/copied and ok.bin\n",
+        "index 1111111..2222222\n",
+        "Binary files a/old.bin and b/assets/copied and ok.bin differ\n",
+    );
+    assert_json(&scan(&p, "example/bin-exempt", copy_exempt), json!({"findings": [], "scanned": true}));
+
+    // 変異 #4: del_check の null_new_index && !new_file (非ゼロ index や上書き index で literal 0 でも検出)
+    let del_non_null_patch = concat!(
+        "diff --git a/x.bin b/x.bin\n",
+        "deleted file mode 100644\n",
+        "index 1111111..0000000\n",
+        "index 1111111..2222222\n",
+        "GIT binary patch\n",
+        "literal 0\n",
+        "HcmV?d00001\n",
+    );
+    let f = findings(&scan(&p, "example/repo", del_non_null_patch)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], "x.bin");
+    assert_eq!(f[0]["rule"], "git-binary-patch");
+
+    // 変異 #5: Section::Body からの Binary files / GIT binary patch 遷移
+    let body_bin = "+++ b/f.md\n@@ -0,0 +1 @@\n+ok\nBinary files /dev/null and b/.env differ\n";
+    let f = findings(&scan(&p, "example/repo", body_bin)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], ".env");
+    assert_eq!(f[0]["rule"], "binary-file");
+
+    let body_patch = "+++ b/f.md\n@@ -0,0 +1 @@\n+ok\nGIT binary patch\nliteral 4\nMcmZQz00000\n";
+    let f = findings(&scan(&p, "example/repo", body_patch)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["rule"], "git-binary-patch");
+
+    // 変異 #6: Section::UnifiedHeader からの Binary files / GIT binary patch / @@ 遷移
+    let uh_bin = "--- /dev/null\nBinary files /dev/null and b/.env differ\n";
+    let f = findings(&scan(&p, "example/repo", uh_bin)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["file"], ".env");
+    assert_eq!(f[0]["rule"], "binary-file");
+
+    let uh_patch = "--- /dev/null\nGIT binary patch\nliteral 4\nMcmZQz00000\n";
+    let f = findings(&scan(&p, "example/repo", uh_patch)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["rule"], "git-binary-patch");
+
+    assert_exit2("UnifiedHeader @@ before +++", "--- /dev/null\n@@ -0,0 +1 @@\n+x\n", "bad_diff");
+    assert_exit2("UnifiedHeader bad @@", "--- /dev/null\n@@ bad\n", "bad_hunk_header");
+
+    // binary/<rule> と `*` の exempt 境界
+    let only_file_bin = "diff --git a/only-file/a.bin b/only-file/a.bin\nnew file mode 100644\nBinary files /dev/null and b/only-file/a.bin differ\n";
+    assert_json(&scan(&p, "example/rule-exempt", only_file_bin), json!({"findings": [], "scanned": true}));
+    let only_file_patch = "diff --git a/only-file/a.bin b/only-file/a.bin\nnew file mode 100644\nGIT binary patch\nliteral 4\nMcmZQz00000\n";
+    let f = findings(&scan(&p, "example/rule-exempt", only_file_patch)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["rule"], "git-binary-patch");
+
+    let only_patch_patch = "diff --git a/only-patch/a.bin b/only-patch/a.bin\nnew file mode 100644\nGIT binary patch\nliteral 4\nMcmZQz00000\n";
+    assert_json(&scan(&p, "example/rule-exempt", only_patch_patch), json!({"findings": [], "scanned": true}));
+    let only_patch_bin = "diff --git a/only-patch/a.bin b/only-patch/a.bin\nnew file mode 100644\nBinary files /dev/null and b/only-patch/a.bin differ\n";
+    let f = findings(&scan(&p, "example/rule-exempt", only_patch_bin)).expect("scanned:true");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["rule"], "binary-file");
+
+    let wildcard_bin = "diff --git a/wildcard/a.bin b/wildcard/a.bin\nnew file mode 100644\nBinary files /dev/null and b/wildcard/a.bin differ\n";
+    assert_json(&scan(&p, "example/rule-exempt", wildcard_bin), json!({"findings": [], "scanned": true}));
 }

@@ -46,7 +46,15 @@ B (下の代替案の表) を採る理由は、手元で測れた次の事実に
 - 読めない hunk header: 壊れた形、全角など ASCII でない数字、u64 を超える count。0 行の hunk として流すと、続く `+++ ` で始まる追加行を file header と取り違え、その行は検査されない。従来の Python 実装は全角の数字も int に直し、桁数に上限が無いので、これらの header を hunk として読む。git はどちらも出さないので、同じ読み方を再現せず、読めないと認めて止める
   - header を読むのは hunk の外にいるときと、hunk の途中で行数が合わず次の header が来たとき。hunk の中の行は内容として読むので、追加行の内容が `@@` で始まっても止まらない
 
-hunk の外の `+++` で始まる行は、直後が空白なら file header、空白でなければ追加行として読む。呼び出し側が本文を diff に包む形では、本文の 2 行目以降がこの位置に来るので、header と取り違えると本文が検査されない。
+hunk の外の `+++ ` 行を file header として受け付けるのは、diff の先頭 (`Start` / `UnifiedHeader`) または `diff --git` のヘッダ部 (`DiffHeader`) のみに限る。hunk の後や本文位置で `+++ /dev/null` や `+++ b/<exempt>` が現れても `path` を切り替えず、有効な `path` があれば追加行として走査し、`path` が `None` なら fail-close (exit 2 / `error=bad_diff`) にする (SS-5)。`+++` だけの行や `+++x` (直後が空白でない行) も追加行として読む。
+
+### バイナリ差分の fail-close (SS-4)
+
+NUL byte を含む追加・変更ファイルは `git diff` が `Binary files <old> and <new> differ` や `GIT binary patch` だけを出し、内容を行として走査できない。黙って素通り (fail-open) させず、専用の finding (`class: "binary"`, `rule: "binary-file"` / `"git-binary-patch"`, `line: 0`) を出して fail-close にする。
+
+- バイナリ削除 (`Binary files a/x and /dev/null differ`、および `deleted file mode` + 全ゼロ新 index + `literal 0` の `GIT binary patch`) は内容が消えるだけなので finding を出さない。ただし削除行の直後に `diff --git` 無しで hunk や `+` 行が続く細工は exit 2 (`error=bad_diff`) で止める
+- exit 2 ではなく専用 finding を採る理由: (1) テキスト差分とバイナリ差分が混在する diff でもテキスト側の検出を同じ JSON に残せる、(2) `policy.json` の既存の `exempt` (`paths` + `classes: ["binary"]` または `["*"]`) で画像等の正当なバイナリ資産だけを明示的に許可できる、(3) どのファイルが未走査で止まったかを `file` に返せる
+- `terms_only: true` の repo でも、明示的な `exempt` が無ければバイナリ差分は止める
 
 file header の `/dev/null` かどうかは、quote や tab を戻す前の文字列で決める。git は `/dev/null` をそのまま出すので、`"/dev/null"` や `/dev/null<tab>x` は別名の file として走査する。従来の実装と同じ判定で、git が出さない形に対して検出を減らさない。
 
@@ -90,3 +98,10 @@ file header の `/dev/null` かどうかは、quote や tab を戻す前の文�
 ## 検証
 
 分けたあとの修正 (読めない入力と diff の読み方) を含む、従来の Python 実装との突き合わせは [0001 の検証](0001-secret-scan-subcommand.md#検証) にある。
+
+diff parser の状態機械 (SS-4 バイナリ差分 fail-close と SS-5 hunk 外 `+++ ` 堅牢化) は [Lean 4 モデル](../../lean/DiffParser.lean) で性質 T1〜T9 (T6b を含む) を証明し、`Vectors.lean` が生成する [照合表](../../lean/vectors.txt) を `cargo test` (`lean_vectors`) で実装と照合する。
+
+```bash
+d=$(mktemp -d) && lean -R secret-scan/lean -o "$d/DiffParser.olean" secret-scan/lean/DiffParser.lean && LEAN_PATH="$d" lean --run secret-scan/lean/Vectors.lean && rm -rf "$d"
+cargo test --release --locked -p secret-scan
+```

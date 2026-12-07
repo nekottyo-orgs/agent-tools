@@ -11,7 +11,10 @@
 //   - 検査するのは追加行のみ。既に commit 済みの識別子を毎回撃つと、対象 repo の
 //     commit が恒久的に deny されて初日で破綻する
 //   - hunk の残り行数を数えて追加行を読む。内容が `++ ` で始まる追加行を file header と
-//     取り違えると、以降の走査や除外の判定を内容で外させられる (fail-open)
+//     取り違えると、以降の走査や除外の判定を内容で外させられる (fail-open)。
+//     `+++ ` を file header として受け付けるのは diff 先頭または `diff --git` / `--- ` ヘッダ部のみ (SS-5)
+//   - バイナリ差分 (`Binary files ... differ` の追加・変更側と `GIT binary patch`) は走査不能として
+//     専用の `binary` finding を出し fail-close にする (明示 exempt のみ除外、削除側は除外しない) (SS-4)
 //   - 行は git と同じ `\n` だけで分ける。`\x0c` などを区切りにすると、1 つの追加行が割れて
 //     hunk の行数の勘定が狂い、後ろの断片が header や読み捨ての行になる (fail-open)
 //   - 正規表現の先読み・後読みが探索上限で Err になったときは、見落とさないよう検出側に倒す
@@ -35,6 +38,9 @@ const MASKED_CLASSES: [&str; 3] = ["credential", "cloud-credential", "db-credent
 const PROTECTED_CLASSES: [&str; 4] = ["credential", "cloud-credential", "db-credential", "custom-terms"];
 // 行内 pragma で抑止できる識別子系の class。未知の class を誤って抑止しない (fail-closed) ため列挙する。
 const PRAGMA_SUPPRESSIBLE_CLASSES: [&str; 4] = ["net-mac", "net-ipv4", "net-ipv6", "email"];
+const BINARY_CLASS: &str = "binary";
+const BINARY_FILE_RULE: &str = "binary-file";
+const GIT_BINARY_PATCH_RULE: &str = "git-binary-patch";
 
 /// 行内 pragma によって finding を抑止するか判定する。
 /// 迷う場合 (protected class や未知の class) は抑止しない側 (false) に倒す。
@@ -438,15 +444,334 @@ fn hunk_header(raw: &str) -> Result<(u64, u64, u64), String> {
     Ok((start, old, new))
 }
 
-/// unified diff から (パス, 行番号, 行内容) を追加行だけ取り出す。
+#[derive(Debug, PartialEq, Eq)]
+struct DiffParseError {
+    token: &'static str,
+    detail: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BinaryFinding {
+    file: Option<String>,
+    rule: &'static str,
+}
+
+impl BinaryFinding {
+    fn value(&self) -> &'static str {
+        match self.rule {
+            GIT_BINARY_PATCH_RULE => "GIT binary patch",
+            _ => "binary file",
+        }
+    }
+}
+
+struct ParsedDiff<'a> {
+    added: Vec<(String, u64, &'a str)>,
+    binaries: Vec<BinaryFinding>,
+}
+
+fn strip_ab_prefix(s: &str) -> &str {
+    s.strip_prefix("a/").or_else(|| s.strip_prefix("b/")).unwrap_or(s)
+}
+
+fn parse_plus_header_target(rest: &str) -> Option<String> {
+    // git は空白を含む path の後ろに tab を足す。取り除くのはその区切りだけで、path の空白は残す
+    // (除外の照合で、末尾に空白のある別 file が除外 path と同じ扱いにならないように)
+    let target = unquote_git_path(rest.split('\t').next().unwrap_or(rest));
+    // `+++ b/path` の b/ を剥がす。/dev/null は削除なので追跡しない。
+    // 追跡しない条件は、quote や tab を戻す前の文字列で決める。git は /dev/null をそのまま出すので、
+    // `"/dev/null"` や `/dev/null<tab>x` は別の名前の file として走査する (従来の実装も同じ)
+    (rest.trim() != "/dev/null").then(|| strip_ab_prefix(&target).to_string())
+}
+
+fn take_git_token(s: &str) -> Option<(&str, &str)> {
+    if s.starts_with('"') {
+        let b = s.as_bytes();
+        let mut i = 1;
+        while i < b.len() {
+            if b[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b[i] == b'"' {
+                return Some((&s[..=i], &s[i + 1..]));
+            }
+            i += 1;
+        }
+        None
+    } else {
+        match s.find(' ') {
+            Some(i) => Some((&s[..i], &s[i..])),
+            None => Some((s, "")),
+        }
+    }
+}
+
+const GIT_PREFIX_PAIRS: [(&str, &str); 7] = [
+    ("a/", "b/"),
+    ("c/", "i/"),
+    ("i/", "w/"),
+    ("c/", "w/"),
+    ("o/", "w/"),
+    ("o/", "i/"),
+    ("o/", "b/"),
+];
+
+fn symmetric_git_match(left: &str, right: &str) -> Option<String> {
+    if left.trim() == "/dev/null" || right.trim() == "/dev/null" {
+        return None;
+    }
+    let lu = unquote_git_path(left);
+    let ru = unquote_git_path(right);
+    for (sp, dp) in GIT_PREFIX_PAIRS {
+        if let (Some(lp), Some(rp)) = (lu.strip_prefix(sp), ru.strip_prefix(dp)) {
+            if !lp.is_empty() && lp == rp {
+                return Some(lp.to_string());
+            }
+        }
+    }
+    (!lu.is_empty() && lu == ru).then_some(lu)
+}
+
+fn parse_diff_git_b_path(rest: &str) -> Option<String> {
+    if let Some((a_tok, after)) = take_git_token(rest) {
+        if let Some(b_raw) = after.strip_prefix(' ') {
+            if let Some((b_tok, "")) = take_git_token(b_raw) {
+                if let Some(p) = symmetric_git_match(a_tok, b_tok) {
+                    return Some(p);
+                }
+                let au = unquote_git_path(a_tok);
+                let bu = unquote_git_path(b_tok);
+                for (sp, dp) in GIT_PREFIX_PAIRS {
+                    if au.starts_with(sp) {
+                        if let Some(rp) = bu.strip_prefix(dp) {
+                            if !rp.is_empty() {
+                                return Some(rp.to_string());
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+        }
+    }
+    // 同一ファイル名 (スペース含み可): `a/<path> b/<path>` や `c/<path> i/<path>` を対称分割する
+    for (idx, _) in rest.match_indices(' ') {
+        let left = &rest[..idx];
+        let right = &rest[idx + 1..];
+        if let Some(p) = symmetric_git_match(left, right) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn is_null_new_index(rest: &str) -> bool {
+    let hashes = rest.split_whitespace().next().unwrap_or("");
+    let Some((old_hash, new_hash)) = hashes.split_once("..") else { return false };
+    !old_hash.is_empty()
+        && old_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && new_hash.len() >= 7
+        && new_hash.bytes().all(|b| b == b'0')
+}
+
+enum BinaryDiffer {
+    Delete,
+    Change(Option<String>),
+}
+
+/// `Binary files <old> and <new> differ` を解釈する。
+/// `None`: バイナリ行でない。`Some(BinaryDiffer::Delete)`: 削除 (`and /dev/null`)。
+/// `Some(BinaryDiffer::Change(path))`: 追加・変更 (曖昧なら `None` で `<unknown>` に倒す)。
+fn parse_binary_differ(line: &str) -> Option<BinaryDiffer> {
+    let rest = line.strip_prefix("Binary files ")?.strip_suffix(" differ")?;
+    // `/dev/null and <new>` を削除判定より先に判定する
+    if let Some(new_raw) = rest.strip_prefix("/dev/null and ") {
+        if new_raw.trim() == "/dev/null" {
+            return Some(BinaryDiffer::Change(None));
+        }
+        if new_raw.starts_with('"') && !matches!(take_git_token(new_raw), Some((_, ""))) {
+            return Some(BinaryDiffer::Change(None));
+        }
+        let unquoted = unquote_git_path(new_raw);
+        let path = unquoted
+            .strip_prefix("b/")
+            .or_else(|| unquoted.strip_prefix("i/"))
+            .or_else(|| unquoted.strip_prefix("w/"))
+            .unwrap_or(&unquoted);
+        return Some(BinaryDiffer::Change((!path.is_empty()).then(|| path.to_string())));
+    }
+    // `x and /dev/null` の変更を誤って削除とみなさないため、対称一致を `and /dev/null` より先に試す
+    for (idx, _) in rest.match_indices(" and ") {
+        let left = &rest[..idx];
+        let right = &rest[idx + " and ".len()..];
+        if let Some(p) = symmetric_git_match(left, right) {
+            return Some(BinaryDiffer::Change(Some(p)));
+        }
+    }
+    if let Some(old_raw) = rest.strip_suffix(" and /dev/null") {
+        if old_raw.starts_with('"') {
+            return Some(if matches!(take_git_token(old_raw), Some((_, ""))) {
+                BinaryDiffer::Delete
+            } else {
+                BinaryDiffer::Change(None)
+            });
+        }
+        let ambiguous = [" and b/", " and \"b/", " and i/", " and \"i/", " and w/", " and \"w/"]
+            .iter()
+            .any(|m| old_raw.contains(m));
+        if !old_raw.is_empty() && !ambiguous {
+            return Some(BinaryDiffer::Delete);
+        }
+        return Some(BinaryDiffer::Change(None));
+    }
+    if let Some((a_tok, after)) = take_git_token(rest) {
+        if let Some(right_rest) = after.strip_prefix(" and ") {
+            if let Some((b_tok, "")) = take_git_token(right_rest) {
+                let lu = unquote_git_path(a_tok);
+                let ru = unquote_git_path(b_tok);
+                for (sp, dp) in GIT_PREFIX_PAIRS {
+                    if lu.starts_with(sp) {
+                        if let Some(rp) = ru.strip_prefix(dp) {
+                            if !rp.is_empty() {
+                                return Some(BinaryDiffer::Change(Some(rp.to_string())));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 曖昧な `Binary files ... differ` は path を推測せず `<unknown>` (免除不可) として fail-close に倒す
+    Some(BinaryDiffer::Change(None))
+}
+
+fn is_binary_patch_header(raw: &str) -> Option<bool> {
+    let count = raw.strip_prefix("literal ").or_else(|| raw.strip_prefix("delta "))?;
+    if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(raw == "literal 0")
+}
+
+fn is_base85_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'(' | b')' | b'*' | b'+' | b'-'
+                | b';' | b'<' | b'=' | b'>' | b'?' | b'@' | b'^' | b'_' | b'`'
+                | b'{' | b'|' | b'}' | b'~'
+        )
+}
+
+fn is_binary_patch_data(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b.iter().all(|&c| is_base85_byte(c))
+}
+
+enum Section {
+    Start,
+    UnifiedHeader,
+    DiffHeader {
+        b_path: Option<String>,
+        rename_to: Option<String>,
+        deleted: bool,
+        new_file: bool,
+        saw_index: bool,
+        null_new_index: bool,
+        saw_minus: bool,
+    },
+    Body,
+    AfterBinary,
+    BinaryPatch {
+        path: Option<String>,
+        pending_del_check: bool,
+        blocks: u8,
+    },
+}
+
+fn agree_opt(cands: &[Option<&str>]) -> Option<String> {
+    let mut acc: Option<&str> = None;
+    for &c in cands {
+        let Some(val) = c else { continue };
+        match acc {
+            None => acc = Some(val),
+            Some(prev) if prev == val => {}
+            Some(_) => return None,
+        }
+    }
+    acc.map(str::to_string)
+}
+
+fn resolve_binary_path(b_path: Option<&str>, rename_to: Option<&str>, target: &BinaryDiffer) -> Option<String> {
+    match target {
+        BinaryDiffer::Delete => agree_opt(&[rename_to, b_path]),
+        BinaryDiffer::Change(Some(p)) => agree_opt(&[rename_to, Some(p.as_str()), b_path]),
+        BinaryDiffer::Change(None) => rename_to.and_then(|r| agree_opt(&[Some(r), b_path])),
+    }
+}
+
+fn resolve_patch_path(b_path: Option<&str>, rename_to: Option<&str>) -> Option<String> {
+    agree_opt(&[rename_to, b_path])
+}
+
+/// unified diff から追加行とバイナリ差分を取り出す。
 ///
-/// hunk の残り行数を数え、hunk の中の `+` 始まりの行は内容に関わらず追加行として読む。
-/// 内容が `++ ` で始まる行を file header と取り違えて、以降の走査や除外の判定を外させないため
-fn added_lines(diff: &str) -> Result<Vec<(String, u64, &str)>, String> {
+/// - hunk の残り行数を数え、hunk の中の `+` 始まりの行は内容に関わらず追加行として読む。
+/// - `+++ ` を file header として受け付けるのは diff 先頭 (`Start` / `UnifiedHeader`) または
+///   `diff --git` のヘッダ部 (`DiffHeader`) のみとし、hunk 後や body 中の `+++ ` で path を切り替えない (SS-5)。
+/// - `Binary files ... differ` (追加・変更) と `GIT binary patch` は専用の `BinaryFinding` として報告する (SS-4)。
+fn parse_diff(diff: &str) -> Result<ParsedDiff<'_>, DiffParseError> {
     let mut out = Vec::new();
+    let mut binaries = Vec::new();
+    let mut sec = Section::Start;
     let mut path: Option<String> = None;
     let mut lineno: u64 = 0;
     let (mut rem_old, mut rem_new) = (0u64, 0u64);
+
+    let bad_hunk = |detail: String| DiffParseError { token: "bad_hunk_header", detail };
+    let bad_diff = |detail: &str| DiffParseError { token: "bad_diff", detail: detail.to_string() };
+
+    let flush_pending = |sec: &mut Section, binaries: &mut Vec<BinaryFinding>| {
+        if let Section::BinaryPatch { path, pending_del_check, .. } = sec {
+            if *pending_del_check {
+                binaries.push(BinaryFinding { file: path.take(), rule: GIT_BINARY_PATCH_RULE });
+                *pending_del_check = false;
+            }
+        }
+    };
+
+    let enter_binary_differ = |target: BinaryDiffer,
+                               sec: &mut Section,
+                               path: &mut Option<String>,
+                               rem_old: &mut u64,
+                               rem_new: &mut u64,
+                               binaries: &mut Vec<BinaryFinding>| {
+        if let BinaryDiffer::Change(p) = target {
+            binaries.push(BinaryFinding { file: p, rule: BINARY_FILE_RULE });
+        }
+        *sec = Section::AfterBinary;
+        *path = None;
+        *rem_old = 0;
+        *rem_new = 0;
+    };
+
+    let enter_binary_patch = |file: Option<String>,
+                              pending_del_check: bool,
+                              sec: &mut Section,
+                              path: &mut Option<String>,
+                              rem_old: &mut u64,
+                              rem_new: &mut u64,
+                              binaries: &mut Vec<BinaryFinding>| {
+        if !pending_del_check {
+            binaries.push(BinaryFinding { file: file.clone(), rule: GIT_BINARY_PATCH_RULE });
+        }
+        *sec = Section::BinaryPatch { path: file, pending_del_check, blocks: 0 };
+        *path = None;
+        *rem_old = 0;
+        *rem_new = 0;
+    };
+
     for raw in diff_lines(diff) {
         let in_hunk = rem_old > 0 || rem_new > 0;
         if in_hunk && raw.starts_with('+') {
@@ -455,34 +780,185 @@ fn added_lines(diff: &str) -> Result<Vec<(String, u64, &str)>, String> {
                 out.push((p.clone(), lineno, &raw[1..]));
             }
             lineno = lineno.saturating_add(1);
-        } else if in_hunk && raw.starts_with('-') {
+            continue;
+        }
+        if in_hunk && raw.starts_with('-') {
             rem_old = rem_old.saturating_sub(1);
-        } else if in_hunk && raw.starts_with(' ') {
+            continue;
+        }
+        if in_hunk && raw.starts_with(' ') {
             rem_old = rem_old.saturating_sub(1);
             rem_new = rem_new.saturating_sub(1);
             lineno = lineno.saturating_add(1);
-        } else if let Some(rest) = raw.strip_prefix("+++ ") {
-            // git は空白を含む path の後ろに tab を足す。取り除くのはその区切りだけで、path の空白は残す
-            // (除外の照合で、末尾に空白のある別 file が除外 path と同じ扱いにならないように)
-            let target = unquote_git_path(rest.split('\t').next().unwrap_or(rest));
-            let target = target.as_str();
-            // `+++ b/path` の b/ を剥がす。/dev/null は削除なので追跡しない。
-            // 追跡しない条件は、quote や tab を戻す前の文字列で決める。git は /dev/null をそのまま出すので、
-            // `"/dev/null"` や `/dev/null<tab>x` は別の名前の file として走査する (従来の実装も同じ)
-            path = (rest.trim() != "/dev/null").then(|| {
-                target.strip_prefix("a/").or_else(|| target.strip_prefix("b/")).unwrap_or(target).to_string()
-            });
-        } else if raw.starts_with("@@") {
-            (lineno, rem_old, rem_new) = hunk_header(raw)?;
-        } else if raw.starts_with('+') {
-            // `+++` で始まり直後が空白でない行 (`+++x`) もここに来る。file header は `+++ ` だけ
-            if let Some(p) = &path {
-                out.push((p.clone(), lineno, &raw[1..]));
+            continue;
+        }
+
+        if let Some(rest) = raw.strip_prefix("diff --git ") {
+            flush_pending(&mut sec, &mut binaries);
+            sec = Section::DiffHeader {
+                b_path: parse_diff_git_b_path(rest),
+                rename_to: None,
+                deleted: false,
+                new_file: false,
+                saw_index: false,
+                null_new_index: false,
+                saw_minus: false,
+            };
+            path = None;
+            rem_old = 0;
+            rem_new = 0;
+            continue;
+        }
+
+        match &mut sec {
+            Section::BinaryPatch { path: patch_path, pending_del_check, blocks } => {
+                if raw.is_empty() {
+                    continue;
+                }
+                if let Some(is_literal_zero) = is_binary_patch_header(raw) {
+                    if *blocks >= 2 {
+                        return Err(bad_diff("unexpected binary patch block"));
+                    }
+                    *blocks += 1;
+                    if *pending_del_check {
+                        if !is_literal_zero {
+                            binaries.push(BinaryFinding { file: patch_path.take(), rule: GIT_BINARY_PATCH_RULE });
+                        }
+                        *pending_del_check = false;
+                    }
+                } else if is_binary_patch_data(raw) {
+                    if *pending_del_check {
+                        binaries.push(BinaryFinding { file: patch_path.take(), rule: GIT_BINARY_PATCH_RULE });
+                        *pending_del_check = false;
+                    }
+                } else {
+                    return Err(bad_diff("unexpected line in binary patch"));
+                }
             }
-            lineno = lineno.saturating_add(1);
+            Section::AfterBinary => {
+                if !raw.is_empty() {
+                    return Err(bad_diff("unexpected content after binary diff"));
+                }
+            }
+            Section::Start => {
+                if raw.starts_with("--- ") {
+                    sec = Section::UnifiedHeader;
+                } else if let Some(rest) = raw.strip_prefix("+++ ") {
+                    path = parse_plus_header_target(rest);
+                    sec = Section::Body;
+                } else if let Some(target) = parse_binary_differ(raw) {
+                    enter_binary_differ(target, &mut sec, &mut path, &mut rem_old, &mut rem_new, &mut binaries);
+                } else if raw == "GIT binary patch" {
+                    enter_binary_patch(None, false, &mut sec, &mut path, &mut rem_old, &mut rem_new, &mut binaries);
+                } else if raw.starts_with("@@") {
+                    if let Err(e) = hunk_header(raw) {
+                        return Err(bad_hunk(e));
+                    }
+                    return Err(bad_diff("hunk header before file header"));
+                }
+            }
+            Section::UnifiedHeader => {
+                if let Some(rest) = raw.strip_prefix("+++ ") {
+                    path = parse_plus_header_target(rest);
+                    sec = Section::Body;
+                } else if let Some(target) = parse_binary_differ(raw) {
+                    enter_binary_differ(target, &mut sec, &mut path, &mut rem_old, &mut rem_new, &mut binaries);
+                } else if raw == "GIT binary patch" {
+                    enter_binary_patch(None, false, &mut sec, &mut path, &mut rem_old, &mut rem_new, &mut binaries);
+                } else if raw.starts_with("@@") {
+                    if let Err(e) = hunk_header(raw) {
+                        return Err(bad_hunk(e));
+                    }
+                    return Err(bad_diff("hunk header before +++ header"));
+                } else if raw.starts_with('+') {
+                    return Err(bad_diff("unexpected + line before +++ header"));
+                }
+            }
+            Section::DiffHeader { b_path, rename_to, deleted, new_file, saw_index, null_new_index, saw_minus } => {
+                if raw.starts_with("deleted file mode ") {
+                    if *new_file || rename_to.is_some() {
+                        return Err(bad_diff("conflicting diff header"));
+                    }
+                    *deleted = true;
+                } else if raw.starts_with("new file mode ") {
+                    if *deleted || rename_to.is_some() {
+                        return Err(bad_diff("conflicting diff header"));
+                    }
+                    *new_file = true;
+                } else if let Some(r) = raw.strip_prefix("rename to ").or_else(|| raw.strip_prefix("copy to ")) {
+                    let target = unquote_git_path(r);
+                    if *deleted || *new_file || rename_to.as_deref().is_some_and(|prev| prev != target) {
+                        return Err(bad_diff("conflicting diff header"));
+                    }
+                    *rename_to = Some(target);
+                } else if let Some(idx) = raw.strip_prefix("index ") {
+                    *saw_index = true;
+                    *null_new_index = is_null_new_index(idx);
+                } else if raw.starts_with("--- ") {
+                    *saw_minus = true;
+                } else if let Some(rest) = raw.strip_prefix("+++ ") {
+                    let target = parse_plus_header_target(rest);
+                    if target.is_none() && (*new_file || !(*saw_minus || *deleted)) {
+                        return Err(bad_diff("unexpected /dev/null header without --- or deleted mode"));
+                    }
+                    path = target;
+                    sec = Section::Body;
+                } else if let Some(target) = parse_binary_differ(raw) {
+                    let b = b_path.take();
+                    let r = rename_to.take();
+                    let allow_delete = *deleted && !*new_file && r.is_none() && (!*saw_index || *null_new_index);
+                    match target {
+                        BinaryDiffer::Delete if allow_delete => {}
+                        _ => {
+                            let file = resolve_binary_path(b.as_deref(), r.as_deref(), &target);
+                            binaries.push(BinaryFinding { file, rule: BINARY_FILE_RULE });
+                        }
+                    }
+                    sec = Section::AfterBinary;
+                    path = None;
+                    rem_old = 0;
+                    rem_new = 0;
+                } else if raw == "GIT binary patch" {
+                    let b = b_path.take();
+                    let r = rename_to.take();
+                    let p = resolve_patch_path(b.as_deref(), r.as_deref());
+                    let del_check = *deleted && *null_new_index && !*new_file && r.is_none();
+                    enter_binary_patch(p, del_check, &mut sec, &mut path, &mut rem_old, &mut rem_new, &mut binaries);
+                } else if raw.starts_with("@@") {
+                    if let Err(e) = hunk_header(raw) {
+                        return Err(bad_hunk(e));
+                    }
+                    return Err(bad_diff("hunk header before +++ header"));
+                } else if raw.starts_with('+') {
+                    return Err(bad_diff("unexpected + line before +++ header"));
+                }
+            }
+            Section::Body => {
+                if raw.starts_with("@@") {
+                    (lineno, rem_old, rem_new) = hunk_header(raw).map_err(bad_hunk)?;
+                } else if let Some(target) = parse_binary_differ(raw) {
+                    enter_binary_differ(target, &mut sec, &mut path, &mut rem_old, &mut rem_new, &mut binaries);
+                } else if raw == "GIT binary patch" {
+                    enter_binary_patch(None, false, &mut sec, &mut path, &mut rem_old, &mut rem_new, &mut binaries);
+                } else if raw.starts_with("+++ ") {
+                    // Body 内では `+++ ` を file header にしない (SS-5)。
+                    // path が有効なら追加行として走査し、path が None なら黙って捨てず fail-close にする
+                    let Some(p) = &path else {
+                        return Err(bad_diff("unexpected +++ header outside file header"));
+                    };
+                    out.push((p.clone(), lineno, &raw[1..]));
+                    lineno = lineno.saturating_add(1);
+                } else if raw.starts_with('+') {
+                    if let Some(p) = &path {
+                        out.push((p.clone(), lineno, &raw[1..]));
+                    }
+                    lineno = lineno.saturating_add(1);
+                }
+            }
         }
     }
-    Ok(out)
+    flush_pending(&mut sec, &mut binaries);
+    Ok(ParsedDiff { added: out, binaries })
 }
 
 fn is_valid_repo_segment(seg: &str) -> bool {
@@ -642,7 +1118,7 @@ fn emit(v: &Value) {
 // 走査に失敗したときは、失敗の種類を `secret-scan: error=<token>` の 1 行で stderr に出して exit 2 にする。
 // 呼び出し側が構造化ログの reason に使う。token は固定の短い語で、入力の断片や path を含めない (detail は人が読む用で、別の行に出す)。
 // stdout には何も出さない。偽の「検出なし」を呼び出し側が読む経路を作らないため
-// token: bad_arguments / bad_policy / stdin_read_failed / invalid_utf8 / bad_hunk_header / internal_error (main.rs の panic)
+// token: bad_arguments / bad_policy / stdin_read_failed / invalid_utf8 / bad_hunk_header / bad_diff / internal_error (main.rs の panic)
 pub fn fail(token: &str, detail: &str) -> i32 {
     eprintln!("secret-scan: error={token}");
     eprintln!("{detail}");
@@ -693,13 +1169,13 @@ pub fn run(args: Vec<String>) -> i32 {
         Ok(d) => d,
         Err(e) => return fail("invalid_utf8", &format!("stdin is not valid UTF-8 (byte {})", e.valid_up_to())),
     };
-    let added = match added_lines(diff) {
-        Ok(a) => a,
-        Err(e) => return fail("bad_hunk_header", &e),
+    let parsed = match parse_diff(diff) {
+        Ok(p) => p,
+        Err(e) => return fail(e.token, &e.detail),
     };
 
     let mut findings = Vec::new();
-    for (path, lineno, content) in added {
+    for (path, lineno, content) in parsed.added {
         let has_pragma = content.contains(PRAGMA);
         // (rule, 値, 一致の範囲)。範囲を取るのは、別 class の検出が credential の一致に重なるときに値を伏せるため
         let mut hits: Vec<(&secret_rules::Rule, String, Option<(usize, usize)>)> = Vec::new();
@@ -745,6 +1221,20 @@ pub fn run(args: Vec<String>) -> i32 {
             }));
         }
     }
+    for bin in parsed.binaries {
+        let exempt = bin.file.as_deref().is_some_and(|p| is_exempt(&conf.exempts, p, BINARY_CLASS, bin.rule));
+        if exempt {
+            continue;
+        }
+        let value = bin.value();
+        findings.push(json!({
+            "file": bin.file.unwrap_or_else(|| "<unknown>".to_string()),
+            "line": 0,
+            "class": BINARY_CLASS,
+            "rule": bin.rule,
+            "value": value,
+        }));
+    }
     emit(&json!({"findings": findings, "scanned": true}));
     0
 }
@@ -752,6 +1242,10 @@ pub fn run(args: Vec<String>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn added_lines(d: &str) -> Result<Vec<(String, u64, &str)>, DiffParseError> {
+        parse_diff(d).map(|p| p.added)
+    }
 
     fn lines(d: &str) -> Vec<(String, u64, &str)> {
         added_lines(d).expect("読める diff")
@@ -824,7 +1318,7 @@ mod tests {
 
     #[test]
     fn added_lines_は_path_と行番号を追う() {
-        let diff = "diff --git a/f b/f\n--- a/f\n+++ b/dir/f.txt\n@@ -1,0 +5,2 @@\n+one\n+two\n@@ -9 +20 @@\n-nine\n+three\n+++ /dev/null\n@@ -1 +1 @@\n-a\n+gone\n";
+        let diff = "diff --git a/f b/f\n--- a/f\n+++ b/dir/f.txt\n@@ -1,0 +5,2 @@\n+one\n+two\n@@ -9 +20 @@\n-nine\n+three\ndiff --git a/g b/g\n--- a/g\n+++ /dev/null\n@@ -1 +1 @@\n-a\n+gone\n";
         let got = lines(diff);
         assert_eq!(
             got,
@@ -843,11 +1337,14 @@ mod tests {
     }
 
     #[test]
-    fn added_lines_は_python_版の癖を再現する() {
-        // 内容が `++ ` で始まる追加行は `+++ ` ヘッダとして扱われ、path が切り替わる
+    fn added_lines_は_hunk_外の_plus_ヘッダで_path_を切り替えない() {
+        // SS-5: body 内で `+++ ` が来ても file header として path を切り替えず、同じ path の追加行として扱う
         let got = lines("+++ b/f\n+a\n+++ b\n+c\n");
-        assert_eq!(got, vec![("f".to_string(), 0, "a"), ("b".to_string(), 1, "c")]);
-        // `+++` だけの行と、`+++` の直後が空白でない行 (`+++x`) は file header でなく追加行。従来の実装も同じ
+        assert_eq!(
+            got,
+            vec![("f".to_string(), 0, "a"), ("f".to_string(), 1, "++ b"), ("f".to_string(), 2, "c")]
+        );
+        // `+++` だけの行と、`+++` の直後が空白でない行 (`+++x`) も追加行
         let got = lines("+++ b/f\n+++\n+a\n+++x\n");
         assert_eq!(
             got,
@@ -888,11 +1385,74 @@ mod tests {
     }
 
     #[test]
-    fn added_lines_は_path_が_none_でも行番号を進める() {
-        let got = lines("+++ /dev/null\n+x\n+++ b/f\n+y\n");
+    fn added_lines_は_path_が_none_のときの_hunk_外_plus_ヘッダを_err_にする() {
+        // SS-5: `+++ /dev/null` で path が None の状態から `diff --git` 無しで `+++ b/f` へ切り替えない
+        assert!(added_lines("+++ /dev/null\n+x\n+++ b/f\n+y\n").is_err());
+        assert!(added_lines("+++ /dev/null\n@@ -0,0 +1 @@\n+x\n+++ b/f\n+y\n").is_err());
+        // `diff --git` で新しい file section を始めれば `y` を走査できる
+        let got = lines("diff --git a/g b/g\n--- a/g\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\ndiff --git a/f b/f\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+y\n");
         assert_eq!(got, vec![("f".to_string(), 1, "y")]);
-        let got = lines("+++ /dev/null\n@@ -0,0 +1 @@\n+x\n+++ b/f\n+y\n");
-        assert_eq!(got, vec![("f".to_string(), 2, "y")]);
+    }
+
+    fn decode_hex_token(tok: &str) -> String {
+        let hex = tok.strip_prefix('=').expect("hex token must start with =");
+        assert!(hex.len() % 2 == 0, "odd hex len: {tok}");
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        String::from_utf8(bytes).expect("utf8 vector")
+    }
+
+    #[test]
+    fn lean_vectors() {
+        let content = include_str!("../lean/vectors.txt");
+        let mut count = 0usize;
+        for (idx, line) in content.lines().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            count += 1;
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cols[0], "v", "line {}", idx + 1);
+            let raw = decode_hex_token(cols[1]);
+            let got = parse_diff(&raw);
+            if cols[2] == "ERR" {
+                assert!(got.is_err(), "line {} expected ERR, got Ok", idx + 1);
+                continue;
+            }
+            assert_eq!(cols[2], "OK", "line {}", idx + 1);
+            let parsed = got.unwrap_or_else(|e| panic!("line {} expected OK, got Err({:?})", idx + 1, e));
+            let n_added: usize = cols[3].parse().unwrap();
+            let mut pos = 4;
+            let mut want_added = Vec::with_capacity(n_added);
+            for _ in 0..n_added {
+                let f = decode_hex_token(cols[pos]);
+                let l: u64 = cols[pos + 1].parse().unwrap();
+                let c = decode_hex_token(cols[pos + 2]);
+                want_added.push((f, l, c));
+                pos += 3;
+            }
+            let n_bin: usize = cols[pos].parse().unwrap();
+            pos += 1;
+            let mut want_bins = Vec::with_capacity(n_bin);
+            for _ in 0..n_bin {
+                let f = if cols[pos] == "-" { None } else { Some(decode_hex_token(cols[pos])) };
+                let r = match cols[pos + 1] {
+                    "binary-file" => BINARY_FILE_RULE,
+                    "git-binary-patch" => GIT_BINARY_PATCH_RULE,
+                    other => panic!("unknown binary rule: {other}"),
+                };
+                want_bins.push(BinaryFinding { file: f, rule: r });
+                pos += 2;
+            }
+            assert_eq!(pos, cols.len(), "line {} trailing cols", idx + 1);
+            let got_added: Vec<(String, u64, String)> =
+                parsed.added.into_iter().map(|(f, l, c)| (f, l, c.to_string())).collect();
+            assert_eq!(got_added, want_added, "line {} added mismatch", idx + 1);
+            assert_eq!(parsed.binaries, want_bins, "line {} binary mismatch", idx + 1);
+        }
+        assert!(count > 0);
     }
 
     #[test]
