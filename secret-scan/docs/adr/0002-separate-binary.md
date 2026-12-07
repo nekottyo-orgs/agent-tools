@@ -11,7 +11,7 @@
 
 次のものは変えない。本文は 0001 にある。
 
-- [入出力の契約](0001-secret-scan-subcommand.md#入出力の契約)。`bash-gates secret-scan <引数>` は `secret-scan <引数>` と読み替える
+- [入出力の契約](0001-secret-scan-subcommand.md#入出力の契約)。`bash-gates secret-scan <引数>` は `secret-scan <引数>` と読み替える (行内 pragma の除外範囲は [0003](0003-pragma-protected-classes.md) で改訂)
 - [正規表現は fancy-regex](0001-secret-scan-subcommand.md#正規表現は-fancy-regex)
 - [`is_global` の基準は Python 3.14](0001-secret-scan-subcommand.md#is_global-の基準は-python-314)
 - [policy は呼び出し側が渡す](0001-secret-scan-subcommand.md#policy-は呼び出し側が渡す)
