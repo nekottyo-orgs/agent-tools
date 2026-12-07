@@ -1130,6 +1130,12 @@ fn malformed_policy_shape_exits_2() {
         ("exempt の paths が配列でない", r#"{"repos": {"example/repo": {"exempt": [{"paths": "docs/**"}]}}}"#.to_string()),
         ("entropy が object でない", r#"{"repos": {"example/repo": {}}, "entropy": 3}"#.to_string()),
         ("entropy の値が数値でない", r#"{"repos": {"example/repo": {}}, "entropy": {"generic": "3"}}"#.to_string()),
+        ("custom_terms が配列でない", r#"{"repos": {"example/repo": {}}, "custom_terms": "acme"}"#.to_string()),
+        ("custom_terms が null", r#"{"repos": {"example/repo": {}}, "custom_terms": null}"#.to_string()),
+        ("custom_terms の要素が文字列でない", r#"{"repos": {"example/repo": {}}, "custom_terms": ["acme", 1]}"#.to_string()),
+        ("custom_terms に空文字がある", r#"{"repos": {"example/repo": {}}, "custom_terms": [""]}"#.to_string()),
+        ("profile が文字列でない", r#"{"repos": {"example/repo": {"profile": 1}}}"#.to_string()),
+        ("terms_only が真偽値でない", r#"{"repos": {"example/repo": {"terms_only": "true"}}}"#.to_string()),
     ];
     let ng: Vec<String> = cases
         .iter()
@@ -1141,4 +1147,139 @@ fn malformed_policy_shape_exits_2() {
         })
         .collect();
     assert!(ng.is_empty(), "{} 件失敗\n{}", ng.len(), ng.join("\n"));
+}
+
+// ---------------------------------------------------------------------------
+// policy の custom_terms (public profile でだけ有効な登録語)
+// ---------------------------------------------------------------------------
+
+fn terms_policy() -> Value {
+    let mut p = policy_json();
+    p["custom_terms"] = json!(["acme", "a.b", "q"]);
+    p["repos"]["example/public"] = json!({"profile": "public"});
+    p["repos"]["example/private"] = json!({"profile": "private"});
+    p["repos"]["example/terms-only"] = json!({"profile": "public", "terms_only": true});
+    p["repos"]["example/terms-only-private"] = json!({"profile": "private", "terms_only": true});
+    p["repos"]["example/exempt"] = json!({
+        "profile": "public",
+        "exempt": [
+            {"paths": ["docs/**"], "classes": ["custom-terms"]},
+            {"paths": ["notes/**"], "classes": ["custom-terms/term"]},
+            {"paths": ["other/**"], "classes": ["credential"]}
+        ]
+    });
+    p
+}
+
+fn term_scan(policy: &Value, repo: &str, path: &str, line: &str) -> Out {
+    let t = Tmp::new();
+    let p = t.file("policy.json", &policy.to_string());
+    let diff = format!("+++ b/{path}\n@@ -0,0 +1 @@\n+{line}\n");
+    scan(&p, repo, diff)
+}
+
+#[test]
+fn custom_terms_public_profile_reports_a_term() {
+    if reference_mode() {
+        return;
+    }
+    let out = term_scan(&terms_policy(), "example/public", "f.md", "host: acme のサービス");
+    assert_eq!(rules_of(&out), "term");
+    let f = findings(&out).expect("scanned:true の JSON");
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0]["class"], "custom-terms");
+    assert_eq!(f[0]["rule"], "term");
+    assert_eq!(f[0]["value"], "acme");
+    // 報告する値は行中の一致そのもの (大文字小文字を畳んだ形にしない)
+    let upper = findings(&term_scan(&terms_policy(), "example/public", "f.md", "ACME")).expect("scanned:true");
+    assert_eq!(upper[0]["value"], "ACME");
+}
+
+#[test]
+fn custom_terms_private_profile_is_silent() {
+    if reference_mode() {
+        return;
+    }
+    assert_eq!(rules_of(&term_scan(&terms_policy(), "example/private", "f.md", "host: acme")), "none");
+}
+
+#[test]
+fn custom_terms_terms_only_runs_only_registered_terms() {
+    if reference_mode() {
+        return;
+    }
+    let p = terms_policy();
+    assert_eq!(rules_of(&term_scan(&p, "example/terms-only", "f.md", "host: acme")), "term");
+    // 組み込みの credential (AWS access key id) は terms_only では走らない
+    let key = format!("aws_access_key_id = {}", akid("AKIA", 11));
+    assert_eq!(rules_of(&term_scan(&p, "example/terms-only", "f.md", &key)), "none");
+    // 通常の repo では同じ行が組み込みルールで検出される (比較対照)
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", &key)), "aws-akid");
+    // 非 public では custom-terms 自体が無効なので、terms_only は 1 本も走らない
+    assert_eq!(rules_of(&term_scan(&p, "example/terms-only-private", "f.md", "host: acme")), "none");
+}
+
+#[test]
+fn custom_terms_boundaries_are_ascii_word_edges() {
+    if reference_mode() {
+        return;
+    }
+    let p = terms_policy();
+    let cases = [
+        ("acme", 1),
+        ("acmex", 0),
+        ("xacme", 0),
+        ("acme.co.jp", 1),
+        ("ACME", 1),
+        ("acme-dev", 1),
+        ("日本語acmeサービス", 1),
+        ("prefix acme suffix", 1),
+        ("acme acme", 2),
+    ];
+    for (line, want) in cases {
+        let out = term_scan(&p, "example/public", "f.md", line);
+        let f = findings(&out).unwrap_or_else(|| panic!("{line}: {}", rules_of(&out)));
+        assert_eq!(f.len(), want, "{line}");
+        assert!(f.iter().all(|x| x["class"] == "custom-terms" && x["rule"] == "term"), "{line}: {f:?}");
+    }
+    // 1 文字の語も同じ境界で判定する
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "q")), "term");
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "qq")), "none");
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "q1")), "none");
+}
+
+#[test]
+fn custom_terms_are_literal_and_ascii_case_folded() {
+    if reference_mode() {
+        return;
+    }
+    let p = terms_policy();
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "a.b")), "term");
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "A.B")), "term");
+    // `.` を正規表現のメタ文字として扱わない
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "axb")), "none");
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "a-b")), "none");
+}
+
+#[test]
+fn custom_terms_use_existing_exemptions_and_pragma() {
+    if reference_mode() {
+        return;
+    }
+    let p = terms_policy();
+    assert_eq!(rules_of(&term_scan(&p, "example/exempt", "docs/a.md", "acme")), "none");
+    assert_eq!(rules_of(&term_scan(&p, "example/exempt", "notes/a.md", "acme")), "none");
+    // credential 向けの除外は custom-terms に影響しない
+    assert_eq!(rules_of(&term_scan(&p, "example/exempt", "other/a.md", "acme")), "term");
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "acme # secret-scan-gate:allow")), "none");
+}
+
+#[test]
+fn empty_custom_terms_array_disables_terms() {
+    if reference_mode() {
+        return;
+    }
+    let mut p = terms_policy();
+    p["custom_terms"] = json!([]);
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "acme")), "none");
 }

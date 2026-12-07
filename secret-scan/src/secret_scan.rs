@@ -78,6 +78,21 @@ fn parse_exempts(conf: &Map<String, Value>) -> Result<Vec<Exempt>, String> {
         .collect()
 }
 
+/// policy のトップレベル `custom_terms`。無ければ空。形が違えば bad_policy に倒す。
+fn parse_custom_terms(v: Option<&Value>) -> Result<Vec<String>, String> {
+    let Some(v) = v else { return Ok(vec![]) };
+    let arr = v.as_array().ok_or("custom_terms must be an array")?;
+    arr.iter()
+        .map(|t| {
+            let s = t.as_str().ok_or("custom_terms[] must be strings")?;
+            if s.is_empty() {
+                return Err("custom_terms[] must not be empty".to_string());
+            }
+            Ok(s.to_string())
+        })
+        .collect()
+}
+
 enum Tok {
     Star,
     Any,
@@ -437,7 +452,30 @@ pub fn run(args: Vec<String>) -> i32 {
         (Ok(x), Ok(e)) => (x, e),
         (Err(e), _) | (_, Err(e)) => return fail("bad_policy", &format!("policy load failed: {e}")),
     };
-    let rules = secret_rules::build(&entropy);
+    let custom_terms = match parse_custom_terms(policy.get("custom_terms")) {
+        Ok(t) => t,
+        Err(e) => return fail("bad_policy", &format!("policy load failed: {e}")),
+    };
+    let profile = match conf.get("profile") {
+        None => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return fail("bad_policy", &format!("policy load failed: repos[{repo}].profile must be a string")),
+    };
+    let terms_only = match conf.get("terms_only") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return fail("bad_policy", &format!("policy load failed: repos[{repo}].terms_only must be a boolean")),
+    };
+    // custom-terms は public profile のときだけ有効。terms_only は組み込みルールを止めて
+    // custom-terms だけにする (public でなければ結果的に 1 本も走らない)。
+    let custom = if profile == Some("public") { secret_rules::custom_terms(&custom_terms) } else { Vec::new() };
+    let rules = if terms_only {
+        custom
+    } else {
+        let mut rules = secret_rules::build(&entropy);
+        rules.extend(custom);
+        rules
+    };
 
     let mut input = Vec::new();
     if let Err(e) = std::io::stdin().read_to_end(&mut input) {
