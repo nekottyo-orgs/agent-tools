@@ -125,6 +125,38 @@ def vectors : List String := Id.run do
         if e.words.any (· == bytesOf tok) || e.substrings.any (· == bytesOf tok) then
           out := out.push (tLine e ("echo " ++ s))
       out := out.push (tLine entries[k % entries.length]! s)
+  -- BG-1 / BG-2: コマンド位置の展開・行継続・グロブ・不透明コマンドと対照・境界入力
+  let bgCmds : List String := [
+    "g$()h pr merge 1 -R owner/repo",
+    "g$(:)h pr merge 1 -R owner/repo",
+    "g${UNSET_XYZ}h pr merge 1 -R owner/repo",
+    "$'\\x67h' pr merge 1 -R owner/repo",
+    "g$''h pr merge 1 -R owner/repo",
+    "/usr/bin/g[h] pr merge 1 -R owner/repo",
+    "c=$(echo gh); $c pr merge 1 -R owner/repo",
+    "g\\\nh pr merge 1 -R owner/repo",
+    "g\\\r\nh pr merge 1 -R owner/repo",
+    "eval \"gh pr merge 1\"",
+    "exec gh pr merge 1",
+    "sh -c \"gh pr merge 1\"",
+    "bash -c \"git commit\"",
+    "gh pr merge 1 -R owner/repo",
+    "git commit -m msg",
+    "ls -la",
+    "echo $HOME",
+    "",
+    ";;; && || \n",
+    "$x",
+    "true; g$()h pr merge 1",
+    "echo $(date)",
+    "echo $(g$()h pr merge 1)",
+    "[ -f foo ] && ls",
+    "git status && \\\n  git diff",
+    "echo g\\\nh"
+  ]
+  for c in bgCmds do
+    for e in [entry "post-check" ["gh"] [], entry "commit-check" ["git"] [], entry "path-guard" [] ["SUB_SKIP"]] do
+      out := out.push (tLine e c)
   -- 乱数
   let mut rng := 42
   for _ in [0:600] do

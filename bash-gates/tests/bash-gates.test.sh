@@ -179,14 +179,14 @@ ran() { # 起動された子の名前を空白区切りで返す
 reason() { jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$1"; }
 
 # 1. きっかけ語なしは子を 1 本も起動せず stdout 空
-for c in 'ls -la' 'cat github.com/x' 'ls /home/x/.gh/worktrees/foo'; do
+for c in 'ls -la' 'cat github.com/x' 'ls /home/x/.gh/worktrees/foo' 'echo $HOME'; do
   reset; out="$(run "$c")"
   assert_empty "$out" "1. [$c] は stdout 空"
   assert_eq "" "$(ran)" "1. [$c] は子を起動しない"
 done
 
 # 2. words の境界
-for c in 'git status' 'cd x && git commit' 'bash -c "git commit"' 'g""it add -A' '\git add -A' '/usr/bin/git log'; do
+for c in 'git status' 'cd x && git commit' 'g""it add -A' '\git add -A' '/usr/bin/git log'; do
   reset; run "$c" >/dev/null
   assert_eq "a b c" "$(ran)" "2. [$c] は git の子を起動する"
 done
@@ -206,6 +206,27 @@ reset; run_raw '{broken' >/dev/null
 assert_eq "a b c sub gh1 slow" "$(ran)" "4. 入力 JSON が壊れていれば全員起動"
 reset; run_raw '{"tool_input":{"command":123}}' >/dev/null
 assert_eq "a b c sub gh1 slow" "$(ran)" "4. command が文字列でなければ全員起動"
+
+# 4b. コマンド位置の展開・行継続・グロブ・不透明コマンドは全員起動
+for c in \
+  'g$()h pr merge 1 -R owner/repo' \
+  'g$(:)h pr merge 1 -R owner/repo' \
+  'g${UNSET_XYZ}h pr merge 1 -R owner/repo' \
+  "\$'\\x67h' pr merge 1 -R owner/repo" \
+  "g\$''h pr merge 1 -R owner/repo" \
+  '/usr/bin/g[h] pr merge 1 -R owner/repo' \
+  'c=$(echo gh); $c pr merge 1 -R owner/repo' \
+  $'g\\\nh pr merge 1 -R owner/repo' \
+  $'g\\\r\nh pr merge 1 -R owner/repo' \
+  'eval "gh pr merge 1"' \
+  'exec gh pr merge 1' \
+  'sh -c "gh pr merge 1"' \
+  'bash -c "git commit"' \
+  'true; g$()h pr merge 1'
+do
+  reset; run "$c" >/dev/null
+  assert_eq "a b c sub gh1 slow" "$(ran)" "4b. 不透明なコマンド位置は全員起動"
+done
 
 # 5. manifest が読めなければ deny、exit 0
 reset
