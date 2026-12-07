@@ -30,6 +30,17 @@ use std::io::{Read, Write};
 
 const PRAGMA: &str = "secret-scan-gate:allow";
 const MASKED_CLASSES: [&str; 3] = ["credential", "cloud-credential", "db-credential"];
+// 行内 pragma (`secret-scan-gate:allow`) でも抑止しない class (鍵系と custom-terms)。
+// この gate の除外は鍵そのものに及ばないため、pragma でもこれらを免除しない。
+const PROTECTED_CLASSES: [&str; 4] = ["credential", "cloud-credential", "db-credential", "custom-terms"];
+// 行内 pragma で抑止できる識別子系の class。未知の class を誤って抑止しない (fail-closed) ため列挙する。
+const PRAGMA_SUPPRESSIBLE_CLASSES: [&str; 4] = ["net-mac", "net-ipv4", "net-ipv6", "email"];
+
+/// 行内 pragma によって finding を抑止するか判定する。
+/// 迷う場合 (protected class や未知の class) は抑止しない側 (false) に倒す。
+fn is_pragma_suppressed(has_pragma: bool, cls: &str) -> bool {
+    has_pragma && !PROTECTED_CLASSES.contains(&cls) && PRAGMA_SUPPRESSIBLE_CLASSES.contains(&cls)
+}
 
 /// policy の `entropy` 表。`_` で始まる key はコメント用なので読まない。
 pub struct Entropy(HashMap<String, f64>);
@@ -501,12 +512,13 @@ pub fn run(args: Vec<String>) -> i32 {
 
     let mut findings = Vec::new();
     for (path, lineno, content) in added {
-        if content.contains(PRAGMA) {
-            continue;
-        }
+        let has_pragma = content.contains(PRAGMA);
         // (rule, 値, 一致の範囲)。範囲を取るのは、別 class の検出が credential の一致に重なるときに値を伏せるため
         let mut hits: Vec<(&secret_rules::Rule, String, Option<(usize, usize)>)> = Vec::new();
         for r in &rules {
+            if is_pragma_suppressed(has_pragma, r.class) {
+                continue;
+            }
             for caps in r.re.captures_iter(content) {
                 let (value, span, failed) = match &caps {
                     Ok(c) => match (r.check)(c, content) {
@@ -716,5 +728,35 @@ mod tests {
         assert!(parse_custom_terms(Some(&json!(null))).is_err());
         assert!(parse_custom_terms(Some(&json!(["acme", 1]))).is_err());
         assert!(parse_custom_terms(Some(&json!([""]))).is_err());
+    }
+
+    #[test]
+    fn pragma_の抑止は_protected_classes_を除き識別子系だけを対象にする() {
+        for cls in PROTECTED_CLASSES {
+            assert!(!is_pragma_suppressed(false, cls));
+            assert!(!is_pragma_suppressed(true, cls), "protected class {cls} は pragma で抑止しない");
+        }
+        for cls in PRAGMA_SUPPRESSIBLE_CLASSES {
+            assert!(!is_pragma_suppressed(false, cls));
+            assert!(is_pragma_suppressed(true, cls), "識別子 class {cls} は pragma で抑止する");
+        }
+        // 未知の class は fail-closed で抑止しない
+        assert!(!is_pragma_suppressed(true, "unknown-class"));
+    }
+
+    #[test]
+    fn ルール表と_custom_terms_の全_class_が_pragma_分類に網羅されている() {
+        for cls in PROTECTED_CLASSES {
+            assert!(!PRAGMA_SUPPRESSIBLE_CLASSES.contains(&cls), "{cls} が両方に含まれている");
+        }
+        let mut rules = secret_rules::build(&Entropy::from_policy(None).unwrap());
+        rules.extend(secret_rules::custom_terms(&["acme".to_string()]));
+        for r in &rules {
+            assert!(
+                PROTECTED_CLASSES.contains(&r.class) || PRAGMA_SUPPRESSIBLE_CLASSES.contains(&r.class),
+                "未分類の class: {}",
+                r.class
+            );
+        }
     }
 }

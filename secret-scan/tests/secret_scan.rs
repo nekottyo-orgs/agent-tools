@@ -594,9 +594,22 @@ mod pragma {
     use super::*;
 
     fn cases() -> Vec<Case> {
+        let gh = cat(&["gh", "p_"]);
+        let gh_val = gen(ALNUM, 36, 305);
+        let gcp_sec = format!("{}{}", cat(&["GOC", "SPX-"]), gen(URLSAFE, 28, 12));
+        let db_pw = gen(ALNUM, 12, 91);
         vec![
-            c("行内 pragma", "gw=a4:83:e7:11:22:33  # secret-scan-gate:allow", "none"),
-            c("行内 pragma (credential でも飛ばす)", format!("key = {} secret-scan-gate:allow", akid("AKIA", 11)), "none"),
+            c("行内 pragma (net-mac)", "gw=a4:83:e7:11:22:33  # secret-scan-gate:allow", "none"),
+            c("行内 pragma (net-ipv4)", "resolver=8.8.8.8  # secret-scan-gate:allow", "none"),
+            c("行内 pragma (net-ipv6)", "nameserver 2001:4860:4860::8888  # secret-scan-gate:allow", "none"),
+            c("行内 pragma (email)", format!("contact {}  # secret-scan-gate:allow", mail()), "none"),
+            c("行の途中に pragma がある識別子行 (net-mac)", "gw=a4:83:e7:11:22:33 # secret-scan-gate:allow note", "none"),
+            c("行内 pragma (credential は飛ばさない)", format!("key = {} secret-scan-gate:allow", akid("AKIA", 11)), "aws-akid"),
+            c("行内 pragma (ghp_ トークンは飛ばさない)", format!("GH={gh}{gh_val}  # secret-scan-gate:allow"), "gh-token"),
+            c("行内 pragma (cloud-credential は飛ばさない)", format!("client_secret: {gcp_sec}  # secret-scan-gate:allow"), "gcp-oauth-sec"),
+            c("行内 pragma (db-credential は飛ばさない)", format!("export PGPASSWORD={db_pw}  # secret-scan-gate:allow"), "env"),
+            c("混在行 (グローバル IPv4 + credential + pragma) は credential のみ報告", format!("host=8.8.8.8 key={} # secret-scan-gate:allow", akid("AKIA", 11)), "aws-akid"),
+            c("行の途中に pragma がある混在行 (credential + pragma + IPv4)", format!("key={} # secret-scan-gate:allow host=8.8.8.8", akid("AKIA", 11)), "aws-akid"),
             c("対照: pragma 無しの同じ行は止める", "gw=a4:83:e7:11:22:33", "mac"),
         ]
     }
@@ -1271,7 +1284,70 @@ fn custom_terms_use_existing_exemptions_and_pragma() {
     assert_eq!(rules_of(&term_scan(&p, "example/exempt", "notes/a.md", "acme")), "none");
     // credential 向けの除外は custom-terms に影響しない
     assert_eq!(rules_of(&term_scan(&p, "example/exempt", "other/a.md", "acme")), "term");
-    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "acme # secret-scan-gate:allow")), "none");
+    // custom-terms は protected class のため、行内 pragma があっても抑止されない
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "acme # secret-scan-gate:allow")), "term");
+}
+
+#[test]
+fn pragma_protects_credentials_and_custom_terms_per_finding() {
+    if reference_mode() {
+        return;
+    }
+    let p = terms_policy();
+    let gh_tok = format!("{}{}", cat(&["gh", "p_"]), gen(ALNUM, 36, 305));
+
+    // (a) ghp_ トークンの行に pragma を付けても、pragma 無しと同じく報告される (値マスクも含む)
+    let without_pragma = findings(&term_scan(&p, "example/repo", "f.md", &format!("GH={gh_tok}"))).expect("scanned:true");
+    let with_pragma = findings(&term_scan(&p, "example/repo", "f.md", &format!("GH={gh_tok} # secret-scan-gate:allow"))).expect("scanned:true");
+    assert_eq!(with_pragma.len(), 1, "{with_pragma:?}");
+    assert_eq!(with_pragma, without_pragma);
+    assert_eq!(with_pragma[0]["class"], "credential");
+    assert_eq!(with_pragma[0]["rule"], "gh-token");
+
+    // (b) custom-terms の一致 (public profile) に pragma を付けても報告される (terms_only も同様)
+    let term_hit = findings(&term_scan(&p, "example/public", "f.md", "host: acme # secret-scan-gate:allow")).expect("scanned:true");
+    assert_eq!(term_hit.len(), 1, "{term_hit:?}");
+    assert_eq!(term_hit[0]["class"], "custom-terms");
+    assert_eq!(term_hit[0]["rule"], "term");
+    assert_eq!(term_hit[0]["value"], "acme");
+    assert_eq!(rules_of(&term_scan(&p, "example/terms-only", "f.md", "host: acme # secret-scan-gate:allow")), "term");
+
+    // 境界: custom-terms が無効な profile (private / profile 無し) で pragma があっても壊れない
+    assert_eq!(rules_of(&term_scan(&p, "example/private", "f.md", "host: acme # secret-scan-gate:allow")), "none");
+    assert_eq!(rules_of(&term_scan(&p, "example/repo", "f.md", "host: acme # secret-scan-gate:allow")), "none");
+    assert_eq!(rules_of(&term_scan(&p, "example/private", "f.md", &format!("GH={gh_tok} # secret-scan-gate:allow"))), "gh-token");
+
+    // (c) net-mac の行の pragma は従来どおり報告ゼロのまま
+    let mac_hit = findings(&term_scan(&p, "example/repo", "f.md", "gw=a4:83:e7:11:22:33 # secret-scan-gate:allow")).expect("scanned:true");
+    assert!(mac_hit.is_empty(), "{mac_hit:?}");
+
+    // (d) 混在行 (グローバル IPv4 + credential + pragma、pragma が行の途中にある場合も含む) では protected な finding のみ報告される
+    let mixed = findings(&term_scan(
+        &p,
+        "example/public",
+        "f.md",
+        &format!("host=8.8.8.8 contact={} # secret-scan-gate:allow token={gh_tok} target=acme", mail()),
+    ))
+    .expect("scanned:true");
+    assert_eq!(mixed.len(), 2, "{mixed:?}");
+    assert_eq!(mixed[0]["class"], "credential");
+    assert_eq!(mixed[0]["rule"], "gh-token");
+    assert_eq!(mixed[1]["class"], "custom-terms");
+    assert_eq!(mixed[1]["rule"], "term");
+    assert_eq!(mixed[1]["value"], "acme");
+
+    // db-credential とグローバル IPv4 の混在行でも db-credential のみ報告され、IPv4 は抑止される
+    let db_pw = gen(ALNUM, 12, 91);
+    let db_mixed = findings(&term_scan(
+        &p,
+        "example/repo",
+        "f.md",
+        &format!("DSN=postgres://appuser:{db_pw}@8.8.8.8:5432/app # secret-scan-gate:allow"),
+    ))
+    .expect("scanned:true");
+    assert_eq!(db_mixed.len(), 1, "{db_mixed:?}");
+    assert_eq!(db_mixed[0]["class"], "db-credential");
+    assert_eq!(db_mixed[0]["rule"], "url");
 }
 
 #[test]

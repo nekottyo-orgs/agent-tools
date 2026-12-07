@@ -5,7 +5,7 @@
 
 > secret-scan を別 crate に分けたので、置き場を `bash-gates/docs/adr/` から `secret-scan/docs/adr/` に移した。
 
-> 別 binary に分けた決定は [0002](0002-separate-binary.md) にある。0002 が引き継ぐ節 (入出力の契約・正規表現・`is_global`・policy) は、この ADR の本文が今も正。
+> 別 binary に分けた決定は [0002](0002-separate-binary.md)、行内 pragma の対象外 class の決定は [0003](0003-pragma-protected-classes.md) にある。0002・0003 が引き継ぐ節 (入出力の契約・正規表現・`is_global`・policy) は、その改訂箇所を除きこの ADR の本文が今も正。
 > dispatcher (`bash-gates`) 側の設計は [bash-gates の ADR 0001](../../../bash-gates/docs/adr/0001-dispatcher.md) にある。
 
 ## 背景
@@ -28,7 +28,7 @@ commit と投稿の gate が使う secret 検出器は、Python 3 の単体 scri
   - 行は git と同じく `\n` だけで分ける (CRLF の `\r` は内容に含めない)。`\x0b`、`\x0c`、`\x1c`-`\x1e`、U+0085、U+2028、U+2029 は行の内容の一部で、hunk の行数の勘定を割らず、行の途中にあっても後ろまで走査する
   - file header の path は、git が空白を含む名前の後ろに足す tab の手前までを取り、前後の空白は残す (末尾に空白のある別 file を、除外 path と同じに扱わないため)
   - git が quote した path (`"b/docs/\346..."`) は戻した実際の file 名で、除外の照合と報告に使う
-  - 行に `secret-scan-gate:allow` を含む追加行は、全ルールの対象から外す (行内の除外)
+  - 行に `secret-scan-gate:allow` を含む追加行は、識別子系 class (`net-mac` / `net-ipv4` / `net-ipv6` / `email`) の finding だけを対象から外す (finding 単位の除外)。`credential` / `cloud-credential` / `db-credential` / `custom-terms` の protected classes は pragma があっても外さない ([0003](0003-pragma-protected-classes.md))
 - stdout に `{"findings":[{"file","line","class","rule","value"}],"scanned":bool}` を返す。`scanned` が false のときは、policy に載っていない (または null の) repo
 - exit 0 は走査完了 (検出の有無は stdout を見る)、exit 2 は引数・対象 repo の policy の不正、stdin の読み取り失敗、stdin が UTF-8 でない、hunk header が読めない。exit 2 のときは stdout に何も出さない
   - 失敗の種類は、stderr に `secret-scan: error=<token>` の 1 行で出す。呼び出し側が構造化ログに残して原因を数えるため。token は `bad_arguments`、`bad_policy`、`stdin_read_failed`、`invalid_utf8`、`bad_hunk_header`、`internal_error` (panic) の 6 つで、入力の断片や path を含まない。JSON の `error` にしなかったのは、stdout を空に保つ契約を崩さないため。終了コードを見ずに stdout の `findings` を数える呼び出しが、失敗を 0 件と読む経路を作らない。token 行の次の行に、人が読む詳細が付く (policy の読み込みの失敗などは、その内容を含みうる)
@@ -49,7 +49,7 @@ commit と投稿の gate が使う secret 検出器は、Python 3 の単体 scri
 - `\s`: Python は `\x1c`-`\x1f` も空白とみなす。`\s\x1c-\x1f` に展開する
 - `(?i)`: Python は `İ` (U+0130) と `ı` (U+0131) を `i` に畳み込む。`i` と英字クラスに足す
 - `\d`: どちらも Unicode の数字全般に当たり、集合は同じ (Python 3.14 の Unicode 16.0 の数字 760 文字で確認)。CIDR の prefix 長は Unicode の数字から値を引く
-- 探索上限 (backtrack の上限) を超えた行は、見落とさないよう検出側に倒す。rule 名つきで値が `…` の検出になるので、巨大な 1 行 (minified の bundle など) は `secret-scan-gate:allow` か policy の除外で外す
+- 探索上限 (backtrack の上限) を超えた行は、見落とさないよう検出側に倒す。rule 名つきで値が `…` の検出になるので、巨大な 1 行 (minified の bundle など) は識別子系なら `secret-scan-gate:allow`、protected classes を含む場合は policy の除外などで外す ([0003](0003-pragma-protected-classes.md))
 - 検出の順序は、ルール表の順 → 行内の出現順。Python の `finditer` と同じ
 
 ### `is_global` の基準は Python 3.14
