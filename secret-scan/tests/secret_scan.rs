@@ -1283,3 +1283,54 @@ fn empty_custom_terms_array_disables_terms() {
     p["custom_terms"] = json!([]);
     assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "acme")), "none");
 }
+
+#[test]
+fn duplicate_custom_terms_report_each_match_once() {
+    if reference_mode() {
+        return;
+    }
+    let mut p = terms_policy();
+    p["custom_terms"] = json!(["acme", "a.b", "acme", "a.b"]);
+    // 同じ語を何度登録しても、行中の一致 1 つにつき finding は 1 件
+    let once = findings(&term_scan(&p, "example/public", "f.md", "host: acme")).expect("scanned:true");
+    assert_eq!(once.len(), 1, "{once:?}");
+    assert_eq!(once[0]["class"], "custom-terms");
+    assert_eq!(once[0]["rule"], "term");
+    // 行中に 2 回出れば 2 件 (登録回数だけ増えない)
+    let twice = findings(&term_scan(&p, "example/public", "f.md", "acme and acme")).expect("scanned:true");
+    assert_eq!(twice.len(), 2, "{twice:?}");
+    // 重複を畳んでも他の語は残る
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "a.b")), "term");
+}
+
+#[test]
+fn custom_terms_fold_ascii_letters_only() {
+    if reference_mode() {
+        return;
+    }
+    let mut p = terms_policy();
+    p["custom_terms"] = json!(["café"]);
+    let hits = |line: &str| findings(&term_scan(&p, "example/public", "f.md", line)).expect("scanned:true");
+    // ASCII 部分 (c, a, f) だけ大小文字を畳む
+    let lower = hits("café");
+    assert_eq!(lower.len(), 1, "{lower:?}");
+    assert_eq!(lower[0]["value"], "café");
+    let mixed = hits("Café");
+    assert_eq!(mixed.len(), 1, "{mixed:?}");
+    assert_eq!(mixed[0]["value"], "Café");
+    // `é` は Unicode fold しない: `É` は一致せず、アクセントを落とした `e` でも一致しない
+    assert_eq!(hits("CAFÉ").len(), 0, "{:?}", hits("CAFÉ"));
+    assert_eq!(hits("CAFE").len(), 0, "{:?}", hits("CAFE"));
+}
+
+#[test]
+fn custom_terms_are_silent_for_repo_without_profile() {
+    if reference_mode() {
+        return;
+    }
+    // トップレベルに custom_terms があり repo の設定も存在するが、profile が無い repo は対象外
+    let p = terms_policy();
+    assert_eq!(rules_of(&term_scan(&p, "example/repo", "f.md", "host: acme")), "none");
+    // 比較対照: 同じ policy でも public profile の repo では検出する
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "host: acme")), "term");
+}

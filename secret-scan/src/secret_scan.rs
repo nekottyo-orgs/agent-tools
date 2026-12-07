@@ -25,7 +25,7 @@
 
 use crate::secret_rules;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 
 const PRAGMA: &str = "secret-scan-gate:allow";
@@ -79,18 +79,23 @@ fn parse_exempts(conf: &Map<String, Value>) -> Result<Vec<Exempt>, String> {
 }
 
 /// policy のトップレベル `custom_terms`。無ければ空。形が違えば bad_policy に倒す。
+/// 同じ語の重複登録は 1 語に畳む (登録順は保つ)。語ごとに同じ class/rule のルールを作るので、
+/// 重複を残すと同じ一致が語数だけ finding として並び、除外や件数が登録の書き方で変わってしまう。
 fn parse_custom_terms(v: Option<&Value>) -> Result<Vec<String>, String> {
     let Some(v) = v else { return Ok(vec![]) };
     let arr = v.as_array().ok_or("custom_terms must be an array")?;
-    arr.iter()
-        .map(|t| {
-            let s = t.as_str().ok_or("custom_terms[] must be strings")?;
-            if s.is_empty() {
-                return Err("custom_terms[] must not be empty".to_string());
-            }
-            Ok(s.to_string())
-        })
-        .collect()
+    let mut seen = HashSet::new();
+    let mut terms = Vec::with_capacity(arr.len());
+    for t in arr {
+        let s = t.as_str().ok_or("custom_terms[] must be strings")?;
+        if s.is_empty() {
+            return Err("custom_terms[] must not be empty".to_string());
+        }
+        if seen.insert(s) {
+            terms.push(s.to_string());
+        }
+    }
+    Ok(terms)
 }
 
 enum Tok {
