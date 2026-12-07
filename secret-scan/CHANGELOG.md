@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.1.3](https://github.com/nekottyo-orgs/agent-tools/compare/secret-scan/v0.1.2...secret-scan/v0.1.3) - 2026-12-07
+
+### Changes
+- feat(secret-scan): public profile の custom_terms を検出する by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/101
+
 ## [v0.1.2](https://github.com/nekottyo/agent-tools/compare/secret-scan/v0.1.1...secret-scan/v0.1.2) - 2026-11-18
 
 ### Changes
