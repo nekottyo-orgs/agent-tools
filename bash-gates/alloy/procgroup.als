@@ -4,19 +4,21 @@
 // 対応するコード (bash-gates/src/main.rs):
 //   - ChildState (Running / Killed / Reaped) と ChildSlot::{kill_if_running, reap_with, try_reap_with}
 //   - wait_exited_no_reap (waitid P_PID WEXITED|WNOWAIT) と reset_sigchld_to_default
-//   - CommandExt::process_group(0) と kill_child_process (libc::killpg + 失敗時 libc::kill フォールバック)
+//   - CommandExt::process_group(0) と kill_child_process (libc::killpg + 成否に関わらず libc::kill(pid) 併用)
 //
 // 前提・範囲:
 //   - 2 本の並列子ゲート (Child1, Child2)、Child1 が起動した孫プロセス (Grandchild1)、
 //     親プロセス (Parent)、PID 再利用先の無関係プロセス (Unrelated) を扱う。
 //   - SIGCHLD が SIG_IGN でないこと (実装では reset_sigchld_to_default により子起動前に SIG_DFL へ戻す)。
 //     これにより、終了した子は waitid(WNOWAIT) 時点で Zombie として保持される。
-//   - killpg が成功すること、および孫プロセスが process_group(0) で作られた子の pgid に留まること。
-//     (子や孫が setpgid / setsid で別グループへ脱出した場合、TimeoutKillsGrandchild の前提から外れる)。
+//   - 孫プロセスが process_group(0) で作られた子の pgid に留まること
+//     (孫が setpgid / setsid で別グループへ脱出した場合、TimeoutKillsGrandchild の前提から外れる)。
+//   - 子本体が孫を旧 pgid に残したまま別グループへ移動した場合 (EvChildLeavePgid) でも、
+//     kill_child_process が killpg と kill(pid) を両方発行するため子本体も孫も停止する。
 //   - OS による PID 再利用は Free (reap 済み) の後にのみ起こりうる。
 //
 // 対象外の範囲:
-//   - 子が別グループへ移動した際の killpg 失敗 (ESRCH) からの kill(pid) フォールバック (単体・統合テストで検証)。
+//   - 孫自身が別グループへ移動した場合の孫停止 (前提外)。
 //   - waiter スレッドの猶予超過による detach、D 状態による停止遅延、スレッド起動失敗時のクリーンアップ、
 //     TempDir の Drop による一時領域削除。
 //
@@ -29,9 +31,11 @@
 //   check AtMostOnceKill             -> UNSAT
 //   check NoCrossGroupKill           -> UNSAT
 //   check TimeoutKillsGrandchild     -> UNSAT
+//   check TimeoutKillsChild          -> UNSAT
 //   run   showRaceExitThenTimeout    -> SAT
 //   run   showRaceTimeoutThenWait    -> SAT
 //   run   showGrandchildKilled       -> SAT
+//   run   showSplitChildKilled       -> SAT
 //   run   showTryReapFallback        -> SAT
 
 module procgroup
@@ -55,17 +59,19 @@ abstract sig SlotState {}
 one sig SRunning, SKilled, SReaped extends SlotState {}
 
 abstract sig Event {}
-one sig EvInit, EvChildExit, EvWaitObserve, EvWaitReap, EvTryReap, EvTimeoutKill, EvPidReuse, EvGrandchildExit extends Event {}
+one sig EvInit, EvChildExit, EvChildLeavePgid, EvWaitObserve, EvWaitReap, EvTryReap, EvTimeoutKill, EvPidReuse, EvGrandchildExit extends Event {}
 
 sig Step {
   osState         : Child -> one OsPidState,
   slotState       : Child -> one SlotState,
   waitObserved    : set Child,
+  childLeftPgid   : set Child,  // 孫を旧 pgid に残したまま別 pgid へ移動した子
   grandchildAlive : lone Child, // Child1 に属する孫の生存を表す (Child1 のみ持ちうる)
   parentAlive     : one Bool,
   ev              : one Event,
   evChild         : lone Child,
   killTarget      : lone Pgid,  // このステップで killpg を送った pgid
+  killPidTarget   : lone Child, // このステップで kill(pid) を送った子
   hitReused       : set Child,  // PID 再利用済みの無関係プロセスを誤爆した子
   killCount       : Child -> one Int
 }
@@ -80,11 +86,13 @@ pred init[s: Step] {
     s.killCount[c] = 0
   }
   no s.waitObserved
+  no s.childLeftPgid
   s.grandchildAlive = Child1
   s.parentAlive = True
   s.ev = EvInit
   no s.evChild
   no s.killTarget
+  no s.killPidTarget
   no s.hitReused
 }
 
@@ -97,9 +105,28 @@ pred step[s, sNext: Step] {
     sNext.osState = s.osState ++ (c -> Zombie) and
     sNext.slotState = s.slotState and
     sNext.waitObserved = s.waitObserved and
+    sNext.childLeftPgid = s.childLeftPgid and
     sNext.grandchildAlive = s.grandchildAlive and
     sNext.parentAlive = s.parentAlive and
     no sNext.killTarget and
+    no sNext.killPidTarget and
+    sNext.hitReused = s.hitReused and
+    sNext.killCount = s.killCount
+  )
+  or
+  // 1b. 子本体が (孫を旧 pgid に残したまま) 別 pgid (OtherPgid) へ移動する
+  (some c: Child |
+    s.osState[c] = Alive and
+    c not in s.childLeftPgid and
+    sNext.ev = EvChildLeavePgid and sNext.evChild = c and
+    sNext.osState = s.osState and
+    sNext.slotState = s.slotState and
+    sNext.waitObserved = s.waitObserved and
+    sNext.childLeftPgid = s.childLeftPgid + c and
+    sNext.grandchildAlive = s.grandchildAlive and
+    sNext.parentAlive = s.parentAlive and
+    no sNext.killTarget and
+    no sNext.killPidTarget and
     sNext.hitReused = s.hitReused and
     sNext.killCount = s.killCount
   )
@@ -112,9 +139,11 @@ pred step[s, sNext: Step] {
     sNext.osState = s.osState and
     sNext.slotState = s.slotState and
     sNext.waitObserved = s.waitObserved + c and
+    sNext.childLeftPgid = s.childLeftPgid and
     sNext.grandchildAlive = s.grandchildAlive and
     sNext.parentAlive = s.parentAlive and
     no sNext.killTarget and
+    no sNext.killPidTarget and
     sNext.hitReused = s.hitReused and
     sNext.killCount = s.killCount
   )
@@ -128,9 +157,11 @@ pred step[s, sNext: Step] {
     sNext.osState = s.osState ++ (c -> Free) and
     sNext.slotState = s.slotState ++ (c -> SReaped) and
     sNext.waitObserved = s.waitObserved and
+    sNext.childLeftPgid = s.childLeftPgid and
     sNext.grandchildAlive = s.grandchildAlive and
     sNext.parentAlive = s.parentAlive and
     no sNext.killTarget and
+    no sNext.killPidTarget and
     sNext.hitReused = s.hitReused and
     sNext.killCount = s.killCount
   )
@@ -143,9 +174,11 @@ pred step[s, sNext: Step] {
     sNext.osState = s.osState ++ (c -> Free) and
     sNext.slotState = s.slotState ++ (c -> SReaped) and
     sNext.waitObserved = s.waitObserved and
+    sNext.childLeftPgid = s.childLeftPgid and
     sNext.grandchildAlive = s.grandchildAlive and
     sNext.parentAlive = s.parentAlive and
     no sNext.killTarget and
+    no sNext.killPidTarget and
     sNext.hitReused = s.hitReused and
     sNext.killCount = s.killCount
   )
@@ -154,22 +187,26 @@ pred step[s, sNext: Step] {
   (some c: Child |
     sNext.ev = EvTimeoutKill and sNext.evChild = c and
     sNext.waitObserved = s.waitObserved and
+    sNext.childLeftPgid = s.childLeftPgid and
     sNext.parentAlive = s.parentAlive and // ParentPgid は別グループなので影響を受けない
     (
       s.slotState[c] = SRunning implies (
         let pg = childPgid[c] |
+        // killpg の成否に関わらず kill(pid) も併用して発行する
         sNext.killTarget = pg and
+        sNext.killPidTarget = c and
         sNext.slotState = s.slotState ++ (c -> SKilled) and
         sNext.killCount = s.killCount ++ (c -> plus[s.killCount[c], 1]) and
-        // 子が Alive なら SIGKILL で Zombie になる (Zombie ならそのまま、Free/Reused なら変化なし)
+        // 子が別 pgid へ移っていても kill(pid) により Alive なら Zombie になる (Zombie なら無害な no-op)
         (s.osState[c] = Alive implies sNext.osState = s.osState ++ (c -> Zombie) else sNext.osState = s.osState) and
-        // 同じ pgid にいる孫も同時に SIGKILL で終了する (他の子の pgid には届かない)
+        // 同じ pgid にいる孫も killpg により同時に SIGKILL で終了する (他の子の pgid には届かない)
         (c = Child1 implies no sNext.grandchildAlive else sNext.grandchildAlive = s.grandchildAlive) and
         // もし OS 上で PID が再利用されていたら誤爆として記録する
         (s.osState[c] = Reused implies sNext.hitReused = s.hitReused + c else sNext.hitReused = s.hitReused)
       ) else (
-        // SKilled または SReaped の場合は killpg を送らない (no-op)
+        // SKilled または SReaped の場合は killpg も kill(pid) も送らない (no-op)
         no sNext.killTarget and
+        no sNext.killPidTarget and
         sNext.slotState = s.slotState and
         sNext.killCount = s.killCount and
         sNext.osState = s.osState and
@@ -186,9 +223,11 @@ pred step[s, sNext: Step] {
     sNext.osState = s.osState ++ (c -> Reused) and
     sNext.slotState = s.slotState and
     sNext.waitObserved = s.waitObserved and
+    sNext.childLeftPgid = s.childLeftPgid and
     sNext.grandchildAlive = s.grandchildAlive and
     sNext.parentAlive = s.parentAlive and
     no sNext.killTarget and
+    no sNext.killPidTarget and
     sNext.hitReused = s.hitReused and
     sNext.killCount = s.killCount
   )
@@ -199,9 +238,11 @@ pred step[s, sNext: Step] {
     sNext.osState = s.osState and
     sNext.slotState = s.slotState and
     sNext.waitObserved = s.waitObserved and
+    sNext.childLeftPgid = s.childLeftPgid and
     no sNext.grandchildAlive and
     sNext.parentAlive = s.parentAlive and
     no sNext.killTarget and
+    no sNext.killPidTarget and
     sNext.hitReused = s.hitReused and
     sNext.killCount = s.killCount
   )
@@ -212,26 +253,26 @@ fact Trace {
   all s: Step - last | step[s, s.next]
 }
 
-// 性質 1: SReaped の状態で killpg が発行されることは絶対にない
+// 性質 1: SReaped の状態で killpg / kill(pid) が発行されることは絶対にない
 assert NoKillAfterReap {
   all s: Step - last |
     let sNext = s.next |
-      (sNext.ev = EvTimeoutKill and some sNext.killTarget) implies
+      (sNext.ev = EvTimeoutKill and (some sNext.killTarget or some sNext.killPidTarget)) implies
         s.slotState[sNext.evChild] != SReaped
 }
 check NoKillAfterReap for 8 but 4 Int
 
-// 性質 2: Free (reap 済み) や Reused (再利用済み) の PID に killpg が飛ぶことはない
+// 性質 2: Free (reap 済み) や Reused (再利用済み) の PID に killpg / kill(pid) が飛ぶことはない
 assert NoKillOnReusedPid {
   all s: Step - last |
     let sNext = s.next |
       (no s.hitReused) and
-      ((sNext.ev = EvTimeoutKill and some sNext.killTarget) implies
+      ((sNext.ev = EvTimeoutKill and (some sNext.killTarget or some sNext.killPidTarget)) implies
         s.osState[sNext.evChild] in (Alive + Zombie))
 }
 check NoKillOnReusedPid for 8 but 4 Int
 
-// 性質 3: 各子に対する killpg は高々 1 回しか送られない
+// 性質 3: 各子に対する kill 発行は高々 1 回しか送られない
 assert AtMostOnceKill {
   all s: Step, c: Child | s.killCount[c] <= 1
 }
@@ -240,8 +281,9 @@ check AtMostOnceKill for 8 but 4 Int
 // 性質 4: ある子の timeout kill が別の子や親の pgid を標的にすることはない
 assert NoCrossGroupKill {
   all s: Step |
-    (some s.killTarget) implies (
+    (some s.killTarget or some s.killPidTarget) implies (
       s.killTarget = childPgid[s.evChild] and
+      s.killPidTarget = s.evChild and
       s.killTarget != ParentPgid and
       (all other: Child - s.evChild | s.killTarget != childPgid[other]) and
       s.parentAlive = True
@@ -255,6 +297,13 @@ assert TimeoutKillsGrandchild {
     s.slotState[Child1] = SKilled implies no s.grandchildAlive
 }
 check TimeoutKillsGrandchild for 8 but 4 Int
+
+// 性質 6: 子が孫を旧 pgid に残して別 pgid へ移動していても、SKilled 後は子本体も Alive のまま残らない
+assert TimeoutKillsChild {
+  all s: Step, c: Child |
+    s.slotState[c] = SKilled implies s.osState[c] != Alive
+}
+check TimeoutKillsChild for 8 but 4 Int
 
 // 到達可能性 (空虚に真でないことの確認):
 // ケース A: Child1 が自発終了 → waitid(WNOWAIT) → reap → PID 再利用 → 後から timeout 発火 (kill されない)
@@ -286,6 +335,17 @@ pred showGrandchildKilled {
     s.killCount[Child2] = 0
 }
 run showGrandchildKilled for 8 but 4 Int
+
+// ケース C2: Child1 が孫を旧 pgid に残して別 pgid へ移動した後に timeout し、Child1 本体も孫も両方終了する
+pred showSplitChildKilled {
+  some s1, s2: Step |
+    lt[s1, s2] and
+    s1.ev = EvChildLeavePgid and s1.evChild = Child1 and
+    s2.ev = EvTimeoutKill and s2.evChild = Child1 and
+    s2.osState[Child1] = Zombie and
+    no s2.grandchildAlive
+}
+run showSplitChildKilled for 8 but 4 Int
 
 // ケース D: waitid(WNOWAIT) 未確認経路で try_reap_with が回収した後、timeout 発火しても kill されない
 pred showTryReapFallback {

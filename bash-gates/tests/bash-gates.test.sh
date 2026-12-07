@@ -119,6 +119,22 @@ with open(sys.argv[1], "w") as f:
 time.sleep(float(sys.argv[2]))
 ' "$FAKE_CTL/$n.moved_pid" "$(cat "$FAKE_CTL/$n.move_pgid_sleep")"
 fi
+if [ -f "$FAKE_CTL/$n.split_pgid_sleep" ]; then
+  exec python3 -c '
+import os, sys, time
+child_pid = os.getpid()
+gc = os.fork()
+if gc == 0:
+    os.execvp("sleep", ["sleep", sys.argv[3]])
+os.setpgid(0, os.getpgid(os.getppid()))
+for path, pid in ((sys.argv[1], child_pid), (sys.argv[2], gc)):
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        f.write(f"{pid}\n")
+    os.replace(tmp, path)
+time.sleep(float(sys.argv[3]))
+' "$FAKE_CTL/$n.moved_pid" "$FAKE_CTL/$n.grandchild_pid" "$(cat "$FAKE_CTL/$n.split_pgid_sleep")"
+fi
 if [ -f "$FAKE_CTL/$n.grandchild_sleep" ]; then
   sleep "$(cat "$FAKE_CTL/$n.grandchild_sleep")" &
   echo $! >"$FAKE_CTL/$n.grandchild_pid"
@@ -334,6 +350,22 @@ if command -v python3 >/dev/null 2>&1; then
   assert_eq 0 "$RC" "7e. 終了コードは 0"
   wait_moved_gone "$mpid"
   assert_eq 0 "$?" "7e. timeout 後に別グループへ移動した偽子が残っていない"
+
+  # 7f. 孫を旧 PGID に残したまま子本体だけが別 PGID へ移動した場合でも、timeout 後に子本体も孫も残らない
+  reset; echo 43 >"$CTL/slow.split_pgid_sleep"; decision slow deny "孫を残して別グループ移動"
+  SECONDS=0
+  runo 'slowcmd'
+  mpid="$(cat "$CTL/slow.moved_pid" 2>/dev/null || true)"
+  gpid="$(cat "$CTL/slow.grandchild_pid" 2>/dev/null || true)"
+  assert_eq 1 "$([ -n "$mpid" ] && echo 1 || echo 0)" "7f. 孫を残して別グループ移動した偽子が起動した (pid=${mpid:-none})"
+  assert_eq 1 "$([ -n "$gpid" ] && echo 1 || echo 0)" "7f. 旧 PGID に残る孫プロセスが起動した (pid=${gpid:-none})"
+  assert_empty "$out" "7f. 孫を残して別グループ移動後に timeout した子は素通り"
+  assert_eq 1 "$([ "$SECONDS" -lt 5 ] && echo 1 || echo 0)" "7f. ハングせず 5 秒未満で返る (${SECONDS} 秒)"
+  assert_eq 0 "$RC" "7f. 終了コードは 0"
+  wait_moved_gone "$mpid"
+  assert_eq 0 "$?" "7f. timeout 後に別グループへ移動した子本体が残っていない"
+  wait_grandchild_gone "$gpid" 43
+  assert_eq 0 "$?" "7f. timeout 後に旧 PGID の孫プロセス (sleep 43) も残っていない"
 fi
 
 # 7d. 境界値: timeout (1 秒) 直前に終わる子は素通りにならず判定が採用される

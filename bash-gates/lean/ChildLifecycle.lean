@@ -6,17 +6,18 @@
   - ChildState (Running / Killed / Reaped)
   - ChildSlot::{kill_if_running, reap_with, try_reap_with}
   - wait_exited_no_reap (waitid WEXITED | WNOWAIT)
-  - kill_child_process (killpg + 失敗時 kill(pid) フォールバック)
+  - kill_child_process (killpg + 成否に関わらず kill(pid) の併用)
   - reset_sigchld_to_default / join_waiters_with_grace
 
 前提・範囲:
   - SIGCHLD が SIG_IGN / SA_NOCLDWAIT でないこと (実装は子起動前に reset_sigchld_to_default で SIG_DFL へ戻す)。
     これにより子の終了観測だけでは OS の PID は解放 (free) されない。
-  - killpg 成功 (失敗時は同一ロック内で kill(pid) へフォールバック)。孫プロセスの停止は孫が同一 PGID に留まることが前提。
+  - killpg と kill(pid) を同一ロック内で両方発行すること (孫を旧 PGID に残したまま子だけが別 PGID へ移ると
+    killpg が孫を殺して成功し、フォールバックのみでは子本体が残留するため)。孫プロセスの停止は孫が同一 PGID に留まることが前提。
   - waitid(WNOWAIT) 成功時は reap_with が Mutex 内で wait() と Reaped 遷移を不可分に行う。
     waitid 失敗時や pid <= 0 時は、ロック外待機 + try_reap_with が Mutex 内で非ブロッキング try_wait() を行い、
     回収できた場合のみ Reaped へ遷移する (ロック保持中のブロックとロック外 reap をともに防ぐ)。
-  - kill_if_running が Mutex 内で Killed 遷移と killpg() / フォールバック kill() を行う。
+  - kill_if_running が Mutex 内で Killed 遷移と killpg() + kill(pid) を行う。既に終了・ゾンビ化した子への kill は無害な no-op。
   - Mathlib は使わない (core の tactic のみ)。
 
 対象外の範囲:

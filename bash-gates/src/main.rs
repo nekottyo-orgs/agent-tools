@@ -268,19 +268,21 @@ fn reset_sigchld_to_default() {
     }
 }
 
-fn kill_group_with_fallback<G, P>(pid: libc::pid_t, killpg_fn: G, kill_fn: P)
+// 孫を旧 PGID に残したまま子本体だけが別 PGID へ移動すると killpg が孫を殺して 0 を返すため、
+// killpg の成否に関わらず続けて kill(pid, SIGKILL) も発行する。
+// ChildSlot ロック保持下 (未 reap・PID 再利用不可) で呼ばれるため安全であり、
+// 既に killpg 等で終了・ゾンビ化した子への kill は無害な no-op となる。
+fn kill_group_and_child<G, P>(pid: libc::pid_t, killpg_fn: G, kill_fn: P)
 where
     G: FnOnce(libc::pid_t) -> libc::c_int,
     P: FnOnce(libc::pid_t) -> libc::c_int,
 {
-    if killpg_fn(pid) != 0 {
-        let _ = kill_fn(pid);
-    }
+    let _ = killpg_fn(pid);
+    let _ = kill_fn(pid);
 }
 
-// 子が別プロセスグループへ移って killpg が失敗 (ESRCH 等) した場合でも、未 reap 保証下にある子本体を kill(pid) で止める
 fn kill_child_process(pid: libc::pid_t) {
-    kill_group_with_fallback(
+    kill_group_and_child(
         pid,
         |p| unsafe { libc::killpg(p, libc::SIGKILL) },
         |p| unsafe { libc::kill(p, libc::SIGKILL) },
@@ -491,11 +493,12 @@ where
                 pending.push((i, slot, start + Duration::from_secs(e.timeout)));
             }
             Err(err) => {
+                // 全子へ即時に SIGKILL を並列送出できるよう、当該子の短時間 reap 待機より先に既起動 pending 子群も kill する
                 slot.kill_if_running(kill_child_process);
-                reap_killed_pid_briefly(pid, reap_grace);
                 for (_, prev_slot, _) in &pending {
                     prev_slot.kill_if_running(kill_child_process);
                 }
+                reap_killed_pid_briefly(pid, reap_grace);
                 thread_err = Some((i, err.to_string()));
                 break;
             }
@@ -549,7 +552,7 @@ where
                 let now = Instant::now();
                 pending.retain(|(_, slot, deadline)| {
                     if *deadline <= now {
-                        // timeout した子は素通り扱い。独立プロセスグループへ SIGKILL し、失敗時は子単体へフォールバックする
+                        // timeout した子は素通り扱い。独立プロセスグループと子単体の双方へ SIGKILL を送る
                         slot.kill_if_running(kill_child_process);
                         return false;
                     }
@@ -860,10 +863,10 @@ mod tests {
     }
 
     #[test]
-    fn kill_group_with_fallback_uses_kill_only_on_killpg_failure() {
+    fn kill_group_and_child_always_kills_pid_regardless_of_killpg_result() {
         let mut pg_calls = Vec::new();
         let mut pid_calls = Vec::new();
-        kill_group_with_fallback(
+        kill_group_and_child(
             1234,
             |p| {
                 pg_calls.push(p);
@@ -875,10 +878,11 @@ mod tests {
             },
         );
         assert_eq!(pg_calls, vec![1234]);
-        assert!(pid_calls.is_empty(), "killpg 成功時は kill へフォールバックしない");
+        assert_eq!(pid_calls, vec![1234], "killpg 成功時でも kill(pid) を続けて発行すべき");
 
         pg_calls.clear();
-        kill_group_with_fallback(
+        pid_calls.clear();
+        kill_group_and_child(
             5678,
             |p| {
                 pg_calls.push(p);
@@ -890,7 +894,7 @@ mod tests {
             },
         );
         assert_eq!(pg_calls, vec![5678]);
-        assert_eq!(pid_calls, vec![5678], "killpg 失敗時は kill(pid) へフォールバックすべき");
+        assert_eq!(pid_calls, vec![5678], "killpg 失敗時も kill(pid) を発行すべき");
     }
 
     #[test]
@@ -939,6 +943,133 @@ mod tests {
         assert_eq!(status.signal(), Some(libc::SIGKILL), "別グループへ移動した子も SIGKILL で終了すべき");
 
         assert!(anchor.try_wait().unwrap().is_none(), "同じ pgid の anchor まで殺してはならない");
+        let _ = anchor.kill();
+        let _ = anchor.wait();
+    }
+
+    #[test]
+    fn kill_child_process_kills_both_moved_child_and_grandchild_in_old_pgid() {
+        let mut anchor = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .expect("spawn anchor");
+        let anchor_pgid = anchor.id() as libc::pid_t;
+
+        let mut pipe_fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0, "pipe failed");
+        let (read_fd, write_fd) = (pipe_fds[0], pipe_fds[1]);
+
+        let target_pid = unsafe { libc::fork() };
+        assert!(target_pid >= 0, "fork target failed");
+        if target_pid == 0 {
+            unsafe {
+                libc::close(read_fd);
+                if libc::setpgid(0, 0) != 0 {
+                    libc::_exit(2);
+                }
+                let gc = libc::fork();
+                if gc < 0 {
+                    libc::_exit(3);
+                }
+                if gc == 0 {
+                    libc::close(write_fd);
+                    loop {
+                        libc::pause();
+                    }
+                }
+                if libc::setpgid(0, anchor_pgid) != 0 {
+                    let _ = libc::kill(gc, libc::SIGKILL);
+                    libc::_exit(4);
+                }
+                let bytes = gc.to_ne_bytes();
+                let mut off = 0;
+                while off < bytes.len() {
+                    let n = libc::write(
+                        write_fd,
+                        bytes[off..].as_ptr().cast(),
+                        bytes.len() - off,
+                    );
+                    if n <= 0 {
+                        break;
+                    }
+                    off += n as usize;
+                }
+                libc::close(write_fd);
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        unsafe { libc::close(write_fd) };
+
+        let mut buf = [0u8; std::mem::size_of::<libc::pid_t>()];
+        let mut off = 0;
+        while off < buf.len() {
+            let n = unsafe { libc::read(read_fd, buf[off..].as_mut_ptr().cast(), buf.len() - off) };
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            assert!(n > 0, "孫 PID の読み取りに失敗 (n={n})");
+            off += n as usize;
+        }
+        unsafe { libc::close(read_fd) };
+        let gc_pid = libc::pid_t::from_ne_bytes(buf);
+
+        // 前提確認: 孫は旧 PGID (= target_pid) に留まり、子本体だけが別 PGID へ移っているため killpg は成功 (0) を返す
+        assert_eq!(unsafe { libc::getpgid(gc_pid) }, target_pid, "孫は旧 PGID に残るべき");
+        assert_eq!(unsafe { libc::getpgid(target_pid) }, anchor_pgid, "子本体は別 PGID へ移っているべき");
+        assert_eq!(unsafe { libc::killpg(target_pid, 0) }, 0, "孫が残る旧 PGID への killpg は 0 を返すべき");
+
+        let slot = ChildSlot::new(target_pid);
+        assert!(slot.kill_if_running(kill_child_process));
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut status: libc::c_int = 0;
+        loop {
+            let rc = unsafe { libc::waitpid(target_pid, &mut status, libc::WNOHANG) };
+            if rc == target_pid {
+                break;
+            }
+            if Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(target_pid, libc::SIGKILL);
+                    libc::waitpid(target_pid, &mut status, 0);
+                    libc::kill(gc_pid, libc::SIGKILL);
+                }
+                let _ = anchor.kill();
+                let _ = anchor.wait();
+                panic!("孫を旧 PGID に残して別 PGID へ移った子本体が 1 秒以内に終了しなかった");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL,
+            "子本体も SIGKILL で終了すべき (status={status})"
+        );
+
+        let gc_deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let rc = unsafe { libc::kill(gc_pid, 0) };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                break;
+            }
+            if fs::read_to_string(format!("/proc/{gc_pid}/status"))
+                .ok()
+                .is_some_and(|s| s.contains("State:\tZ"))
+            {
+                break;
+            }
+            if Instant::now() >= gc_deadline {
+                unsafe { libc::kill(gc_pid, libc::SIGKILL) };
+                let _ = anchor.kill();
+                let _ = anchor.wait();
+                panic!("旧 PGID に残った孫プロセス (pid={gc_pid}) が 1 秒以内に終了しなかった");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(anchor.try_wait().unwrap().is_none(), "移動先 PGID の anchor まで殺してはならない");
         let _ = anchor.kill();
         let _ = anchor.wait();
     }
@@ -1075,7 +1206,14 @@ mod tests {
         for name in ["a", "b", "c"] {
             let script = hooks.join(format!("{name}.sh"));
             let pid_file = root.path().join(format!("{name}.pid"));
-            fs::write(&script, format!("#!/bin/sh\necho $$ > \"{}\"\nexec sleep 60\n", pid_file.display())).unwrap();
+            fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{p}.tmp\" && mv \"{p}.tmp\" \"{p}\"\nexec sleep 60\n",
+                    p = pid_file.display()
+                ),
+            )
+            .unwrap();
             let mut perms = fs::metadata(&script).unwrap().permissions();
             perms.set_mode(0o755);
             fs::set_permissions(&script, perms).unwrap();
@@ -1096,9 +1234,15 @@ mod tests {
         let outcomes = run_children_with(&hooks, &tmp, &stdin_path, &entries, Duration::from_millis(300), |i, task| {
             if i == 1 {
                 let deadline = Instant::now() + Duration::from_secs(2);
-                while (!root_path.join("a.pid").exists() || !root_path.join("b.pid").exists()) && Instant::now() < deadline {
+                let ready = |name: &str| {
+                    fs::read_to_string(root_path.join(format!("{name}.pid")))
+                        .ok()
+                        .is_some_and(|s| s.ends_with('\n') && s.trim().parse::<libc::pid_t>().is_ok())
+                };
+                while (!ready("a") || !ready("b")) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(10));
                 }
+                assert!(ready("a") && ready("b"), "a.pid / b.pid の書き込み完了を待機できなかった");
                 return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "simulated thread limit"));
             }
             std::thread::Builder::new().spawn(task)
