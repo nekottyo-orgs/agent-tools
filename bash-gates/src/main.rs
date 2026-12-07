@@ -33,7 +33,7 @@ use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 const PARENT: &str = "bash-gates.sh";
@@ -167,9 +167,112 @@ fn deny(reason: String) -> Option<String> {
         "permissionDecision": "deny", "permissionDecisionReason": reason}}).to_string())
 }
 
+// panic (catch_unwind で deny 化) や早期 return でも secret を含みうる stdin 一時領域を残さないため Drop で削除する
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn create(path: PathBuf) -> Option<Self> {
+        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+            .create(&path)
+            .ok()?;
+        Some(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildState {
+    // 実行中または未 reap のゾンビ。reap 前は OS が PID を再利用しない
+    Running(libc::pid_t),
+    // timeout 側がプロセスグループへ SIGKILL を送った。wait 側の reap 待ち
+    Killed,
+    // wait 側が reap 済み。以後は PID 再利用がありうるため kill しない
+    Reaped,
+}
+
+// wait による reap と timeout kill を同一ロックで直列化し、reap 済み (再利用されうる) PID への kill を構造的に防ぐ
+struct ChildSlot {
+    state: Mutex<ChildState>,
+}
+
+impl ChildSlot {
+    fn new(pid: libc::pid_t) -> Self {
+        Self {
+            state: Mutex::new(ChildState::Running(pid)),
+        }
+    }
+
+    // ロック内で kill_fn を呼んでから Killed へ移す。解放前に reap されないため、kill 中に PID が再利用されない
+    fn kill_if_running<F>(&self, kill_fn: F) -> bool
+    where
+        F: FnOnce(libc::pid_t),
+    {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match *state {
+            ChildState::Running(pid) => {
+                *state = ChildState::Killed;
+                if pid > 0 {
+                    kill_fn(pid);
+                    true
+                } else {
+                    false
+                }
+            }
+            ChildState::Killed | ChildState::Reaped => false,
+        }
+    }
+
+    fn reap_with<F, T>(&self, reap_fn: F) -> T
+    where
+        F: FnOnce() -> T,
+    {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let out = reap_fn();
+        *state = ChildState::Reaped;
+        out
+    }
+}
+
+// WNOWAIT で終了だけ待ち、PID の回収 (reap) はロック内の child.wait() まで遅らせる。
+// ロック外で child.wait() を呼ぶと、状態更新前に PID が解放されて timeout kill と競合しうる
+fn wait_exited_no_reap(pid: libc::pid_t) {
+    if pid <= 0 {
+        return;
+    }
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
+    }
+}
+
 fn run(hooks: &Path, input: &[u8]) -> Option<String> {
-    let path = manifest_path(hooks);
-    let Some(manifest) = fs::read(&path)
+    run_with_manifest(hooks, &manifest_path(hooks), input, run_children)
+}
+
+fn run_with_manifest<F>(hooks: &Path, path: &Path, input: &[u8], exec_children: F) -> Option<String>
+where
+    F: FnOnce(&Path, &Path, &Path, &[Entry]) -> Vec<Option<Outcome>>,
+{
+    let Some(manifest) = fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok())
     else {
@@ -189,34 +292,37 @@ fn run(hooks: &Path, input: &[u8]) -> Option<String> {
     }
 
     // stdin には command 全文 (secret を含みうる) が入るので本人だけが読める 0700 で作る
-    let tmp = std::env::temp_dir().join(format!(
+    let tmp_path = std::env::temp_dir().join(format!(
         "bash-gates.{}.{}",
         std::process::id(),
         SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos()
     ));
-    let stdin_path = tmp.join("in");
-    let ready = std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&tmp).is_ok()
-        && fs::write(&stdin_path, input).is_ok();
-    if !ready {
-        let _ = fs::remove_dir_all(&tmp);
-        return deny(format!("bash-gates: 一時領域 {} を作れず、Bash の gate を起動できない。TMPDIR と空き容量を確認すること", tmp.display()));
+    let stdin_path = tmp_path.join("in");
+    let Some(tmp) = TempDir::create(tmp_path.clone()) else {
+        return deny(format!("bash-gates: 一時領域 {} を作れず、Bash の gate を起動できない。TMPDIR と空き容量を確認すること", tmp_path.display()));
+    };
+    if fs::write(&stdin_path, input).is_err() {
+        return deny(format!("bash-gates: 一時領域 {} を作れず、Bash の gate を起動できない。TMPDIR と空き容量を確認すること", tmp.path().display()));
     }
-    let outcomes = run_children(hooks, &tmp, &stdin_path, &picked);
-    let _ = fs::remove_dir_all(&tmp);
+    let outcomes = exec_children(hooks, tmp.path(), &stdin_path, &picked);
+    drop(tmp);
     merge(outcomes)
 }
 
 fn run_children(hooks: &Path, tmp: &Path, stdin_path: &Path, picked: &[Entry]) -> Vec<Option<Outcome>> {
     let (tx, rx) = mpsc::channel();
     let start = Instant::now();
-    let mut pending = Vec::new();
+    let mut pending: Vec<(usize, Arc<ChildSlot>, Instant)> = Vec::new();
+    let mut handles = Vec::new();
     let mut unspawned = vec![false; picked.len()];
     for (i, e) in picked.iter().enumerate() {
         let spawned = (|| {
             Command::new(hooks.join(&e.command))
-                .stdin(File::open(&stdin_path).ok()?)
+                .stdin(File::open(stdin_path).ok()?)
                 .stdout(File::create(tmp.join(format!("{i}.out"))).ok()?)
                 .stderr(File::create(tmp.join(format!("{i}.err"))).ok()?)
+                // 孫 (sleep 等) が残ると一時領域や資源を握り続けるため、子ごとに独立プロセスグループ (pgid = pid) にする
+                .process_group(0)
                 .spawn()
                 .ok()
         })();
@@ -224,13 +330,16 @@ fn run_children(hooks: &Path, tmp: &Path, stdin_path: &Path, picked: &[Entry]) -
             unspawned[i] = true;
             continue;
         };
-        let pid = child.id() as libc::pid_t;
+        let pid = libc::pid_t::try_from(child.id()).unwrap_or(0);
+        let slot = Arc::new(ChildSlot::new(pid));
+        let waiter_slot = Arc::clone(&slot);
         let tx = tx.clone();
-        std::thread::spawn(move || {
-            let code = child.wait().ok().and_then(|s| s.code());
+        handles.push(std::thread::spawn(move || {
+            wait_exited_no_reap(pid);
+            let code = waiter_slot.reap_with(|| child.wait().ok().and_then(|s| s.code()));
             let _ = tx.send((i, code));
-        });
-        pending.push((i, pid, start + Duration::from_secs(e.timeout)));
+        }));
+        pending.push((i, slot, start + Duration::from_secs(e.timeout)));
     }
     drop(tx);
 
@@ -239,15 +348,19 @@ fn run_children(hooks: &Path, tmp: &Path, stdin_path: &Path, picked: &[Entry]) -
         let next = pending.iter().map(|p| p.2).min().unwrap_or(start);
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok((i, code)) => {
-                codes[i] = code;
-                pending.retain(|p| p.0 != i);
+                if let Some(pos) = pending.iter().position(|p| p.0 == i) {
+                    codes[i] = code;
+                    pending.swap_remove(pos);
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let now = Instant::now();
-                pending.retain(|&(_, pid, deadline)| {
-                    if deadline <= now {
-                        // timeout した子は素通り扱い。待ち受けスレッドは kill 後の wait で抜ける
-                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                pending.retain(|(_, slot, deadline)| {
+                    if *deadline <= now {
+                        // timeout した子は素通り扱い。独立プロセスグループ全体へ SIGKILL し、別の子や親を巻き込まない
+                        slot.kill_if_running(|pid| {
+                            unsafe { libc::killpg(pid, libc::SIGKILL) };
+                        });
                         return false;
                     }
                     true
@@ -255,6 +368,9 @@ fn run_children(hooks: &Path, tmp: &Path, stdin_path: &Path, picked: &[Entry]) -
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+    }
+    for h in handles {
+        let _ = h.join();
     }
 
     picked
@@ -434,6 +550,93 @@ mod tests {
     fn extra_vectors() {
         if let Some(p) = std::env::var_os("BASH_GATES_EXTRA_VECTORS") {
             check(&fs::read_to_string(p).unwrap());
+        }
+    }
+
+    #[test]
+    fn temp_dir_drop_cleans_on_panic() {
+        let path = std::env::temp_dir().join(format!(
+            "bash-gates-test-drop.{}.{}",
+            std::process::id(),
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let guard = TempDir::create(path.clone()).expect("temp dir create");
+            fs::write(guard.path().join("in"), b"secret").unwrap();
+            assert!(guard.path().exists());
+            panic!("simulated panic");
+        }));
+        assert!(res.is_err());
+        assert!(!path.exists(), "panic 後も TempDir が削除されるべき: {}", path.display());
+    }
+
+    #[test]
+    fn run_with_manifest_cleans_temp_dir_on_panic() {
+        let root = TempDir::create(std::env::temp_dir().join(format!(
+            "bash-gates-test-run.{}.{}",
+            std::process::id(),
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        )))
+        .expect("test root create");
+        let manifest = root.path().join("manifest.json");
+        fs::write(
+            &manifest,
+            r#"{"dispatched":[{"command":"a.sh","via":"bash-gates.sh","words":["git"]}]}"#,
+        )
+        .unwrap();
+        let input = serde_json::to_vec(&json!({"tool_input": {"command": "git status SECRET"}})).unwrap();
+        let observed_tmp: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed_tmp);
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_with_manifest(root.path(), &manifest, &input, |_, tmp, stdin_path, _| {
+                assert!(tmp.exists());
+                assert_eq!(fs::read(stdin_path).unwrap(), input);
+                *observed_clone.lock().unwrap() = Some(tmp.to_path_buf());
+                panic!("simulated runner panic");
+            })
+        }));
+        assert!(res.is_err());
+        let created = observed_tmp.lock().unwrap().clone().expect("runner should have been called");
+        assert!(!created.exists(), "run 経路の panic でも一時領域が削除されるべき: {}", created.display());
+    }
+
+    #[test]
+    fn child_slot_never_kills_after_reap() {
+        let slot = ChildSlot::new(4242);
+        let reaped = slot.reap_with(|| Some(0));
+        assert_eq!(reaped, Some(0));
+
+        let mut killed = Vec::new();
+        assert!(!slot.kill_if_running(|pid| killed.push(pid)));
+        assert!(killed.is_empty());
+        assert_eq!(*slot.state.lock().unwrap(), ChildState::Reaped);
+    }
+
+    #[test]
+    fn child_slot_kills_at_most_once_and_never_after_reap() {
+        let slot = ChildSlot::new(4242);
+        let mut killed = Vec::new();
+        assert!(slot.kill_if_running(|pid| killed.push(pid)));
+        assert_eq!(killed, vec![4242]);
+        assert_eq!(*slot.state.lock().unwrap(), ChildState::Killed);
+
+        assert!(!slot.kill_if_running(|pid| killed.push(pid)));
+        assert_eq!(killed, vec![4242]);
+
+        slot.reap_with(|| None::<i32>);
+        assert!(!slot.kill_if_running(|pid| killed.push(pid)));
+        assert_eq!(killed, vec![4242]);
+        assert_eq!(*slot.state.lock().unwrap(), ChildState::Reaped);
+    }
+
+    #[test]
+    fn child_slot_ignores_non_positive_pid() {
+        for bad_pid in [0, -1] {
+            let slot = ChildSlot::new(bad_pid);
+            let mut called = false;
+            assert!(!slot.kill_if_running(|_| called = true));
+            assert!(!called, "pid={bad_pid} に対して kill_fn を呼んではならない");
         }
     }
 }
