@@ -78,7 +78,8 @@ pub fn run_command_with_timeout(
                     .max(Duration::from_millis(10));
                 let buf = match rx.recv_timeout(wait) {
                     Ok(buf) => buf,
-                    Err(_) => return ExecResult::SpawnOrIoError,
+                    Err(mpsc::RecvTimeoutError::Timeout) => return ExecResult::TimedOut,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return ExecResult::SpawnOrIoError,
                 };
                 return ExecResult::Exited {
                     code: status.code().unwrap_or(-1),
@@ -210,7 +211,25 @@ mod tests {
             None,
             Duration::from_millis(120),
         );
-        assert_eq!(res2, ExecResult::SpawnOrIoError);
+        assert_eq!(res2, ExecResult::TimedOut);
         assert!(start2.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn child_exit_with_code_and_descendant_keeping_stdout_is_timed_out() {
+        // 子が即座に終了コード付きで終わっても、子孫が stdout を保持して
+        // deadline を超えた場合は TimedOut として扱う。
+        let start = Instant::now();
+        let res = run_command_with_timeout(
+            "sh",
+            &[
+                "-c".to_string(),
+                "sleep 3 & printf '{\"state\":\"pending\"}'; exit 10".to_string(),
+            ],
+            None,
+            Duration::from_millis(120),
+        );
+        assert_eq!(res, ExecResult::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

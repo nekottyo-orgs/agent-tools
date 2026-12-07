@@ -1850,6 +1850,32 @@ mod tests {
     }
 
     #[test]
+    fn coderabbit_descendant_stdout_timeout_denies_for_strict_owner() {
+        let mut t = test_env();
+        write_review_note(&t, "r", "1", "abcdef123456");
+        let script = t._dir.join("cr-descendant-timeout.sh");
+        write_exec_script(
+            &script,
+            "#!/bin/sh\nsleep 3 &\nprintf '{\"state\":\"pending\",\"reason\":\"wait\",\"next\":\"poll\"}\\n'\nexit 10\n",
+        );
+        t.env.coderabbit_state_bin = script.display().to_string();
+        t.env.gh_timeout = Duration::from_millis(100);
+        t.env.coderabbit_strict_owners = vec!["o".to_string()];
+        let gh = FnGh(self_review_gh(
+            "abcdef123456",
+            "https://github.com/o/r/pull/1",
+        ));
+        assert_eq!(
+            run_logged(
+                &t.env,
+                &gh,
+                &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"})),
+            ),
+            events("deny", "coderabbit_read_timeout")
+        );
+    }
+
+    #[test]
     fn coderabbit_check_is_skipped_without_state_bin() {
         let mut t = test_env();
         write_review_note(&t, "r", "1", "abcdef123456");
