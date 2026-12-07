@@ -465,7 +465,7 @@ mod cloud_credential {
             c("実 AWS アカウント ID の ARN", format!("arn:aws:sts::{}:assumed-role/x", account()), "aws-arn-acct"),
             c("実 AWS アカウント ID の ARN (GovCloud)", format!("arn:aws-us-gov:iam::{}:user/x", account()), "aws-arn-acct"),
             c("AWS access key id", format!("aws_access_key_id = {}", akid("AKIA", 11)), "aws-akid"),
-            c("GCP OAuth client secret", format!("client_secret: {}{}", cat(&["GOC", "SPX-"]), gen(URLSAFE, 28, 12)), "gcp-oauth-sec"),
+            c("GCP OAuth client secret", format!("client_secret: {}{}", cat(&["GOC", "SPX-"]), gen(URLSAFE, 28, 12)), "generic,gcp-oauth-sec"),
             c("GCP SA JSON マーカー", format!("  {sa_type},"), "gcp-sa-json"),
             c("Azure SAS (sv= が sig= より前)", format!("https://x.blob.core.windows.net/c/b?sv=2021-06-08&se=2026-01-01&sig={sig}"), "azure-sas"),
             c("文書用アカウント ID (昇順連番)", "arn:aws:eks:us-east-1:123456789012:cluster/x", "none"),
@@ -487,15 +487,40 @@ mod db_credential {
 
     fn cases() -> Vec<Case> {
         let pw = gen(ALNUM, 12, 91);
+        let pw6 = gen(ALNUM, 6, 404);
+        let pw128 = gen(ALNUM, 128, 93);
+        let pw129 = gen(ALNUM, 129, 94);
+        let pw160 = gen(ALNUM, 160, 95);
+        let pw_ss = cat(&["Xy9kLm2p", "Q7rS4t"]);
+        let pw_bs = cat(&["Xy9!kL\\", "m2pQ7rS4t"]);
+        let pw_my = cat(&["my_", "9xK2mP4q", "R6sT8uV0"]);
         vec![
             c("password 付き接続 URL", format!("DSN=postgres://appuser:{pw}@db.example.test:5432/app"), "url"),
             c("password 付き接続 URL (mysql)", format!("DSN=mysql://appuser:{pw}@db.example.test:3306/app"), "url"),
             c("password 付き接続 URL (redis、user は default)", format!("REDIS=redis://default:{pw}@cache.example.test:6379/0"), "url"),
             c("password 付き接続 URL (mongodb+srv)", format!("URI=mongodb+srv://appuser:{pw}@c.example.test/app"), "url"),
+            // SS-6: 空ユーザー名・+driver スキーム・128 文字超パスワード
+            c("SS-6: 空ユーザー名の redis URL", cat(&["redis", "://:", &pw_ss, "@prod-redis.internal:6379/0"]), "url"),
+            c("SS-6: +driver スキーム (postgresql+psycopg2)", cat(&["postgresql+psycopg2", "://app:", &pw_ss, "@prod-db.internal:5432/main"]), "url"),
+            c("SS-6: +driver スキーム (mysql+pymysql)", cat(&["mysql+pymysql", "://app:", &pw_ss, "@prod-db.internal:3306/main"]), "url"),
+            c("SS-6: +driver スキーム (mssql+pyodbc)", cat(&["mssql+pyodbc", "://app:", &pw_ss, "@prod-db.internal:1433/main"]), "url"),
+            c("SS-6 境界: 6 文字の password は撃つ", cat(&["postgresql", "://app:", &pw6, "@prod-db.internal:5432/main"]), "url"),
+            c("SS-6 境界: 128 文字の password は撃つ", cat(&["postgresql", "://app:", &pw128, "@prod-db.internal:5432/main"]), "url"),
+            c("SS-6 境界: 129 文字の password は撃つ", cat(&["postgresql", "://app:", &pw129, "@prod-db.internal:5432/main"]), "url"),
+            c("SS-6: 160 文字の password は撃つ", cat(&["postgresql", "://app:", &pw160, "@prod-db.internal:5432/main"]), "url"),
             c("JDBC の password= パラメータ", format!("jdbc:postgresql://db.example.test:5432/app?user=app&password={pw}"), "jdbc"),
             c("DB の password 環境変数", format!("export PGPASSWORD={pw}"), "env"),
             c("DB の password 環境変数 (クォート付き)", format!(r#"POSTGRES_PASSWORD="{pw}""#), "env"),
+            // SS-2: バックスラッシュ単体・my_ + ランダム値
+            c("SS-2: バックスラッシュを含む PGPASSWORD は撃つ", cat(&["PG", "PASSWORD=", &pw_bs]), "generic,env"),
+            c("SS-2: バックスラッシュを含む MYSQL_PWD は撃つ", cat(&["MYSQL_", "PWD=", &pw_bs]), "env"),
+            c("SS-2: my_ + ランダム値の POSTGRES_PASSWORD は撃つ", cat(&["POSTGRES_", "PASSWORD=", &pw_my]), "generic,env"),
+            c("SS-2: my_ + ランダム値の MYSQL_PWD は撃つ", cat(&["MYSQL_", "PWD=", &pw_my]), "env"),
             c("password 無しの接続 URL", "DSN=postgres://readonly@replica.example.test:5432/analytics", "none"),
+            c("SS-6 対照: password 無しの redis URL", "redis://localhost:6379/0", "none"),
+            c("SS-6 対照: password 無しの postgresql URL", "postgresql://app@host/db", "none"),
+            c("SS-6 対照: 空ユーザー名でも 5 文字以下の password は撃たない", "redis://:Ab3dE@prod-redis.internal:6379/0", "none"),
+            c("SS-6 対照: 空ユーザー名でも低エントロピー password は撃たない", "redis://:aaaaaaaaaa@prod-redis.internal:6379/0", "none"),
             c("プレースホルダ password", "DSN=mysql://user:password@localhost:3306/dbname", "none"),
             c("変数展開の password", "DSN=postgres://user:${DB_PASSWORD}@host/db", "none"),
             c("検出器のパターンソース行", r#"    (r'(?i)(mysql://)\\S+:\\S+@', "MySQL Connection String"),"#, "none"),
@@ -504,6 +529,8 @@ mod db_credential {
             c("JDBC のプレースホルダ password", "jdbc:postgresql://db.example.test/app?password=changeme", "none"),
             c("環境変数の変数展開", "DB_PASSWORD=${DB_PASSWORD}", "none"),
             c("環境変数のプレースホルダ", "POSTGRES_PASSWORD=password", "none"),
+            c("SS-2 対照: \\n を含む PGPASSWORD は除外する", r"PGPASSWORD=foo\nbar\nbaz\nqux", "none"),
+            c("SS-2 対照: my_password はプレースホルダとして除外する", "POSTGRES_PASSWORD=my_password", "none"),
         ]
     }
     stop_pass!();
@@ -514,19 +541,52 @@ mod credential_generic {
 
     fn cases() -> Vec<Case> {
         let v = gen(ALNUM, 24, 101);
+        let v15 = gen(ALNUM, 15, 102);
+        let v16 = gen(ALNUM, 16, 102);
+        let tok_ss = cat(&["9xK2mP4q", "R6sT8uV0", "wX2yZ4"]);
+        let sym_pw = cat(&["P@ssw0rd!", "9xK2mP4q#"]);
+        let mid_ex = cat(&["9xK2", "example", "8mP4qR6"]);
+        let long_your = format!("your_{}", gen(ALNUM, 35, 105));
+        let short_your = format!("your_{}", gen(ALNUM, 34, 105));
         vec![
             // (?i) のスコープ事故で検出が silent に死ぬのを検知する回帰。必ず陽性ケースを置く
             c("汎用代入層の陽性", format!(r#"password: "{v}""#), "generic"),
             c("汎用代入層の陽性 (シングルクォート、api_key)", format!("api_key = '{v}'"), "generic"),
             c("汎用代入層の陽性 (大文字キー名)", format!(r#"CLIENT_SECRET="{v}""#), "generic"),
+            // SS-1: 接頭辞・接尾辞付き変数名、camelCase、非クォート代入、記号入りパスワード
+            c("SS-1: 接頭辞付き OPENAI_API_KEY", cat(&["OPENAI_API_", "KEY=", "\"", &tok_ss, "\""]), "generic"),
+            c("SS-1: 接頭辞・接尾辞付き STRIPE_SECRET_KEY", cat(&["STRIPE_SECRET_", "KEY=", "\"", &tok_ss, "\""]), "generic"),
+            c("SS-1: camelCase 変数名 myApiKey", cat(&["myApi", "Key = ", "\"", &tok_ss, "\""]), "generic"),
+            c("SS-1: camelCase 変数名 secretKey", cat(&["secret", "Key = ", "\"", &tok_ss, "\""]), "generic"),
+            c("SS-1: 非クォート代入 (.env 形式)", cat(&["API_", "KEY=", &tok_ss]), "generic"),
+            c("SS-1: 非クォート代入 (空白区切り)", format!("token = {v}"), "generic"),
+            c("SS-1: 記号入りパスワード", cat(&["pass", "word = ", "\"", &sym_pw, "\""]), "generic"),
+            c("SS-1 境界: 16 文字の非クォート値", cat(&["API_", "KEY=", &v16]), "generic"),
+            c("SS-1 境界: 16 文字の接頭辞付きクォート値", cat(&["OPENAI_API_", "KEY=", "\"", &v16, "\""]), "generic"),
+            // SS-2: バックスラッシュ単体、my_ + ランダム値、途中の偶然一致、40 文字境界
+            c("SS-2: バックスラッシュを含むパスワード", cat(&["pass", "word = ", "\"Xy9!kL\\", "m2pQ7rS4t\""]), "generic"),
+            c("SS-2: my_ + ランダム値のパスワード", cat(&["pass", "word = ", "\"my_", "9xK2mP4q", "R6sT8uV0\""]), "generic"),
+            c("SS-2: ランダム文字列途中の example は除外しない", cat(&["pass", "word = ", "\"", &mid_ex, "\""]), "generic"),
+            c("SS-2 境界: 40 文字以上では先頭 your_ でも除外しない", cat(&["API_", "KEY=", &long_your]), "generic"),
+            // negative control (誤検知抑制)
             c("プレースホルダ値", r#"api_key = "YOUR_API_KEY_HERE""#, "none"),
             c("変数展開値", r#"password = "${DB_PASSWORD}""#, "none"),
             c("低エントロピー値", r#"token = "aaaaaaaaaaaaaaaaaaaa""#, "none"),
             c("環境変数名そのもの", r#"secret = "SOME_ENV_VAR_NAME""#, "none"),
-            c("15 文字以下の値は撃たない", format!(r#"secret = "{}""#, gen(ALNUM, 15, 102)), "none"),
-            c("クォート無しの代入は撃たない", format!("token = {v}"), "none"),
-            c("my_ で始まる値はプレースホルダ", format!(r#"password: "my_{}""#, gen(ALNUM, 20, 103)), "none"),
-            c("example を含む値はプレースホルダ", format!(r#"api_key = "example{}""#, gen(ALNUM, 20, 104)), "none"),
+            c("15 文字以下の値は撃たない", format!(r#"secret = "{v15}""#), "none"),
+            c("SS-1 境界: 15 文字の非クォート値は撃たない", cat(&["API_", "KEY=", &v15]), "none"),
+            c("SS-1 境界: 15 文字の接頭辞付きクォート値は撃たない", cat(&["OPENAI_API_", "KEY=", "\"", &v15, "\""]), "none"),
+            c("SS-2 対照: your_password_here_x はプレースホルダ", r#"password = "your_password_here_x""#, "none"),
+            c("SS-2 対照: <redacted> はプレースホルダ", "API_KEY=<redacted>", "none"),
+            c("SS-2 対照: redacted 単体もプレースホルダ", "API_KEY=redacted", "none"),
+            c("SS-2 対照: my_secret_password はプレースホルダ", r#"password = "my_secret_password""#, "none"),
+            c("SS-2 対照: example_token_value はプレースホルダ", r#"token = "example_token_value""#, "none"),
+            c("SS-2 対照: sample-secret-value はプレースホルダ", r#"secret = "sample-secret-value""#, "none"),
+            c("SS-2 対照: 先頭 example 始まりのプレースホルダ", format!(r#"api_key = "example{}""#, gen(ALNUM, 20, 104)), "none"),
+            c("SS-2 境界: 39 文字の your_ 始まりは除外する", cat(&["API_", "KEY=", &short_your]), "none"),
+            c("SS-2 対照: \\n を含むリテラル文字列は除外する", r#"password = "foo\nbar\nbaz\nqux""#, "none"),
+            c("SS-1 対照: 関数呼び出しは非クォート代入として撃たない", "token = generate_jwt_token(user)", "none"),
+            c("SS-1 対照: URL 値はコロンで止まり撃たない", r#"password_url = "https://docs.example.test/auth/reset""#, "none"),
         ]
     }
     stop_pass!();
@@ -557,40 +617,40 @@ mod detection_rules {
             c("ya29 の OAuth access token", format!("Authorization: Bearer {ya}{ya_val}"), "gcp-oauth-token"),
             c("ya29 の内部に . を持つ形 (ya29.c.)", format!("token {ya}c.{ya_val}"), "gcp-oauth-token"),
             c("Dynatrace dt0c01 token (24 + 64)", format!("Authorization: Api-Token {dtc}.{dt_pub}.{dt_sec}"), "dynatrace"),
-            c("Dynatrace dt0s01 token (24 + 64)", format!("TOKEN={dts}.{dt_pub}.{dt_sec}"), "dynatrace"),
-            c("DD_API_KEY (環境変数の形、16 進 32 桁)", format!("DD_API_KEY={h32}"), "datadog-api-key"),
+            c("Dynatrace dt0s01 token (24 + 64)", format!("TOKEN={dts}.{dt_pub}.{dt_sec}"), "dynatrace,generic"),
+            c("DD_API_KEY (環境変数の形、16 進 32 桁)", format!("DD_API_KEY={h32}"), "datadog-api-key,generic"),
             c("DD_APP_KEY (環境変数の形、16 進 40 桁)", format!("DD_APP_KEY={h40}"), "datadog-app-key"),
             c("application_key (クォート付きの代入、40 桁)", format!(r#"application_key: "{h40}""#), "datadog-app-key"),
             // Datadog の別の書き方 (HTTP header の DD-API-KEY、DATADOG_API_KEY、DD_APPLICATION_KEY)
-            c("DD-API-KEY (HTTP header の形)", format!("DD-API-KEY: {h32}"), "datadog-api-key"),
-            c("DD-API-KEY (curl の -H、クォート付き)", format!(r#"curl -H "DD-API-KEY: {h32}" https://api.example.test/"#), "datadog-api-key"),
-            c("dd-api-key (header 名は大文字小文字を問わない)", format!("dd-api-key: {h32}"), "datadog-api-key"),
-            c("DATADOG_API_KEY (環境変数の形)", format!("DATADOG_API_KEY={h32}"), "datadog-api-key"),
+            c("DD-API-KEY (HTTP header の形)", format!("DD-API-KEY: {h32}"), "datadog-api-key,generic"),
+            c("DD-API-KEY (curl の -H、クォート付き)", format!(r#"curl -H "DD-API-KEY: {h32}" https://api.example.test/"#), "datadog-api-key,generic"),
+            c("dd-api-key (header 名は大文字小文字を問わない)", format!("dd-api-key: {h32}"), "datadog-api-key,generic"),
+            c("DATADOG_API_KEY (環境変数の形)", format!("DATADOG_API_KEY={h32}"), "datadog-api-key,generic"),
             c("DD_APPLICATION_KEY (環境変数の形)", format!("DD_APPLICATION_KEY={h40}"), "datadog-app-key"),
             c("Splunk HEC の Authorization header", format!("Authorization: Splunk {g}"), "splunk-hec"),
             c("AWS の XML <SecretAccessKey> (40 桁)", format!("<SecretAccessKey>{xs}</SecretAccessKey>"), "aws-secret-xml"),
             c("Stripe sk_test_", format!("STRIPE_KEY={sk}{stripe}"), "stripe"),
             c("Stripe rk_test_", format!("STRIPE_KEY={rk}{stripe}"), "stripe"),
             c("MAC のハイフン区切り (実 MAC)", "gw A4-83-E7-11-22-33 up", "mac"),
-            c("対照: EXAMPLE を抜いた session token は止める", format!("aws_session_token={st}"), "aws-session-token"),
-            c("対照: EXAMPLE を抜いた secret は止める", format!("aws_secret_access_key={xs}"), "aws-secret-key"),
-            // 誤検知を避ける境界 (止めない側)
-            c("AWS: EXAMPLE を含む secret はキー名付きでも通す", format!("aws_secret_access_key={}", replace_range(&xs, 20, 27, "EXAMPLE")), "none"),
-            c("AWS: EXAMPLE を含む XML <SecretAccessKey> は通す", format!("<SecretAccessKey>{}</SecretAccessKey>", replace_range(&xs, 20, 27, "EXAMPLE")), "none"),
-            c("AWS: EXAMPLE を含む session token は通す", format!("aws_session_token={}", replace_range(&st, 60, 67, "EXAMPLE")), "none"),
-            c("AWS 公式 docs の secret access key (キー名付き)", format!("aws_secret_access_key={doc_sec}"), "none"),
-            c("AWS 公式 docs の secret access key (XML)", format!("<SecretAccessKey>{doc_sec}</SecretAccessKey>"), "none"),
-            c("AWS 公式 docs の session token", format!("aws_session_token={doc_st}"), "none"),
+            c("対照: EXAMPLE を抜いた session token は止める", format!("aws_session_token={st}"), "generic,aws-session-token"),
+            c("対照: EXAMPLE を抜いた secret は止める", format!("aws_secret_access_key={xs}"), "generic,aws-secret-key"),
+            // SS-2: 40 文字以上かつ途中一致のため、ランダム文字列内の EXAMPLE では除外しない
+            c("AWS: 40 文字の secret 途中に EXAMPLE があっても止める", format!("aws_secret_access_key={}", replace_range(&xs, 20, 27, "EXAMPLE")), "generic,aws-secret-key"),
+            c("AWS: 40 文字の XML <SecretAccessKey> 途中に EXAMPLE があっても止める", format!("<SecretAccessKey>{}</SecretAccessKey>", replace_range(&xs, 20, 27, "EXAMPLE")), "aws-secret-xml"),
+            c("AWS: 120 文字の session token 途中に EXAMPLE があっても止める", format!("aws_session_token={}", replace_range(&st, 60, 67, "EXAMPLE")), "generic,aws-session-token"),
+            c("AWS 公式 docs の secret access key (40 文字のため除外しない)", format!("aws_secret_access_key={doc_sec}"), "generic,aws-secret-key"),
+            c("AWS 公式 docs の secret access key (XML、40 文字のため除外しない)", format!("<SecretAccessKey>{doc_sec}</SecretAccessKey>"), "aws-secret-xml"),
+            c("AWS 公式 docs の session token (100 文字以上のため除外しない)", format!("aws_session_token={doc_st}"), "generic,aws-session-token"),
             c("Dynatrace: 桁数違いは撃たない", format!("Api-Token {dtc}.abc123.abcdefjhij1234567890"), "none"),
-            c("Datadog: 31 桁の 16 進は撃たない", format!("DD_API_KEY={}", &h32[..31]), "none"),
-            c("Datadog: 33 桁の 16 進は撃たない", format!("DD_API_KEY={h32}a"), "none"),
+            c("Datadog: 31 桁の 16 進は datadog-api-key では撃たない", format!("DD_API_KEY={}", &h32[..31]), "generic"),
+            c("Datadog: 33 桁の 16 進は datadog-api-key では撃たない", format!("DD_API_KEY={h32}a"), "generic"),
             c("Datadog: 41 桁の 16 進は撃たない (桁数の境界)", format!("DD_APP_KEY={h40}a"), "none"),
             c("Datadog: 低エントロピーの 16 進 (全部 0)", "DD_API_KEY=00000000000000000000000000000000", "none"),
             c("DD-API-KEY: 環境変数の参照は撃たない", "curl -H \"DD-API-KEY: ${DD_API_KEY}\" https://api.example.test/", "none"),
             c("DD-API-KEY: プレースホルダは撃たない", "DD-API-KEY: <your-api-key>", "none"),
-            c("DD-API-KEY: 33 桁の 16 進は撃たない", format!("DD-API-KEY: {h32}a"), "none"),
+            c("DD-API-KEY: 33 桁の 16 進は datadog-api-key では撃たない", format!("DD-API-KEY: {h32}a"), "generic"),
             c("DD-API-KEY: 低エントロピーの 16 進 (全部 0)", "DD-API-KEY: 00000000000000000000000000000000", "none"),
-            c("DATADOG_API_KEY: 31 桁の 16 進は撃たない", format!("DATADOG_API_KEY={}", &h32[..31]), "none"),
+            c("DATADOG_API_KEY: 31 桁の 16 進は datadog-api-key では撃たない", format!("DATADOG_API_KEY={}", &h32[..31]), "generic"),
             c("DATADOG_API_KEY: 環境変数の参照は撃たない", "DATADOG_API_KEY=${DATADOG_API_KEY}", "none"),
             c("DATADOG_API_KEY: 低エントロピーの 16 進 (全部 0)", "DATADOG_API_KEY=00000000000000000000000000000000", "none"),
             c("DD_APPLICATION_KEY: 41 桁の 16 進は撃たない", format!("DD_APPLICATION_KEY={h40}a"), "none"),
@@ -662,12 +722,12 @@ mod prefix_rules {
             c("pem: ハイフン入りラベル (RSA-PSS PRIVATE KEY)", cat(&["-----BEGIN", " RSA-PSS", " PRIVATE", " KEY-----"]), "pem"),
             c("jwt: 3 部構成", format!("Authorization: Bearer {}", jwt(320)), "jwt"),
             c("npm: npm_ (36 桁)", format!("NPM={npm}{}", gen(ALNUM, 36, 321)), "npm"),
-            c("aws-session-token: キー名付き", format!("aws_session_token={st}"), "aws-session-token"),
+            c("aws-session-token: キー名付き", format!("aws_session_token={st}"), "generic,aws-session-token"),
             c("gcp-api-key: AIza (35 桁)", format!("key={aiza}{}", gen(URLSAFE, 35, 322)), "gcp-api-key"),
             c("gcp-refresh: 1//0 の refresh token", format!("refresh {refresh}{}", gen(URLSAFE, 40, 323)), "gcp-refresh"),
             c("gcp-sa-json: private_key_id (16 進 40 桁)", format!("  {pkid}{}\",", gen(HEX, 40, 324)), "gcp-sa-json"),
             c("azure-storage: AccountKey= (80 桁以上)", format!("Conn;{acct_key}{}", gen(B64, 88, 325)), "azure-storage"),
-            c("azure-client-secret: AZURE_CLIENT_SECRET", format!("AZURE_CLIENT_SECRET={}", gen(AZ, 40, 326)), "azure-client-secret"),
+            c("azure-client-secret: AZURE_CLIENT_SECRET", format!("AZURE_CLIENT_SECRET={}", gen(AZ, 40, 326)), "generic,azure-client-secret"),
             c("azure-adv2: 8Q~ を含む client secret", format!("secret {}8Q~{}", gen(ALNUM, 3, 327), gen(AZ, 34, 328)), "azure-adv2"),
             c("aws-akid: 15 桁は撃たない", format!("key {}", &akid("AKIA", 301)[..19]), "none"),
             c("aws-akid: 17 桁は撃たない (後ろの境界)", format!("key {}A", akid("AKIA", 301)), "none"),
@@ -686,7 +746,8 @@ mod prefix_rules {
             c("npm: 35 桁は撃たない", format!("NPM={npm}{}", gen(ALNUM, 35, 321)), "none"),
             c("npm: 37 桁は撃たない (後ろの境界)", format!("NPM={npm}{}", gen(ALNUM, 37, 321)), "none"),
             c("gcp-api-key: 34 桁は撃たない", format!("key={aiza}{}", gen(URLSAFE, 34, 322)), "none"),
-            c("gcp-oauth-sec: 27 桁は撃たない", format!("client_secret: {}{}", cat(&["GOC", "SPX-"]), gen(URLSAFE, 27, 12)), "none"),
+            c("gcp-oauth-sec: 27 桁は撃たない", format!("val: {}{}", cat(&["GOC", "SPX-"]), gen(URLSAFE, 27, 12)), "none"),
+            c("gcp-oauth-sec: 27 桁でも client_secret 代入なら generic が撃つ", format!("client_secret: {}{}", cat(&["GOC", "SPX-"]), gen(URLSAFE, 27, 12)), "generic"),
             c("azure-storage: 79 桁は撃たない", format!("Conn;{acct_key}{}", gen(B64, 79, 325)), "none"),
             c("azure-client-secret: プレースホルダは撃たない", "AZURE_CLIENT_SECRET=your-client-secret-goes-here-0000", "none"),
             c("azure-adv2: 33 桁は撃たない", format!("secret {}8Q~{}", gen(ALNUM, 3, 327), gen(AZ, 33, 328)), "none"),

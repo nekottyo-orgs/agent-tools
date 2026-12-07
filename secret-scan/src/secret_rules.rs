@@ -49,16 +49,51 @@ const RESERVED_DOMAINS: [&str; 3] = ["example.com", "example.net", "example.org"
 const VCS_SSH_HOSTS: [&str; 6] =
     ["github.com", "gitlab.com", "bitbucket.org", "ssh.dev.azure.com", "git.sr.ht", "codeberg.org"];
 
-// 値が「秘密の名前」そのものの語なら、実値ではなくプレースホルダとみなす (エントロピーだけでは落ちない)
-fn placeholder_re() -> &'static Regex {
+// 値が「秘密の名前」そのものの語や構文的なプレースホルダなら、長さに関わらず除外する
+fn exact_placeholder_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         re(concat!(
-            r"(?i:^\$|^\{\{|^<|^x{4,}$|^\*{3,}$|your|my_|dummy|sample|example|changeme|",
-            r"placeholder|redact|removed|h[i<X>]dden|^test$|fake|^\.\.\.|",
+            r"(?i:^\$|^\{\{|^<|^x{4,}$|^\*{3,}$|^\.\.\.|^test$|",
             r"^(?:pass(?:wd|word)?|pwd|secret|token|credent[i<X>]al|adm[i<X>]n|root|user(?:name)?)$)"
         ))
     })
+}
+
+// 部分一致のプレースホルダ語。値の先頭、または非英数字の区切り文字で区切られたトークンとして
+// 現れる場合だけプレースホルダとみなす (ランダム文字列の途中の偶然一致や 40 文字以上の長大な値は除外しない)。
+// `my_` は `my_9xK2...` のような実秘密を除外しないよう、後にプレースホルダ語が続く形に限る
+fn partial_placeholder_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        let words = r"(?:your|fake|dummy|sample|example|changeme|placeholder|redact(?:ed)?|removed|h[i<X>]dden)";
+        let my_words = concat!(
+            r"my[_-](?:[a-z<X>]+[_-])*(?:pass(?:wd|word)?|pwd|secret|token|key|",
+            r"ap[i<X>][_-]?key|credent[i<X>]al|adm[i<X>]n|user(?:name)?|test|here|value|val)"
+        );
+        re(&format!(r"(?i:^(?:{words})|(?<![A-Za-z0-9<X>])(?:{words}|{my_words})(?![A-Za-z0-9<X>]))"))
+    })
+}
+
+// 40 文字以上の長い値には部分一致のプレースホルダ除外を掛けない
+const PARTIAL_PLACEHOLDER_MAX_LEN: usize = 40;
+
+// 明確なリテラルエスケープ列 (\n, \r, \t, \", \') のみを除外する。
+// 実パスワードに含まれる単体のバックスラッシュ (例: \m) では除外しない
+fn has_escape_literal(value: &str) -> bool {
+    let b = value.as_bytes();
+    let mut i = 0;
+    while i + 1 < b.len() {
+        if b[i] == b'\\' {
+            if matches!(b[i + 1], b'n' | b'r' | b't' | b'"' | b'\'') {
+                return true;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 // 値が環境変数名そのものの形。大文字固定なので大文字小文字を畳んではいけない
@@ -68,7 +103,11 @@ fn is_env_name(v: &str) -> bool {
 }
 
 fn is_weak_value(value: &str) -> bool {
-    placeholder_re().is_match(value).unwrap_or(false) || is_env_name(value) || value.contains('\\')
+    exact_placeholder_re().is_match(value).unwrap_or(false)
+        || (value.chars().count() < PARTIAL_PLACEHOLDER_MAX_LEN
+            && partial_placeholder_re().is_match(value).unwrap_or(false))
+        || is_env_name(value)
+        || has_escape_literal(value)
 }
 
 // --- IP の is_global ---
@@ -315,10 +354,18 @@ fn plain() -> Check {
     Box::new(|c, _| Some(group(c, 0).to_string()))
 }
 
+fn assigned_value(value: &str, threshold: f64) -> Option<String> {
+    (!(is_weak_value(value) || shannon_entropy(value) < threshold)).then(|| value.to_string())
+}
+
 fn assigned(group_no: usize, threshold: f64) -> Check {
+    Box::new(move |c, _| assigned_value(group(c, group_no), threshold))
+}
+
+fn assigned_first(groups: &'static [usize], threshold: f64) -> Check {
     Box::new(move |c, _| {
-        let value = group(c, group_no);
-        (!(is_weak_value(value) || shannon_entropy(value) < threshold)).then(|| value.to_string())
+        let value = groups.iter().find_map(|&i| c.get(i)).map_or("", |m| m.as_str());
+        assigned_value(value, threshold)
     })
 }
 
@@ -476,16 +523,19 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
             ),
             assigned(1, ent("splunk-hec", 2.5)),
         ),
-        // --- credential (汎用代入層。クォート必須 + エントロピーで締める) ---
+        // --- credential (汎用代入層。代入形 + 最小長 16 + エントロピー + weak 除外で締める) ---
         rule(
             "credential",
             "generic",
             concat!(
-                r"(?i)(?<![A-Za-z0-9_<X>])(?:pass|passwd|password|secret|token|ap[i<X>][_-]?key|ap[i<X>]key|",
-                r"access[_-]?key|cl[i<X>]ent[_-]?secret|auth[_-]?token)",
-                r#"["']?[<S>]*[:=][<S>]*["']([A-Za-z0-9+/=_.\-<X>]{16,})["']"#
+                r"(?i)(?<![A-Za-z0-9_<X>-])[A-Za-z0-9_<X>-]*(?:password|passwd|pass|secret|token|",
+                r"ap[i<X>][_-]?key|access[_-]?key|cl[i<X>]ent[_-]?secret|auth[_-]?token)[A-Za-z0-9_<X>-]*",
+                r#"["']?[<S>]*[:=][<S>]*"#,
+                r#"(?:"([A-Za-z0-9+/=_.\-!@#$%^&*~?\\<X>]{16,})"|"#,
+                r#"'([A-Za-z0-9+/=_.\-!@#$%^&*~?\\<X>]{16,})'|"#,
+                r#"([A-Za-z0-9+/=_.\-!@#$%^&*~?\\<X>]{16,})(?=[<S>"']|$))"#
             ),
-            assigned(1, ent("generic", 3.0)),
+            assigned_first(&[1, 2, 3], ent("generic", 3.0)),
         ),
         // --- cloud-credential: GCP ---
         rule(
@@ -550,9 +600,10 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
             "db-credential",
             "url",
             concat!(
-                r"(?i)(?<![A-Za-z0-9+.\-<X>])(?:postgres|postgresql|mysql|mar[i<X>]adb|mongodb\+srv|mongodb|",
-                r"red[i<X>]ss|red[i<X>]s|amqps|amqp|cl[i<X>]ckhouse|cockroachdb|mssql|sqlserver)://",
-                r#"[^:@/<S>"']{1,64}:([^@/<S>"']{6,128})@"#
+                r"(?i)(?<![A-Za-z0-9+.\-<X>])(?:postgresql|postgres|mysql|mar[i<X>]adb|mongodb\+srv|mongodb|",
+                r"red[i<X>]ss|red[i<X>]s|amqps|amqp|cl[i<X>]ckhouse|cockroachdb|mssql|sqlserver)",
+                r"(?:\+[A-Za-z0-9._<X>-]+)?://",
+                r#"[^:@/<S>"']{0,64}:([^@/<S>"']{6,})@"#
             ),
             assigned(1, ent("db", 2.0)),
         ),
@@ -688,5 +739,33 @@ mod tests {
         assert!(check_ipv6("::ffff:0808:0808") && check_ipv6("::FFFF:0808:0808"));
         assert!(!check_ipv6("::ffff:0a00:0001") && !check_ipv6("::ffff:7f00:0001"));
         assert!(!check_ipv6("::ffff:a9fe:0001") && !check_ipv6("::ffff:c0a8:0101"));
+    }
+
+    #[test]
+    fn is_weak_value_はバックスラッシュ単体やランダム文字列途中のプレースホルダ語を除外しない() {
+        // 単体バックスラッシュ (\m 等) は実パスワードとして残し、明確なエスケープ列 (\n, \t, \") だけ除外する
+        assert!(!is_weak_value(r"Xy9!kL\m2pQ7rS4t"));
+        assert!(!is_weak_value(r"Xy9!kL\\n2pQ7rS4t"));
+        assert!(is_weak_value(r"foo\nbar\nbaz\nqux"));
+        assert!(is_weak_value(r"foo\tbar\tbaz\tqux"));
+        assert!(is_weak_value(r#"foo\"bar\"baz\""#));
+
+        // my_ + ランダム文字列は除外しない一方、my_password 等のプレースホルダ構成は除外する
+        assert!(!is_weak_value("my_9xK2mP4qR6sT8uV0"));
+        assert!(!is_weak_value("9xK2_my_9xK2mP4q"));
+        assert!(is_weak_value("my_password"));
+        assert!(is_weak_value("my_secret_key"));
+
+        // ランダム文字列の途中の部分一致は除外しない。先頭や区切り文字トークンのみ除外する
+        assert!(!is_weak_value("9xK2example8mP4qR6"));
+        assert!(!is_weak_value("9xK2fake8mP4qR6sT"));
+        assert!(is_weak_value("your_password_here_x"));
+        assert!(is_weak_value("foo-example-bar"));
+        assert!(is_weak_value("sample.secret.val"));
+        assert!(is_weak_value("<redacted>"));
+
+        // 39 文字までは部分一致プレースホルダを除外し、40 文字以上では除外しない (境界 39 / 40)
+        assert!(is_weak_value("your_9xK2mP4qR6sT8uV0wX2yZ4aB6cD8eF0gH2"));
+        assert!(!is_weak_value("your_9xK2mP4qR6sT8uV0wX2yZ4aB6cD8eF0gH2i"));
     }
 }
