@@ -55,30 +55,30 @@ def cases : List Case :=
               , .diffGit (some "b.md"), .minusHeader, .plusHeader (some "b.md") "++ b/b.md", .hunkHeader 1 1 1, .minusLine, .plusLine "new" ] }
   , -- 4. SS-4: バイナリ追加 (.env)
     { raw := "diff --git a/.env b/.env\nnew file mode 100644\nindex 0000000..db12d84\nBinary files /dev/null and b/.env differ\n"
-    , toks := [.diffGit (some ".env"), .extNew, .extOther, .binaryDiffer (some ".env")] }
+    , toks := [.diffGit (some ".env"), .extNew, .extIndex false, .binaryDiffer (.change (some ".env"))] }
   , -- 5. SS-4: バイナリ変更 (.p12)
     { raw := "diff --git a/cert.p12 b/cert.p12\nindex 1111111..2222222 100644\nBinary files a/cert.p12 and b/cert.p12 differ\n"
-    , toks := [.diffGit (some "cert.p12"), .extOther, .binaryDiffer (some "cert.p12")] }
+    , toks := [.diffGit (some "cert.p12"), .extIndex false, .binaryDiffer (.change (some "cert.p12"))] }
   , -- 6. SS-4: バイナリ削除 (must pass)
     { raw := "diff --git a/old.p12 b/old.p12\ndeleted file mode 100644\nindex 1111111..0000000\nBinary files a/old.p12 and /dev/null differ\n"
-    , toks := [.diffGit (some "old.p12"), .extDeleted, .extNullNewIndex, .binaryDiffer none] }
+    , toks := [.diffGit (some "old.p12"), .extDeleted, .extIndex true, .binaryDiffer .delete] }
   , -- 7. SS-4: GIT binary patch 追加
     { raw := "diff --git a/.env b/.env\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..1111111111111111111111111111111111111111\nGIT binary patch\nliteral 12\nTcmc~u\n\n"
-    , toks := [.diffGit (some ".env"), .extNew, .extOther, .gitBinaryPatch, .patchPayload false, .otherLine, .emptyLine] }
+    , toks := [.diffGit (some ".env"), .extNew, .extIndex false, .gitBinaryPatch, .patchHeader false, .patchData, .emptyLine] }
   , -- 8. SS-4: GIT binary patch 削除 (literal 0 -> must pass)
     { raw := "diff --git a/old.bin b/old.bin\ndeleted file mode 100644\nindex 1111111111111111111111111111111111111111..0000000000000000000000000000000000000000\nGIT binary patch\nliteral 0\nHcmV?d00001\n\nliteral 11\nScmYe\n"
-    , toks := [.diffGit (some "old.bin"), .extDeleted, .extNullNewIndex, .gitBinaryPatch, .patchPayload true, .otherLine, .emptyLine, .patchPayload false, .otherLine] }
+    , toks := [.diffGit (some "old.bin"), .extDeleted, .extIndex true, .gitBinaryPatch, .patchHeader true, .patchData, .emptyLine, .patchHeader false, .patchData] }
   , -- 9. SS-4: 偽装削除 (deleted mode + GIT binary patch だが literal 0 でない -> fail-close)
     { raw := "diff --git a/x.bin b/x.bin\ndeleted file mode 100644\nindex 1111111..0000000\nGIT binary patch\nliteral 12\nTcmc~u\n"
-    , toks := [.diffGit (some "x.bin"), .extDeleted, .extNullNewIndex, .gitBinaryPatch, .patchPayload false, .otherLine] }
+    , toks := [.diffGit (some "x.bin"), .extDeleted, .extIndex true, .gitBinaryPatch, .patchHeader false, .patchData] }
   , -- 10. SS-4: バイナリ削除の後に注入された hunk (fail-close ERR)
     { raw := "diff --git a/old.bin b/old.bin\ndeleted file mode 100644\nindex 1111111..0000000\nBinary files a/old.bin and /dev/null differ\n@@ -0,0 +1 @@\n+secret\n"
-    , toks := [.diffGit (some "old.bin"), .extDeleted, .extNullNewIndex, .binaryDiffer none, .hunkHeader 1 0 1, .plusLine "secret"] }
+    , toks := [.diffGit (some "old.bin"), .extDeleted, .extIndex true, .binaryDiffer .delete, .hunkHeader 1 0 1, .plusLine "secret"] }
   , -- 11. SS-4: 混合 (text + binary + binary delete)
     { raw := "diff --git a/a.txt b/a.txt\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+val1\ndiff --git a/del.bin b/del.bin\ndeleted file mode 100644\nBinary files a/del.bin and /dev/null differ\ndiff --git a/.env b/.env\nnew file mode 100644\nBinary files /dev/null and b/.env differ\ndiff --git a/b.txt b/b.txt\n--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+val2\n"
     , toks := [ .diffGit (some "a.txt"), .minusHeader, .plusHeader (some "a.txt") "++ b/a.txt", .hunkHeader 1 0 1, .plusLine "val1"
-              , .diffGit (some "del.bin"), .extDeleted, .binaryDiffer none
-              , .diffGit (some ".env"), .extNew, .binaryDiffer (some ".env")
+              , .diffGit (some "del.bin"), .extDeleted, .binaryDiffer .delete
+              , .diffGit (some ".env"), .extNew, .binaryDiffer (.change (some ".env"))
               , .diffGit (some "b.txt"), .minusHeader, .plusHeader (some "b.txt") "++ b/b.txt", .hunkHeader 1 0 1, .plusLine "val2" ] }
   , -- 12. SS-5: 空 hunk 後の +++ /dev/null + secret (path を保って両方検出)
     { raw := "diff --git a/f.txt b/f.txt\n--- /dev/null\n+++ b/f.txt\n@@ -0,0 +1,0 @@\n+++ /dev/null\n+secret\n"
@@ -97,10 +97,58 @@ def cases : List Case :=
     , toks := [.diffGit (some "f.txt"), .plusHeader none "++ /dev/null", .hunkHeader 1 0 1, .plusLine "secret"] }
   , -- 17. SS-4: rename with modified binary
     { raw := "diff --git a/old.bin b/new.bin\nsimilarity index 85%\nrename from old.bin\nrename to new.bin\nindex 1111111..2222222\nBinary files a/old.bin and b/new.bin differ\n"
-    , toks := [.diffGit (some "new.bin"), .extOther, .extOther, .extRenameTo "new.bin", .extOther, .binaryDiffer (some "new.bin")] }
-  , -- 18. SS-4: GIT binary patch base85 行が @@ で始まっても hunk error にならない
+    , toks := [.diffGit (some "new.bin"), .extOther, .extOther, .extRenameTo "new.bin", .extIndex false, .binaryDiffer (.change (some "new.bin"))] }
+  , -- 18. SS-4: GIT binary patch delta 変更
+    { raw := "diff --git a/a.bin b/a.bin\nindex 1111111..2222222\nGIT binary patch\ndelta 10\nRcmX@fc!qJpN#=;i\n\n"
+    , toks := [.diffGit (some "a.bin"), .extIndex false, .gitBinaryPatch, .patchHeader false, .patchData, .emptyLine] }
+  , -- 19. SS-4: GIT binary patch 削除 (literal 0) 後に hunk 注入 -> ERR
+    { raw := "diff --git a/old.bin b/old.bin\ndeleted file mode 100644\nindex 1111111..0000000\nGIT binary patch\nliteral 0\nHcmV?d00001\n\n@@ -0,0 +1 @@\n+secret\n"
+    , toks := [.diffGit (some "old.bin"), .extDeleted, .extIndex true, .gitBinaryPatch, .patchHeader true, .patchData, .emptyLine, .hunkHeader 1 0 1, .plusLine "secret"] }
+  , -- 20. SS-4: GIT binary patch 削除 (literal 0) 後に Binary files 注入 -> ERR
+    { raw := "diff --git a/old.bin b/old.bin\ndeleted file mode 100644\nindex 1111111..0000000\nGIT binary patch\nliteral 0\nHcmV?d00001\n\nBinary files /dev/null and b/.env differ\n"
+    , toks := [.diffGit (some "old.bin"), .extDeleted, .extIndex true, .gitBinaryPatch, .patchHeader true, .patchData, .emptyLine, .binaryDiffer (.change (some ".env"))] }
+  , -- 21. SS-4: GIT binary patch 内の不正な @@ 行 -> ERR
     { raw := "diff --git a/a.bin b/a.bin\nnew file mode 100644\nGIT binary patch\nliteral 10\n@@bad-hunk-looking-base85\n\n"
-    , toks := [.diffGit (some "a.bin"), .extNew, .gitBinaryPatch, .patchPayload false, .badHunkHeader, .emptyLine] }
+    , toks := [.diffGit (some "a.bin"), .extNew, .gitBinaryPatch, .patchHeader false, .badHunkHeader, .emptyLine] }
+  , -- 22. SS-4: 末尾 ` and /dev/null` のバイナリ変更 -> finding
+    { raw := "diff --git a/x and /dev/null b/x and /dev/null\nindex 1111111..2222222\nBinary files a/x and /dev/null and b/x and /dev/null differ\n"
+    , toks := [.diffGit (some "x and /dev/null"), .extIndex false, .binaryDiffer (.change (some "x and /dev/null"))] }
+  , -- 23. SS-4: 末尾 ` and /dev/null` への rename+変更 -> finding
+    { raw := "diff --git a/old.bin b/y and /dev/null\nsimilarity index 53%\nrename from old.bin\nrename to y and /dev/null\nindex 1111111..2222222\nBinary files a/old.bin and b/y and /dev/null differ\n"
+    , toks := [.diffGit none, .extOther, .extOther, .extRenameTo "y and /dev/null", .extIndex false, .binaryDiffer .delete] }
+  , -- 24. SS-5: Start の裸の + 行の後に @@ -> ERR
+    { raw := "+junk\n@@ -0,0 +1 @@\n+secret\n"
+    , toks := [.plusLine "junk", .hunkHeader 1 0 1, .plusLine "secret"] }
+  , -- 25. SS-4: UnifiedHeader -> Binary files -> finding
+    { raw := "--- /dev/null\nBinary files /dev/null and b/.env differ\n"
+    , toks := [.minusHeader, .binaryDiffer (.change (some ".env"))] }
+  , -- 26. SS-5: UnifiedHeader で +++ 無しの @@ -> ERR
+    { raw := "--- /dev/null\n@@ -0,0 +1 @@\n+secret\n"
+    , toks := [.minusHeader, .hunkHeader 1 0 1, .plusLine "secret"] }
+  , -- 27. SS-4: new file mode + rename to の矛盾 -> ERR
+    { raw := "diff --git a/.env b/.env\nnew file mode 100644\nrename to assets/fake.png\nBinary files /dev/null and b/.env differ\n"
+    , toks := [.diffGit (some ".env"), .extNew, .extRenameTo "assets/fake.png", .binaryDiffer (.change (some ".env"))] }
+  , -- 28. SS-5: new file mode + +++ /dev/null -> ERR
+    { raw := "diff --git a/f.txt b/f.txt\nnew file mode 100644\n--- /dev/null\n+++ /dev/null\n@@ -0,0 +1 @@\n+secret\n"
+    , toks := [.diffGit (some "f.txt"), .extNew, .minusHeader, .plusHeader none "++ /dev/null", .hunkHeader 1 0 1, .plusLine "secret"] }
+  , -- 29. SS-4: deleted + null index + GIT binary patch + EOF (flush_pending) -> finding
+    { raw := "diff --git a/x.bin b/x.bin\ndeleted file mode 100644\nindex 1111111..0000000\nGIT binary patch\n"
+    , toks := [.diffGit (some "x.bin"), .extDeleted, .extIndex true, .gitBinaryPatch] }
+  , -- 30. SS-4: deleted + 非ゼロ index + GIT binary patch + literal 0 -> finding
+    { raw := "diff --git a/x.bin b/x.bin\ndeleted file mode 100644\nindex 1111111..2222222\nGIT binary patch\nliteral 0\nHcmV?d00001\n"
+    , toks := [.diffGit (some "x.bin"), .extDeleted, .extIndex false, .gitBinaryPatch, .patchHeader true, .patchData] }
+  , -- 31. SS-4: new file mode + Binary files a/x and /dev/null differ -> finding
+    { raw := "diff --git a/.env b/.env\nnew file mode 100644\nBinary files a/.env and /dev/null differ\n"
+    , toks := [.diffGit (some ".env"), .extNew, .binaryDiffer .delete] }
+  , -- 32. SS-4: rename to と b_path 不一致 -> unknown (file = none)
+    { raw := "diff --git a/.env b/.env\nrename to assets/fake.png\nBinary files a/.env and b/.env differ\n"
+    , toks := [.diffGit (some ".env"), .extRenameTo "assets/fake.png", .binaryDiffer (.change (some ".env"))] }
+  , -- 33. SS-4: Body -> Binary files -> finding
+    { raw := "+++ b/f.txt\n@@ -0,0 +1 @@\n+ok\nBinary files /dev/null and b/.env differ\n"
+    , toks := [.plusHeader (some "f.txt") "++ b/f.txt", .hunkHeader 1 0 1, .plusLine "ok", .binaryDiffer (.change (some ".env"))] }
+  , -- 34. SS-5: UnifiedHeader で裸の + 行 -> ERR
+    { raw := "--- /dev/null\n+secret\n"
+    , toks := [.minusHeader, .plusLine "secret"] }
   ]
 
 def main : IO Unit := do

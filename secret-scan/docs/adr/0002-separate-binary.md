@@ -99,7 +99,7 @@ file header の `/dev/null` かどうかは、quote や tab を戻す前の文�
 
 分けたあとの修正 (読めない入力と diff の読み方) を含む、従来の Python 実装との突き合わせは [0001 の検証](0001-secret-scan-subcommand.md#検証) にある。
 
-diff parser の状態機械 (SS-4 バイナリ差分 fail-close と SS-5 hunk 外 `+++ ` 堅牢化) は [Lean 4 モデル](../../lean/DiffParser.lean) で性質 T1〜T7 を証明し、`Vectors.lean` が生成する [照合表](../../lean/vectors.txt) を `cargo test` (`lean_vectors`) で実装と照合する。
+diff parser の状態機械 (SS-4 バイナリ差分 fail-close と SS-5 hunk 外 `+++ ` 堅牢化) は [Lean 4 モデル](../../lean/DiffParser.lean) で性質 T1〜T9 (T6b を含む) を証明し、`Vectors.lean` が生成する [照合表](../../lean/vectors.txt) を `cargo test` (`lean_vectors`) で実装と照合する。
 
 ```bash
 d=$(mktemp -d) && lean -R secret-scan/lean -o "$d/DiffParser.olean" secret-scan/lean/DiffParser.lean && LEAN_PATH="$d" lean --run secret-scan/lean/Vectors.lean && rm -rf "$d"

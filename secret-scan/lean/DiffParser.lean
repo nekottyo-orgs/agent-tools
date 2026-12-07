@@ -13,21 +13,27 @@
 
 namespace SecretScan
 
+inductive BinaryTarget where
+  | delete
+  | change (path : Option String)
+deriving Repr, DecidableEq
+
 /-- 抽象化された diff 行トークン (Rust の `diff_lines` 後の 1 行に対応) -/
 inductive Line where
   | diffGit (bPath : Option String)
   | extDeleted
   | extNew
   | extRenameTo (path : String)
-  | extNullNewIndex
+  | extIndex (isNullNew : Bool)
   | extOther
   | minusHeader
   | plusHeader (target : Option String) (rawAdded : String)
   | hunkHeader (start oldCnt newCnt : Nat)
   | badHunkHeader
-  | binaryDiffer (newTarget : Option String)
+  | binaryDiffer (target : BinaryTarget)
   | gitBinaryPatch
-  | patchPayload (isLiteralZero : Bool)
+  | patchHeader (isLiteralZero : Bool)
+  | patchData
   | plusLine (content : String)
   | minusLine
   | spaceLine
@@ -41,10 +47,10 @@ inductive Sec where
   | start
   | unifiedHeader
   | diffHeader (bPath : Option String) (renameTo : Option String)
-      (deleted : Bool) (newFile : Bool) (nullNewIndex : Bool) (sawMinus : Bool)
+      (deleted : Bool) (newFile : Bool) (sawIndex : Bool) (nullNewIndex : Bool) (sawMinus : Bool)
   | body
   | afterBinary
-  | binaryPatch (path : Option String) (pendingDelCheck : Bool)
+  | binaryPatch (path : Option String) (pendingDelCheck : Bool) (blocks : Nat)
 deriving Repr, DecidableEq
 
 structure AddedLine where
@@ -92,7 +98,7 @@ def pushAdded (st : ParserState) (content : String) : ParserState :=
 
 def flushPendingBinary (st : ParserState) : ParserState :=
   match st.sec with
-  | .binaryPatch p true =>
+  | .binaryPatch p true _ =>
       { st with binaries := st.binaries ++ [{ file := p, rule := .gitBinaryPatch }] }
   | _ => st
 
@@ -110,17 +116,26 @@ def isSpaceLike : Line → Bool
   | .spaceLine => true
   | _ => false
 
-def resolveBinaryPath (bPath renameTo : Option String) (parsed : Option String) : Option String :=
-  match renameTo with
-  | some r => some r
-  | none => match parsed with
-    | some p => some p
-    | none => bPath
+def mergeOpt : Option (Option String) → Option String → Option (Option String)
+  | none, _ => none
+  | some acc, none => some acc
+  | some none, some x => some (some x)
+  | some (some a), some x => if a == x then some (some a) else none
+
+def agreeOpt (cands : List (Option String)) : Option String :=
+  (cands.foldl mergeOpt (some none)).join
+
+def resolveBinaryPath (bPath renameTo : Option String) (target : BinaryTarget) : Option String :=
+  match target with
+  | .delete => agreeOpt [renameTo, bPath]
+  | .change (some p) => agreeOpt [renameTo, some p, bPath]
+  | .change none =>
+      match renameTo with
+      | some r => agreeOpt [some r, bPath]
+      | none => none
 
 def resolvePatchPath (bPath renameTo : Option String) : Option String :=
-  match renameTo with
-  | some r => some r
-  | none => bPath
+  agreeOpt [renameTo, bPath]
 
 def enterAfterBinary (st : ParserState) (finding : Option BinaryFinding) : ParserState :=
   let bins := match finding with
@@ -133,23 +148,35 @@ def stepOutOfHunk (st : ParserState) (ln : Line) : Except String ParserState :=
   | .diffGit bPath =>
       let st' := flushPendingBinary st
       .ok { st' with
-        sec := .diffHeader bPath none false false false false
+        sec := .diffHeader bPath none false false false false false
         path := none
         remOld := 0
         remNew := 0 }
   | _ =>
     match st.sec with
-    | .binaryPatch p pending =>
-        if pending then
-          match ln with
-          | .emptyLine => .ok st
-          | .patchPayload true => .ok { st with sec := .binaryPatch p false }
-          | _ =>
+    | .binaryPatch p pending blocks =>
+        match ln with
+        | .emptyLine => .ok st
+        | .patchHeader isLiteralZero =>
+            if blocks ≥ 2 then
+              .error "unexpected binary patch block"
+            else if pending then
+              if isLiteralZero then
+                .ok { st with sec := .binaryPatch p false (blocks + 1) }
+              else
+                .ok { st with
+                  sec := .binaryPatch p false (blocks + 1)
+                  binaries := st.binaries ++ [{ file := p, rule := .gitBinaryPatch }] }
+            else
+              .ok { st with sec := .binaryPatch p false (blocks + 1) }
+        | .patchData =>
+            if pending then
               .ok { st with
-                sec := .binaryPatch p false
+                sec := .binaryPatch p false blocks
                 binaries := st.binaries ++ [{ file := p, rule := .gitBinaryPatch }] }
-        else
-          .ok st
+            else
+              .ok st
+        | _ => .error "unexpected line in binary patch"
     | .afterBinary =>
         match ln with
         | .emptyLine => .ok st
@@ -159,79 +186,101 @@ def stepOutOfHunk (st : ParserState) (ln : Line) : Except String ParserState :=
         | .minusHeader => .ok { st with sec := .unifiedHeader }
         | .plusHeader target _ =>
             .ok { st with sec := .body, path := target }
-        | .binaryDiffer newTarget =>
-            let f := newTarget.map fun p => { file := some p, rule := BinaryRule.binaryFile }
+        | .binaryDiffer target =>
+            let f := match target with
+              | .delete => none
+              | .change p => some { file := p, rule := BinaryRule.binaryFile }
             .ok (enterAfterBinary st f)
         | .gitBinaryPatch =>
             .ok { st with
-              sec := .binaryPatch none false
+              sec := .binaryPatch none false 0
               path := none
               remOld := 0
               remNew := 0
               binaries := st.binaries ++ [{ file := none, rule := .gitBinaryPatch }] }
         | .hunkHeader _ _ _ | .badHunkHeader =>
             .error "hunk header before file header"
-        | .plusLine c =>
-            .ok (pushAdded { st with sec := .body } c)
+        | .plusLine _ =>
+            .ok st
         | _ => .ok st
     | .unifiedHeader =>
         match ln with
         | .plusHeader target _ =>
             .ok { st with sec := .body, path := target }
-        | .binaryDiffer newTarget =>
-            let f := newTarget.map fun p => { file := some p, rule := BinaryRule.binaryFile }
+        | .binaryDiffer target =>
+            let f := match target with
+              | .delete => none
+              | .change p => some { file := p, rule := BinaryRule.binaryFile }
             .ok (enterAfterBinary st f)
         | .gitBinaryPatch =>
             .ok { st with
-              sec := .binaryPatch none false
+              sec := .binaryPatch none false 0
               path := none
               remOld := 0
               remNew := 0
               binaries := st.binaries ++ [{ file := none, rule := .gitBinaryPatch }] }
         | .hunkHeader _ _ _ | .badHunkHeader =>
             .error "hunk header before +++ header"
+        | .plusLine _ =>
+            .error "unexpected + line before +++ header"
         | _ => .ok st
-    | .diffHeader bPath renameTo deleted newFile nullNewIndex sawMinus =>
+    | .diffHeader bPath renameTo deleted newFile sawIndex nullNewIndex sawMinus =>
         match ln with
-        | .extDeleted => .ok { st with sec := .diffHeader bPath renameTo true newFile nullNewIndex sawMinus }
-        | .extNew => .ok { st with sec := .diffHeader bPath renameTo deleted true nullNewIndex sawMinus }
-        | .extRenameTo p => .ok { st with sec := .diffHeader bPath (some p) deleted newFile nullNewIndex sawMinus }
-        | .extNullNewIndex => .ok { st with sec := .diffHeader bPath renameTo deleted newFile true sawMinus }
+        | .extDeleted =>
+            if newFile || renameTo.isSome then
+              .error "conflicting diff header"
+            else
+              .ok { st with sec := .diffHeader bPath renameTo true newFile sawIndex nullNewIndex sawMinus }
+        | .extNew =>
+            if deleted || renameTo.isSome then
+              .error "conflicting diff header"
+            else
+              .ok { st with sec := .diffHeader bPath renameTo deleted true sawIndex nullNewIndex sawMinus }
+        | .extRenameTo p =>
+            if deleted || newFile || (match renameTo with | some r => r != p | none => false) then
+              .error "conflicting diff header"
+            else
+              .ok { st with sec := .diffHeader bPath (some p) deleted newFile sawIndex nullNewIndex sawMinus }
+        | .extIndex isNullNew =>
+            .ok { st with sec := .diffHeader bPath renameTo deleted newFile true isNullNew sawMinus }
         | .extOther => .ok st
-        | .minusHeader => .ok { st with sec := .diffHeader bPath renameTo deleted newFile nullNewIndex true }
+        | .minusHeader => .ok { st with sec := .diffHeader bPath renameTo deleted newFile sawIndex nullNewIndex true }
         | .plusHeader target _ =>
             match target with
             | none =>
-                if sawMinus || deleted then
+                if !newFile && (sawMinus || deleted) then
                   .ok { st with sec := .body, path := none }
                 else
                   .error "unexpected /dev/null header without --- or deleted mode"
             | some p =>
                 .ok { st with sec := .body, path := some p }
-        | .binaryDiffer newTarget =>
-            let f : Option BinaryFinding := match newTarget with
-              | none =>
-                  if newFile then
-                    some { file := resolveBinaryPath bPath renameTo none, rule := .binaryFile }
-                  else
+        | .binaryDiffer target =>
+            let allowDelete := deleted && !newFile && renameTo.isNone && (!sawIndex || nullNewIndex)
+            let f : Option BinaryFinding := match target with
+              | .delete =>
+                  if allowDelete then
                     none
-              | some p =>
-                  some { file := resolveBinaryPath bPath renameTo (some p), rule := .binaryFile }
+                  else
+                    some { file := resolveBinaryPath bPath renameTo .delete, rule := .binaryFile }
+              | .change p =>
+                  some { file := resolveBinaryPath bPath renameTo (.change p), rule := .binaryFile }
             .ok (enterAfterBinary st f)
         | .gitBinaryPatch =>
             let p := resolvePatchPath bPath renameTo
-            let delCheck := deleted && nullNewIndex && !newFile
+            let delCheck := deleted && nullNewIndex && !newFile && renameTo.isNone
             if delCheck then
-              .ok { st with sec := .binaryPatch p true, path := none, remOld := 0, remNew := 0 }
+              .ok { st with sec := .binaryPatch p true 0, path := none, remOld := 0, remNew := 0 }
             else
               .ok { st with
-                sec := .binaryPatch p false
+                sec := .binaryPatch p false 0
                 path := none
                 remOld := 0
                 remNew := 0
                 binaries := st.binaries ++ [{ file := p, rule := .gitBinaryPatch }] }
         | .hunkHeader _ _ _ | .badHunkHeader =>
             .error "hunk header before +++ header"
+        | .plusLine _ =>
+            .error "unexpected + line before +++ header"
         | _ => .ok st
     | .body =>
         match ln with
@@ -239,12 +288,14 @@ def stepOutOfHunk (st : ParserState) (ln : Line) : Except String ParserState :=
             .ok { st with lineno := start, remOld := oldCnt, remNew := newCnt }
         | .badHunkHeader =>
             .error "unreadable hunk header"
-        | .binaryDiffer newTarget =>
-            let f := newTarget.map fun p => { file := some p, rule := BinaryRule.binaryFile }
+        | .binaryDiffer target =>
+            let f := match target with
+              | .delete => none
+              | .change p => some { file := p, rule := BinaryRule.binaryFile }
             .ok (enterAfterBinary st f)
         | .gitBinaryPatch =>
             .ok { st with
-              sec := .binaryPatch none false
+              sec := .binaryPatch none false 0
               path := none
               remOld := 0
               remNew := 0
@@ -411,48 +462,65 @@ theorem in_hunk_plus_detected (st st1 st2 : ParserState) (p raw sec : String)
   rcases h2 with rfl
   exact ⟨st.lineno, st.lineno + 1, by simp⟩
 
-/-- T5 (SS-4 バイナリ追加/変更の fail-close): hunk 外で `binaryDiffer (some p)` を読めば、
+/-- T5 (SS-4 バイナリ追加/変更の fail-close): hunk 外で `binaryDiffer (.change p)` を読めば、
     `binaries` が必ず 1 件増える (`binaryFile`)。-/
-theorem binary_add_or_mod_emits_finding (st st' : ParserState) (p : String)
+theorem binary_add_or_mod_emits_finding (st st' : ParserState) (p : Option String)
     (hhunk : st.remOld = 0 ∧ st.remNew = 0)
-    (hnotpatch : ∀ q ped, st.sec ≠ .binaryPatch q ped)
+    (hnotpatch : ∀ q ped blk, st.sec ≠ .binaryPatch q ped blk)
     (hnotafter : st.sec ≠ .afterBinary)
-    (hstep : step st (.binaryDiffer (some p)) = .ok st') :
+    (hstep : step st (.binaryDiffer (.change p)) = .ok st') :
     ∃ f, st'.binaries = st.binaries ++ [{ file := f, rule := .binaryFile }] ∧ st'.sec = .afterBinary := by
   have hin : st.inHunk = false := by simp [ParserState.inHunk, hhunk.1, hhunk.2]
   unfold step stepOutOfHunk at hstep
   simp [hin] at hstep
   cases hs : st.sec with
-  | binaryPatch q ped => exact absurd hs (hnotpatch q ped)
+  | binaryPatch q ped blk => exact absurd hs (hnotpatch q ped blk)
   | afterBinary => exact absurd hs hnotafter
-  | start => simp [hs, enterAfterBinary] at hstep; cases hstep; exact ⟨some p, rfl, rfl⟩
-  | unifiedHeader => simp [hs, enterAfterBinary] at hstep; cases hstep; exact ⟨some p, rfl, rfl⟩
-  | diffHeader bPath renameTo deleted newFile nullNewIndex sawMinus =>
+  | start => simp [hs, enterAfterBinary] at hstep; cases hstep; exact ⟨p, rfl, rfl⟩
+  | unifiedHeader => simp [hs, enterAfterBinary] at hstep; cases hstep; exact ⟨p, rfl, rfl⟩
+  | diffHeader bPath renameTo deleted newFile sawIndex nullNewIndex sawMinus =>
       simp [hs, enterAfterBinary] at hstep; cases hstep
-      exact ⟨resolveBinaryPath bPath renameTo (some p), rfl, rfl⟩
-  | body => simp [hs, enterAfterBinary] at hstep; cases hstep; exact ⟨some p, rfl, rfl⟩
+      exact ⟨resolveBinaryPath bPath renameTo (.change p), rfl, rfl⟩
+  | body => simp [hs, enterAfterBinary] at hstep; cases hstep; exact ⟨p, rfl, rfl⟩
 
-/-- T6 (SS-4 バイナリ削除の許可): `newFile = false` の `binaryDiffer none` は `binaries` を増やさない。-/
+/-- T6 (SS-4 バイナリ削除の許可): `diffHeader` では `deleted = true ∧ newFile = false ∧ renameTo = none ∧
+    (!sawIndex ∨ nullNewIndex)` のときのみ `binaryDiffer .delete` が `binaries` を増やさない。-/
 theorem binary_delete_no_finding (st st' : ParserState)
     (hhunk : st.remOld = 0 ∧ st.remNew = 0)
-    (hnotpatch : ∀ q ped, st.sec ≠ .binaryPatch q ped)
+    (hnotpatch : ∀ q ped blk, st.sec ≠ .binaryPatch q ped blk)
     (hnotafter : st.sec ≠ .afterBinary)
-    (hnotnew : ∀ bp rt del ni sm, st.sec = .diffHeader bp rt del true ni sm → False)
-    (hstep : step st (.binaryDiffer none) = .ok st') :
+    (hdelonly : ∀ bp rt del nf si ni sm, st.sec = .diffHeader bp rt del nf si ni sm →
+        del = true ∧ nf = false ∧ rt = none ∧ (si = false ∨ ni = true))
+    (hstep : step st (.binaryDiffer .delete) = .ok st') :
     st'.binaries = st.binaries ∧ st'.sec = .afterBinary := by
   have hin : st.inHunk = false := by simp [ParserState.inHunk, hhunk.1, hhunk.2]
   unfold step stepOutOfHunk at hstep
   simp [hin] at hstep
   cases hs : st.sec with
-  | binaryPatch q ped => exact absurd hs (hnotpatch q ped)
+  | binaryPatch q ped blk => exact absurd hs (hnotpatch q ped blk)
   | afterBinary => exact absurd hs hnotafter
   | start => simp [hs, enterAfterBinary] at hstep; cases hstep; exact ⟨rfl, rfl⟩
   | unifiedHeader => simp [hs, enterAfterBinary] at hstep; cases hstep; exact ⟨rfl, rfl⟩
-  | diffHeader bPath renameTo deleted newFile nullNewIndex sawMinus =>
-      cases newFile
-      · simp [hs, enterAfterBinary] at hstep; cases hstep; exact ⟨rfl, rfl⟩
-      · exact absurd hs (hnotnew bPath renameTo deleted nullNewIndex sawMinus)
+  | diffHeader bPath renameTo deleted newFile sawIndex nullNewIndex sawMinus =>
+      rcases hdelonly bPath renameTo deleted newFile sawIndex nullNewIndex sawMinus hs with
+        ⟨rfl, rfl, rfl, hsi⟩
+      rcases hsi with rfl | rfl <;>
+        (simp [hs, enterAfterBinary] at hstep; cases hstep; exact ⟨rfl, rfl⟩)
   | body => simp [hs, enterAfterBinary] at hstep; cases hstep; exact ⟨rfl, rfl⟩
+
+/-- T6b (SS-4 `x and /dev/null` 変更・rename の fail-close): `diffHeader` で `deleted = false` のまま
+    `binaryDiffer .delete` が来ても、`binaries` が必ず 1 件増える。-/
+theorem binary_delete_without_deleted_mode_emits_finding (st st' : ParserState)
+    (bPath renameTo : Option String) (newFile sawIndex nullNewIndex sawMinus : Bool)
+    (hsec : st.sec = .diffHeader bPath renameTo false newFile sawIndex nullNewIndex sawMinus)
+    (hhunk : st.remOld = 0 ∧ st.remNew = 0)
+    (hstep : step st (.binaryDiffer .delete) = .ok st') :
+    ∃ f, st'.binaries = st.binaries ++ [{ file := f, rule := .binaryFile }] ∧ st'.sec = .afterBinary := by
+  have hin : st.inHunk = false := by simp [ParserState.inHunk, hhunk.1, hhunk.2]
+  unfold step stepOutOfHunk at hstep
+  simp [hin, hsec, enterAfterBinary] at hstep
+  cases hstep
+  exact ⟨resolveBinaryPath bPath renameTo .delete, rfl, rfl⟩
 
 /-- T7 (SS-4 + AfterBinary の fail-close): バイナリ削除の直後に `@@` や `+line` を注入しても
     次の `diff --git` が無ければ必ず `error` になる。-/
@@ -470,12 +538,54 @@ theorem after_binary_rejects_injected_hunk_or_plus (st : ParserState) (ln : Line
   | emptyLine => exact absurd rfl hnotempty
   | _ => exact ⟨_, rfl⟩
 
+def isAllowedInBinaryPatch : Line → Bool
+  | .diffGit _ => true
+  | .emptyLine => true
+  | .patchHeader _ => true
+  | .patchData => true
+  | _ => false
+
+/-- T8 (SS-4 + BinaryPatch の fail-close): `GIT binary patch` (削除 `literal 0` 後や免除後を含む) の中に
+    `diff --git` 無しで hunk / `+` / `+++` / `Binary files` 等を注入すると必ず `error` になる。-/
+theorem binary_patch_rejects_injected_lines (st : ParserState) (ln : Line)
+    (p : Option String) (pending : Bool) (blocks : Nat)
+    (hsec : st.sec = .binaryPatch p pending blocks)
+    (hhunk : st.remOld = 0 ∧ st.remNew = 0)
+    (hbad : isAllowedInBinaryPatch ln = false) :
+    ∃ e, step st ln = .error e := by
+  have hin : st.inHunk = false := by simp [ParserState.inHunk, hhunk.1, hhunk.2]
+  unfold step stepOutOfHunk
+  simp [hin, hsec]
+  cases ln with
+  | diffGit _ => simp [isAllowedInBinaryPatch] at hbad
+  | emptyLine => simp [isAllowedInBinaryPatch] at hbad
+  | patchHeader _ => simp [isAllowedInBinaryPatch] at hbad
+  | patchData => simp [isAllowedInBinaryPatch] at hbad
+  | _ => exact ⟨_, rfl⟩
+
+/-- T9 (SS-5 `Start` の `+` 行耐性): `start` 状態で裸の `+line` を読んでも `body` に遷移せず、
+    後続の `@@` は必ず `error` になる。-/
+theorem start_plus_line_stays_and_rejects_hunk (st st1 : ParserState) (c : String) (s o n : Nat)
+    (hsec : st.sec = .start)
+    (hhunk : st.remOld = 0 ∧ st.remNew = 0)
+    (h1 : step st (.plusLine c) = .ok st1) :
+    ∃ e, step st1 (.hunkHeader s o n) = .error e := by
+  have hin : st.inHunk = false := by simp [ParserState.inHunk, hhunk.1, hhunk.2]
+  unfold step stepOutOfHunk at h1
+  simp [hin, hsec] at h1
+  cases h1
+  unfold step stepOutOfHunk
+  simp [hin, hsec]
+
 #print axioms body_path_invariant
 #print axioms body_trace_preserves_path
 #print axioms ss5_out_of_hunk_plus_detected
 #print axioms in_hunk_plus_detected
 #print axioms binary_add_or_mod_emits_finding
 #print axioms binary_delete_no_finding
+#print axioms binary_delete_without_deleted_mode_emits_finding
 #print axioms after_binary_rejects_injected_hunk_or_plus
+#print axioms binary_patch_rejects_injected_lines
+#print axioms start_plus_line_stays_and_rejects_hunk
 
 end SecretScan

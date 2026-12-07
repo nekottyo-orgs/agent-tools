@@ -416,80 +416,166 @@ fn take_git_token(s: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn symmetric_ab_match(left: &str, right: &str) -> Option<String> {
+const GIT_PREFIX_PAIRS: [(&str, &str); 7] = [
+    ("a/", "b/"),
+    ("c/", "i/"),
+    ("i/", "w/"),
+    ("c/", "w/"),
+    ("o/", "w/"),
+    ("o/", "i/"),
+    ("o/", "b/"),
+];
+
+fn symmetric_git_match(left: &str, right: &str) -> Option<String> {
+    if left.trim() == "/dev/null" || right.trim() == "/dev/null" {
+        return None;
+    }
     let lu = unquote_git_path(left);
     let ru = unquote_git_path(right);
-    let lp = strip_ab_prefix(&lu);
-    let rp = strip_ab_prefix(&ru);
-    (!lp.is_empty() && lp == rp).then(|| rp.to_string())
+    for (sp, dp) in GIT_PREFIX_PAIRS {
+        if let (Some(lp), Some(rp)) = (lu.strip_prefix(sp), ru.strip_prefix(dp)) {
+            if !lp.is_empty() && lp == rp {
+                return Some(lp.to_string());
+            }
+        }
+    }
+    (!lu.is_empty() && lu == ru).then_some(lu)
 }
 
 fn parse_diff_git_b_path(rest: &str) -> Option<String> {
-    // 同一ファイル名 (スペース含み可): `a/<path> b/<path>` を優先して対称分割する
+    if let Some((a_tok, after)) = take_git_token(rest) {
+        if let Some(b_raw) = after.strip_prefix(' ') {
+            if let Some((b_tok, "")) = take_git_token(b_raw) {
+                if let Some(p) = symmetric_git_match(a_tok, b_tok) {
+                    return Some(p);
+                }
+                let au = unquote_git_path(a_tok);
+                let bu = unquote_git_path(b_tok);
+                for (sp, dp) in GIT_PREFIX_PAIRS {
+                    if au.starts_with(sp) {
+                        if let Some(rp) = bu.strip_prefix(dp) {
+                            if !rp.is_empty() {
+                                return Some(rp.to_string());
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+        }
+    }
+    // 同一ファイル名 (スペース含み可): `a/<path> b/<path>` や `c/<path> i/<path>` を対称分割する
     for (idx, _) in rest.match_indices(' ') {
         let left = &rest[..idx];
         let right = &rest[idx + 1..];
-        if (left.starts_with("a/") || left.starts_with("\"a/"))
-            && (right.starts_with("b/") || right.starts_with("\"b/"))
-        {
-            if let Some(p) = symmetric_ab_match(left, right) {
-                return Some(p);
-            }
+        if let Some(p) = symmetric_git_match(left, right) {
+            return Some(p);
         }
     }
-    if let Some((_, after)) = take_git_token(rest) {
-        if let Some(b_raw) = after.strip_prefix(' ') {
-            if let Some((b_tok, tail)) = take_git_token(b_raw) {
-                if tail.is_empty() {
-                    return Some(strip_ab_prefix(&unquote_git_path(b_tok)).to_string());
-                }
-            }
-        }
-    }
-    rest.rfind(" \"b/")
-        .or_else(|| rest.rfind(" b/"))
-        .map(|idx| strip_ab_prefix(&unquote_git_path(&rest[idx + 1..])).to_string())
+    None
 }
 
 fn is_null_new_index(rest: &str) -> bool {
     let hashes = rest.split_whitespace().next().unwrap_or("");
-    let Some((_, new_hash)) = hashes.split_once("..") else { return false };
-    !new_hash.is_empty() && new_hash.bytes().all(|b| b == b'0')
+    let Some((old_hash, new_hash)) = hashes.split_once("..") else { return false };
+    !old_hash.is_empty()
+        && old_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && new_hash.len() >= 7
+        && new_hash.bytes().all(|b| b == b'0')
+}
+
+enum BinaryDiffer {
+    Delete,
+    Change(Option<String>),
 }
 
 /// `Binary files <old> and <new> differ` を解釈する。
-/// `None`: バイナリ行でない。`Some(None)`: 削除 (`and /dev/null`)。`Some(Some(path))`: 追加・変更。
-fn parse_binary_differ(line: &str) -> Option<Option<String>> {
+/// `None`: バイナリ行でない。`Some(BinaryDiffer::Delete)`: 削除 (`and /dev/null`)。
+/// `Some(BinaryDiffer::Change(path))`: 追加・変更 (曖昧なら `None` で `<unknown>` に倒す)。
+fn parse_binary_differ(line: &str) -> Option<BinaryDiffer> {
     let rest = line.strip_prefix("Binary files ")?.strip_suffix(" differ")?;
-    // `/dev/null and <new>` を `ends_with(" and /dev/null")` より先に判定する
-    // (ファイル名自体が `x and /dev/null` の追加を誤って削除とみなさないため)
+    // `/dev/null and <new>` を削除判定より先に判定する
     if let Some(new_raw) = rest.strip_prefix("/dev/null and ") {
-        let path = if new_raw.trim() == "/dev/null" {
-            "/dev/null".to_string()
-        } else {
-            strip_ab_prefix(&unquote_git_path(new_raw)).to_string()
-        };
-        return Some(Some(path));
+        if new_raw.trim() == "/dev/null" {
+            return Some(BinaryDiffer::Change(None));
+        }
+        if new_raw.starts_with('"') && !matches!(take_git_token(new_raw), Some((_, ""))) {
+            return Some(BinaryDiffer::Change(None));
+        }
+        let unquoted = unquote_git_path(new_raw);
+        let path = unquoted
+            .strip_prefix("b/")
+            .or_else(|| unquoted.strip_prefix("i/"))
+            .or_else(|| unquoted.strip_prefix("w/"))
+            .unwrap_or(&unquoted);
+        return Some(BinaryDiffer::Change((!path.is_empty()).then(|| path.to_string())));
     }
-    if rest.ends_with(" and /dev/null") {
-        return Some(None);
-    }
+    // `x and /dev/null` の変更を誤って削除とみなさないため、対称一致を `and /dev/null` より先に試す
     for (idx, _) in rest.match_indices(" and ") {
         let left = &rest[..idx];
         let right = &rest[idx + " and ".len()..];
-        if let Some(p) = symmetric_ab_match(left, right) {
-            return Some(Some(p));
+        if let Some(p) = symmetric_git_match(left, right) {
+            return Some(BinaryDiffer::Change(Some(p)));
         }
     }
-    if let Some(idx) = rest.rfind(" and b/").or_else(|| rest.rfind(" and \"b/")) {
-        let right = &rest[idx + " and ".len()..];
-        return Some(Some(strip_ab_prefix(&unquote_git_path(right)).to_string()));
+    if let Some(old_raw) = rest.strip_suffix(" and /dev/null") {
+        if old_raw.starts_with('"') {
+            return Some(if matches!(take_git_token(old_raw), Some((_, ""))) {
+                BinaryDiffer::Delete
+            } else {
+                BinaryDiffer::Change(None)
+            });
+        }
+        let ambiguous = [" and b/", " and \"b/", " and i/", " and \"i/", " and w/", " and \"w/"]
+            .iter()
+            .any(|m| old_raw.contains(m));
+        if !old_raw.is_empty() && !ambiguous {
+            return Some(BinaryDiffer::Delete);
+        }
+        return Some(BinaryDiffer::Change(None));
     }
-    if let Some((_, right)) = rest.rsplit_once(" and ") {
-        return Some(Some(strip_ab_prefix(&unquote_git_path(right)).to_string()));
+    if let Some((a_tok, after)) = take_git_token(rest) {
+        if let Some(right_rest) = after.strip_prefix(" and ") {
+            if let Some((b_tok, "")) = take_git_token(right_rest) {
+                let lu = unquote_git_path(a_tok);
+                let ru = unquote_git_path(b_tok);
+                for (sp, dp) in GIT_PREFIX_PAIRS {
+                    if lu.starts_with(sp) {
+                        if let Some(rp) = ru.strip_prefix(dp) {
+                            if !rp.is_empty() {
+                                return Some(BinaryDiffer::Change(Some(rp.to_string())));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    // ` and ` が無い曖昧な `Binary files ... differ` は fail-close に倒す
-    Some(Some(strip_ab_prefix(&unquote_git_path(rest)).to_string()))
+    // 曖昧な `Binary files ... differ` は path を推測せず `<unknown>` (免除不可) として fail-close に倒す
+    Some(BinaryDiffer::Change(None))
+}
+
+fn is_binary_patch_header(raw: &str) -> Option<bool> {
+    let count = raw.strip_prefix("literal ").or_else(|| raw.strip_prefix("delta "))?;
+    if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(raw == "literal 0")
+}
+
+fn is_base85_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'(' | b')' | b'*' | b'+' | b'-'
+                | b';' | b'<' | b'=' | b'>' | b'?' | b'@' | b'^' | b'_' | b'`'
+                | b'{' | b'|' | b'}' | b'~'
+        )
+}
+
+fn is_binary_patch_data(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b.iter().all(|&c| is_base85_byte(c))
 }
 
 enum Section {
@@ -500,6 +586,7 @@ enum Section {
         rename_to: Option<String>,
         deleted: bool,
         new_file: bool,
+        saw_index: bool,
         null_new_index: bool,
         saw_minus: bool,
     },
@@ -508,11 +595,33 @@ enum Section {
     BinaryPatch {
         path: Option<String>,
         pending_del_check: bool,
+        blocks: u8,
     },
 }
 
-fn resolve_binary_path(b_path: Option<String>, rename_to: Option<String>, parsed: Option<String>) -> Option<String> {
-    rename_to.or(parsed).or(b_path)
+fn agree_opt(cands: &[Option<&str>]) -> Option<String> {
+    let mut acc: Option<&str> = None;
+    for &c in cands {
+        let Some(val) = c else { continue };
+        match acc {
+            None => acc = Some(val),
+            Some(prev) if prev == val => {}
+            Some(_) => return None,
+        }
+    }
+    acc.map(str::to_string)
+}
+
+fn resolve_binary_path(b_path: Option<&str>, rename_to: Option<&str>, target: &BinaryDiffer) -> Option<String> {
+    match target {
+        BinaryDiffer::Delete => agree_opt(&[rename_to, b_path]),
+        BinaryDiffer::Change(Some(p)) => agree_opt(&[rename_to, Some(p.as_str()), b_path]),
+        BinaryDiffer::Change(None) => rename_to.and_then(|r| agree_opt(&[Some(r), b_path])),
+    }
+}
+
+fn resolve_patch_path(b_path: Option<&str>, rename_to: Option<&str>) -> Option<String> {
+    agree_opt(&[rename_to, b_path])
 }
 
 /// unified diff から追加行とバイナリ差分を取り出す。
@@ -533,12 +642,43 @@ fn parse_diff(diff: &str) -> Result<ParsedDiff<'_>, DiffParseError> {
     let bad_diff = |detail: &str| DiffParseError { token: "bad_diff", detail: detail.to_string() };
 
     let flush_pending = |sec: &mut Section, binaries: &mut Vec<BinaryFinding>| {
-        if let Section::BinaryPatch { path, pending_del_check } = sec {
+        if let Section::BinaryPatch { path, pending_del_check, .. } = sec {
             if *pending_del_check {
                 binaries.push(BinaryFinding { file: path.take(), rule: GIT_BINARY_PATCH_RULE });
                 *pending_del_check = false;
             }
         }
+    };
+
+    let enter_binary_differ = |target: BinaryDiffer,
+                               sec: &mut Section,
+                               path: &mut Option<String>,
+                               rem_old: &mut u64,
+                               rem_new: &mut u64,
+                               binaries: &mut Vec<BinaryFinding>| {
+        if let BinaryDiffer::Change(p) = target {
+            binaries.push(BinaryFinding { file: p, rule: BINARY_FILE_RULE });
+        }
+        *sec = Section::AfterBinary;
+        *path = None;
+        *rem_old = 0;
+        *rem_new = 0;
+    };
+
+    let enter_binary_patch = |file: Option<String>,
+                              pending_del_check: bool,
+                              sec: &mut Section,
+                              path: &mut Option<String>,
+                              rem_old: &mut u64,
+                              rem_new: &mut u64,
+                              binaries: &mut Vec<BinaryFinding>| {
+        if !pending_del_check {
+            binaries.push(BinaryFinding { file: file.clone(), rule: GIT_BINARY_PATCH_RULE });
+        }
+        *sec = Section::BinaryPatch { path: file, pending_del_check, blocks: 0 };
+        *path = None;
+        *rem_old = 0;
+        *rem_new = 0;
     };
 
     for raw in diff_lines(diff) {
@@ -569,6 +709,7 @@ fn parse_diff(diff: &str) -> Result<ParsedDiff<'_>, DiffParseError> {
                 rename_to: None,
                 deleted: false,
                 new_file: false,
+                saw_index: false,
                 null_new_index: false,
                 saw_minus: false,
             };
@@ -579,17 +720,28 @@ fn parse_diff(diff: &str) -> Result<ParsedDiff<'_>, DiffParseError> {
         }
 
         match &mut sec {
-            Section::BinaryPatch { path: patch_path, pending_del_check } => {
-                if *pending_del_check {
-                    if raw.is_empty() {
-                        continue;
+            Section::BinaryPatch { path: patch_path, pending_del_check, blocks } => {
+                if raw.is_empty() {
+                    continue;
+                }
+                if let Some(is_literal_zero) = is_binary_patch_header(raw) {
+                    if *blocks >= 2 {
+                        return Err(bad_diff("unexpected binary patch block"));
                     }
-                    if raw == "literal 0" {
+                    *blocks += 1;
+                    if *pending_del_check {
+                        if !is_literal_zero {
+                            binaries.push(BinaryFinding { file: patch_path.take(), rule: GIT_BINARY_PATCH_RULE });
+                        }
                         *pending_del_check = false;
-                    } else {
+                    }
+                } else if is_binary_patch_data(raw) {
+                    if *pending_del_check {
                         binaries.push(BinaryFinding { file: patch_path.take(), rule: GIT_BINARY_PATCH_RULE });
                         *pending_del_check = false;
                     }
+                } else {
+                    return Err(bad_diff("unexpected line in binary patch"));
                 }
             }
             Section::AfterBinary => {
@@ -603,88 +755,72 @@ fn parse_diff(diff: &str) -> Result<ParsedDiff<'_>, DiffParseError> {
                 } else if let Some(rest) = raw.strip_prefix("+++ ") {
                     path = parse_plus_header_target(rest);
                     sec = Section::Body;
-                } else if let Some(new_target) = parse_binary_differ(raw) {
-                    if let Some(p) = new_target {
-                        binaries.push(BinaryFinding { file: Some(p), rule: BINARY_FILE_RULE });
-                    }
-                    sec = Section::AfterBinary;
-                    path = None;
-                    rem_old = 0;
-                    rem_new = 0;
+                } else if let Some(target) = parse_binary_differ(raw) {
+                    enter_binary_differ(target, &mut sec, &mut path, &mut rem_old, &mut rem_new, &mut binaries);
                 } else if raw == "GIT binary patch" {
-                    binaries.push(BinaryFinding { file: None, rule: GIT_BINARY_PATCH_RULE });
-                    sec = Section::BinaryPatch { path: None, pending_del_check: false };
-                    path = None;
-                    rem_old = 0;
-                    rem_new = 0;
+                    enter_binary_patch(None, false, &mut sec, &mut path, &mut rem_old, &mut rem_new, &mut binaries);
                 } else if raw.starts_with("@@") {
                     if let Err(e) = hunk_header(raw) {
                         return Err(bad_hunk(e));
                     }
                     return Err(bad_diff("hunk header before file header"));
-                } else if raw.starts_with('+') {
-                    if let Some(p) = &path {
-                        out.push((p.clone(), lineno, &raw[1..]));
-                    }
-                    lineno = lineno.saturating_add(1);
-                    sec = Section::Body;
                 }
             }
             Section::UnifiedHeader => {
                 if let Some(rest) = raw.strip_prefix("+++ ") {
                     path = parse_plus_header_target(rest);
                     sec = Section::Body;
-                } else if let Some(new_target) = parse_binary_differ(raw) {
-                    if let Some(p) = new_target {
-                        binaries.push(BinaryFinding { file: Some(p), rule: BINARY_FILE_RULE });
-                    }
-                    sec = Section::AfterBinary;
-                    path = None;
-                    rem_old = 0;
-                    rem_new = 0;
+                } else if let Some(target) = parse_binary_differ(raw) {
+                    enter_binary_differ(target, &mut sec, &mut path, &mut rem_old, &mut rem_new, &mut binaries);
                 } else if raw == "GIT binary patch" {
-                    binaries.push(BinaryFinding { file: None, rule: GIT_BINARY_PATCH_RULE });
-                    sec = Section::BinaryPatch { path: None, pending_del_check: false };
-                    path = None;
-                    rem_old = 0;
-                    rem_new = 0;
+                    enter_binary_patch(None, false, &mut sec, &mut path, &mut rem_old, &mut rem_new, &mut binaries);
                 } else if raw.starts_with("@@") {
                     if let Err(e) = hunk_header(raw) {
                         return Err(bad_hunk(e));
                     }
                     return Err(bad_diff("hunk header before +++ header"));
+                } else if raw.starts_with('+') {
+                    return Err(bad_diff("unexpected + line before +++ header"));
                 }
             }
-            Section::DiffHeader { b_path, rename_to, deleted, new_file, null_new_index, saw_minus } => {
+            Section::DiffHeader { b_path, rename_to, deleted, new_file, saw_index, null_new_index, saw_minus } => {
                 if raw.starts_with("deleted file mode ") {
+                    if *new_file || rename_to.is_some() {
+                        return Err(bad_diff("conflicting diff header"));
+                    }
                     *deleted = true;
                 } else if raw.starts_with("new file mode ") {
+                    if *deleted || rename_to.is_some() {
+                        return Err(bad_diff("conflicting diff header"));
+                    }
                     *new_file = true;
                 } else if let Some(r) = raw.strip_prefix("rename to ").or_else(|| raw.strip_prefix("copy to ")) {
-                    *rename_to = Some(unquote_git_path(r));
-                } else if let Some(idx) = raw.strip_prefix("index ") {
-                    if is_null_new_index(idx) {
-                        *null_new_index = true;
+                    let target = unquote_git_path(r);
+                    if *deleted || *new_file || rename_to.as_deref().is_some_and(|prev| prev != target) {
+                        return Err(bad_diff("conflicting diff header"));
                     }
+                    *rename_to = Some(target);
+                } else if let Some(idx) = raw.strip_prefix("index ") {
+                    *saw_index = true;
+                    *null_new_index = is_null_new_index(idx);
                 } else if raw.starts_with("--- ") {
                     *saw_minus = true;
                 } else if let Some(rest) = raw.strip_prefix("+++ ") {
                     let target = parse_plus_header_target(rest);
-                    if target.is_none() && !(*saw_minus || *deleted) {
+                    if target.is_none() && (*new_file || !(*saw_minus || *deleted)) {
                         return Err(bad_diff("unexpected /dev/null header without --- or deleted mode"));
                     }
                     path = target;
                     sec = Section::Body;
-                } else if let Some(new_target) = parse_binary_differ(raw) {
+                } else if let Some(target) = parse_binary_differ(raw) {
                     let b = b_path.take();
                     let r = rename_to.take();
-                    match new_target {
-                        None if *new_file => {
-                            binaries.push(BinaryFinding { file: resolve_binary_path(b, r, None), rule: BINARY_FILE_RULE });
-                        }
-                        None => {}
-                        Some(p) => {
-                            binaries.push(BinaryFinding { file: resolve_binary_path(b, r, Some(p)), rule: BINARY_FILE_RULE });
+                    let allow_delete = *deleted && !*new_file && r.is_none() && (!*saw_index || *null_new_index);
+                    match target {
+                        BinaryDiffer::Delete if allow_delete => {}
+                        _ => {
+                            let file = resolve_binary_path(b.as_deref(), r.as_deref(), &target);
+                            binaries.push(BinaryFinding { file, rule: BINARY_FILE_RULE });
                         }
                     }
                     sec = Section::AfterBinary;
@@ -692,41 +828,27 @@ fn parse_diff(diff: &str) -> Result<ParsedDiff<'_>, DiffParseError> {
                     rem_old = 0;
                     rem_new = 0;
                 } else if raw == "GIT binary patch" {
-                    let p = rename_to.take().or_else(|| b_path.take());
-                    let del_check = *deleted && *null_new_index && !*new_file;
-                    if del_check {
-                        sec = Section::BinaryPatch { path: p, pending_del_check: true };
-                    } else {
-                        binaries.push(BinaryFinding { file: p.clone(), rule: GIT_BINARY_PATCH_RULE });
-                        sec = Section::BinaryPatch { path: p, pending_del_check: false };
-                    }
-                    path = None;
-                    rem_old = 0;
-                    rem_new = 0;
+                    let b = b_path.take();
+                    let r = rename_to.take();
+                    let p = resolve_patch_path(b.as_deref(), r.as_deref());
+                    let del_check = *deleted && *null_new_index && !*new_file && r.is_none();
+                    enter_binary_patch(p, del_check, &mut sec, &mut path, &mut rem_old, &mut rem_new, &mut binaries);
                 } else if raw.starts_with("@@") {
                     if let Err(e) = hunk_header(raw) {
                         return Err(bad_hunk(e));
                     }
                     return Err(bad_diff("hunk header before +++ header"));
+                } else if raw.starts_with('+') {
+                    return Err(bad_diff("unexpected + line before +++ header"));
                 }
             }
             Section::Body => {
                 if raw.starts_with("@@") {
                     (lineno, rem_old, rem_new) = hunk_header(raw).map_err(bad_hunk)?;
-                } else if let Some(new_target) = parse_binary_differ(raw) {
-                    if let Some(p) = new_target {
-                        binaries.push(BinaryFinding { file: Some(p), rule: BINARY_FILE_RULE });
-                    }
-                    sec = Section::AfterBinary;
-                    path = None;
-                    rem_old = 0;
-                    rem_new = 0;
+                } else if let Some(target) = parse_binary_differ(raw) {
+                    enter_binary_differ(target, &mut sec, &mut path, &mut rem_old, &mut rem_new, &mut binaries);
                 } else if raw == "GIT binary patch" {
-                    binaries.push(BinaryFinding { file: None, rule: GIT_BINARY_PATCH_RULE });
-                    sec = Section::BinaryPatch { path: None, pending_del_check: false };
-                    path = None;
-                    rem_old = 0;
-                    rem_new = 0;
+                    enter_binary_patch(None, false, &mut sec, &mut path, &mut rem_old, &mut rem_new, &mut binaries);
                 } else if raw.starts_with("+++ ") {
                     // Body 内では `+++ ` を file header にしない (SS-5)。
                     // path が有効なら追加行として走査し、path が None なら黙って捨てず fail-close にする
