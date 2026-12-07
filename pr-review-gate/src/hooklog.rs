@@ -106,8 +106,7 @@ fn write_event(
         .create(true)
         .append(true)
         .open(&config.file)?;
-    f.write_all(line.as_bytes())?;
-    f.write_all(b"\n")
+    f.write_all(format!("{line}\n").as_bytes())
 }
 
 fn rotate_if_needed(config: &LogConfig) {

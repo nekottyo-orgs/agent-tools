@@ -11,15 +11,16 @@ pub mod hooklog;
 pub mod messages;
 
 use std::env;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::Duration;
 
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 
-use canonical::canonical_ready_merge;
+use canonical::{canonical_ready_merge, Action, Method};
 use cmdpos::{cmdpos_line, Mode};
 use conditions::{
     check_classification, classify_checks, count_pending_items, extract_flag_values_all,
@@ -28,8 +29,10 @@ use conditions::{
 use gh::{CommandGh, GhRunner};
 use hooklog::{EventLog, FileLog, LogConfig};
 use messages::{
-    conditions_unmet, self_review_missing, API_MERGE, GRAPHQL_MERGE, NO_DRAFT, NO_DRAFT_MCP,
-    REVIEWER_AT_CREATE, SELF_REVIEW_NONCANONICAL,
+    coderabbit_pending, conditions_unmet, deploy_body_create_deny, deploy_body_draft_context,
+    deploy_body_missing, merge_auto, self_review_missing, API_MERGE, CODERABBIT_READ_TIMEOUT,
+    CODERABBIT_STATE_OUTDATED, GRAPHQL_MERGE, NO_DRAFT, NO_DRAFT_MCP, REVIEWER_AT_CREATE,
+    SELF_REVIEW_NONCANONICAL,
 };
 
 const GH_PREFIX: &str = r"(^|[^[:alnum:]_.-])gh([[:space:]]+-[^[:space:]]+([[:space:]]+[^-][^[:space:]]*)?)*[[:space:]]+";
@@ -40,6 +43,13 @@ pub struct Env {
     pub kanban_root: PathBuf,
     pub reviews_root: PathBuf,
     pub log: LogConfig,
+    /// deploy 後確認の本文チェック対象 repo。空ならチェックしない。
+    /// 実リポジトリ名を公開コードに置かないため、値は環境変数で渡す。
+    pub deploy_repo: String,
+    /// CodeRabbit の状態を読むスクリプト。空なら照合しない。
+    pub coderabbit_state_bin: String,
+    /// 状態取得の契約不一致 (timeout / rc 2) を deny する owner。
+    pub coderabbit_strict_owners: Vec<String>,
 }
 
 impl Env {
@@ -54,12 +64,26 @@ impl Env {
             .unwrap_or_else(|| format!("{home}/.agents/kanban"));
         let reviews_root = get("PR_REVIEW_REQUEST_GATE_REVIEWS_ROOT")
             .unwrap_or_else(|| format!("{home}/.agents/skills/review-repo/repos"));
+        let deploy_repo = get("PR_REVIEW_REQUEST_GATE_DEPLOY_REPO").unwrap_or_default();
+        let coderabbit_state_bin = get("CODERABBIT_STATE_BIN")
+            .unwrap_or_else(|| format!("{home}/.agents/scripts/coderabbit-state.sh"));
+        let coderabbit_strict_owners = get("PR_REVIEW_REQUEST_GATE_CODERABBIT_STRICT_OWNERS")
+            .map(|v| {
+                v.split([',', ' ', '|'])
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             gh_program,
             gh_timeout: Duration::from_secs(timeout),
             kanban_root: PathBuf::from(kanban_root),
             reviews_root: PathBuf::from(reviews_root),
             log: LogConfig::from_env(),
+            deploy_repo,
+            coderabbit_state_bin,
+            coderabbit_strict_owners,
         }
     }
 }
@@ -104,6 +128,11 @@ impl<'a> Gate<'a> {
         self.log.log("allow", token, session);
     }
 
+    fn allow_context(&self, session: &str, token: &str, context: &str) -> Option<String> {
+        self.log.log("allow", token, session);
+        Some(format!("{CONTEXT_MARKER}{}", context_json(context)))
+    }
+
     fn handle_bash(&self, ti: &Value, session: &str) -> Option<String> {
         let cmd = jq_empty(ti.get("command"));
         if cmd.is_empty() {
@@ -124,8 +153,23 @@ impl<'a> Gate<'a> {
                     )
                 }
             };
+            if canon.auto {
+                return self.deny(
+                    session,
+                    merge_auto(&canon.repo, &canon.number),
+                    "merge_auto",
+                );
+            }
             if !canon.undo {
-                return self.gate_self_review(&canon.number, &canon.repo, session);
+                return self.gate_self_review(
+                    &canon.number,
+                    &canon.repo,
+                    canon.pinned.as_deref(),
+                    canon.action,
+                    canon.method,
+                    None,
+                    session,
+                );
             }
             return None;
         }
@@ -145,7 +189,6 @@ impl<'a> Gate<'a> {
             if merge_path.is_match(&cmd) && method_put.is_match(&cmd) {
                 return self.deny(session, API_MERGE.to_string(), "api_merge");
             }
-            return None;
         }
 
         let create_pat = format!(r"{GH_PREFIX}pr[[:space:]]+create([[:space:]]|$)");
@@ -156,9 +199,9 @@ impl<'a> Gate<'a> {
             return None;
         }
 
-        if cmd.contains("REVIEW_REQUEST_OK=1") {
+        let sentinel = cmd.contains("REVIEW_REQUEST_OK=1");
+        if sentinel {
             self.log.log("bypass", "skip_sentinel", session);
-            return None;
         }
 
         let repo_opt = extract_flag_values_all(&cmd, "--repo")
@@ -167,7 +210,39 @@ impl<'a> Gate<'a> {
             .unwrap_or_default();
 
         if is_create {
-            if !static_regex(r"(?m)(^|[[:space:]])(--draft|-d)([[:space:]]|=|$)").is_match(&cmd) {
+            let draft_flag = has_draft_flag(&cmd);
+            let deploy_draft = is_draft_command(&cmd);
+            let body = extract_flag_values_all(&cmd, "--body")
+                .into_iter()
+                .chain(extract_flag_values_all(&cmd, "-b"))
+                .next()
+                .unwrap_or_default();
+            let deploy_explicit = extract_flag_values_all(&cmd, "--repo")
+                .into_iter()
+                .chain(extract_flag_values_all(&cmd, "-R"))
+                .next()
+                .unwrap_or_default();
+            let deploy_repo = self.create_deploy_repo(&cmd, &deploy_explicit);
+            let deploy_missing = deploy_repo
+                .as_deref()
+                .map(|repo| {
+                    !self.env.deploy_repo.is_empty()
+                        && repo.eq_ignore_ascii_case(&self.env.deploy_repo)
+                        && deploy_body_is_missing(&body)
+                })
+                .unwrap_or(false);
+            let mut context = None;
+            if deploy_missing {
+                if !deploy_draft {
+                    return self.deny(session, deploy_body_create_deny(), "deploy_body_missing");
+                }
+                context = Some(deploy_body_draft_context());
+            }
+            if sentinel {
+                return context
+                    .map(|context| format!("{CONTEXT_MARKER}{}", context_json(&context)));
+            }
+            if !draft_flag {
                 return self.deny(session, NO_DRAFT.to_string(), "no_draft");
             }
             let mut reviewers = extract_flag_values_all(&cmd, "--reviewer");
@@ -180,6 +255,9 @@ impl<'a> Gate<'a> {
                     REVIEWER_AT_CREATE.to_string(),
                     "reviewer_at_create",
                 );
+            }
+            if let Some(context) = context {
+                return self.allow_context(session, "deploy_body_draft", &context);
             }
             self.allow(session, "ok");
             return None;
@@ -199,6 +277,45 @@ impl<'a> Gate<'a> {
         None
     }
 
+    fn create_deploy_repo(&self, cmd: &str, explicit: &str) -> Option<String> {
+        let gh_pos = cmd.find("gh pr create")?;
+        let prefix = &cmd[..gh_pos];
+        if static_regex(r"^[[:space:]]*(?:[A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(timeout|sudo|nice)\b")
+            .is_match(prefix)
+        {
+            return None;
+        }
+        if let Some(c) = static_regex(r"(?:^|[[:space:]])GH_HOST=([^[:space:]]+)").captures(prefix)
+        {
+            if c.get(1).map(|m| m.as_str()) != Some("github.com") {
+                return None;
+            }
+        }
+        if let Some(c) = static_regex(r"(?:^|[[:space:]])GH_REPO=([^[:space:]]+)").captures(prefix)
+        {
+            let value = c.get(1).map(|m| m.as_str()).unwrap_or("");
+            if value.contains('$') {
+                return None;
+            }
+            return Some(strip_github_prefix(value));
+        }
+        if !explicit.is_empty() {
+            return Some(strip_github_prefix(explicit));
+        }
+        let out = self.gh.run(&[
+            "repo".to_string(),
+            "view".to_string(),
+            "--json".to_string(),
+            "url".to_string(),
+            "--jq".to_string(),
+            ".url".to_string(),
+        ])?;
+        let url = out.trim();
+        url.strip_prefix("https://github.com/")
+            .map(str::to_string)
+            .or_else(|| url.strip_prefix("http://github.com/").map(str::to_string))
+    }
+
     fn handle_create_mcp(&self, ti: &Value, session: &str) -> Option<String> {
         let draft = jq_empty(ti.get("draft"));
         if draft != "true" {
@@ -211,14 +328,31 @@ impl<'a> Gate<'a> {
     fn handle_merge_mcp(&self, ti: &Value, session: &str) -> Option<String> {
         let pr = jq_empty(ti.get("pullNumber"));
         let repo = format!("{}/{}", jq_empty(ti.get("owner")), jq_empty(ti.get("repo")));
-        self.gate_self_review(&pr, &repo, session)
+        self.gate_self_review(
+            &pr,
+            &repo,
+            None,
+            Action::Merge,
+            Method::Default,
+            None,
+            session,
+        )
     }
 
     fn handle_update_mcp(&self, ti: &Value, session: &str) -> Option<String> {
         if matches!(ti.get("draft"), Some(Value::Bool(false))) {
             let pr = jq_empty(ti.get("pullNumber"));
             let repo = format!("{}/{}", jq_empty(ti.get("owner")), jq_empty(ti.get("repo")));
-            if let Some(deny) = self.gate_self_review(&pr, &repo, session) {
+            let body = ti.get("body").and_then(Value::as_str);
+            if let Some(deny) = self.gate_self_review(
+                &pr,
+                &repo,
+                None,
+                Action::Ready,
+                Method::Default,
+                body,
+                session,
+            ) {
                 return Some(deny);
             }
         }
@@ -255,7 +389,17 @@ impl<'a> Gate<'a> {
         self.deny(session, conditions_unmet(pr, &listed), "conditions_unmet")
     }
 
-    fn gate_self_review(&self, sel: &str, repo: &str, session: &str) -> Option<String> {
+    #[allow(clippy::too_many_arguments)]
+    fn gate_self_review(
+        &self,
+        sel: &str,
+        repo: &str,
+        pinned: Option<&str>,
+        action: Action,
+        method: Method,
+        body_override: Option<&str>,
+        session: &str,
+    ) -> Option<String> {
         let mut args: Vec<String> = vec!["pr".into(), "view".into()];
         if !sel.is_empty() {
             args.push(sel.to_string());
@@ -265,24 +409,88 @@ impl<'a> Gate<'a> {
             args.push(repo.to_string());
         }
         args.push("--json".into());
-        args.push("url,author,headRefOid".into());
+        args.push("url,author,headRefOid,body".into());
 
-        let pr_json = self.gh.run(&args)?;
-        let pr: Value = serde_json::from_str(&pr_json).ok()?;
+        let pr = match self
+            .gh
+            .run(&args)
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(Value::is_object)
+        {
+            Some(pr) => pr,
+            None => {
+                if pinned.is_some() {
+                    return self.deny(
+                        session,
+                        "固定 SHA の照合に必要な PR の情報を取得できない。".to_string(),
+                        "self_review_pinned_unavailable",
+                    );
+                }
+                return None;
+            }
+        };
+
+        let head = jq_empty(pr.get("headRefOid"));
+        if let Some(pinned) = pinned {
+            if head != pinned {
+                return self.deny(
+                    session,
+                    "指定した固定 SHA が PR の現 head と一致しない。".to_string(),
+                    "self_review_pinned_mismatch",
+                );
+            }
+        }
+
+        let url = jq_empty(pr.get("url"));
+        if action == Action::Ready {
+            if let Some(target) = deploy_url_repo(&url) {
+                if !self.env.deploy_repo.is_empty()
+                    && target.eq_ignore_ascii_case(&self.env.deploy_repo)
+                {
+                    let body = body_override
+                        .map(str::to_string)
+                        .or_else(|| pr.get("body").and_then(Value::as_str).map(str::to_string))
+                        .unwrap_or_default();
+                    if deploy_body_is_missing(&body) {
+                        return self.deny(session, deploy_body_missing(), "deploy_body_missing");
+                    }
+                }
+            }
+        }
 
         let me = self
             .gh
             .run(&["api".into(), "user".into(), "--jq".into(), ".login".into()])?;
         let me = me.trim_end_matches('\n');
         let author = jq_empty(pr.get("author").and_then(|a| a.get("login")));
-        if me.is_empty() || me != author {
+        if me.is_empty() || author.is_empty() {
+            if pinned.is_some() {
+                return self.deny(
+                    session,
+                    "固定 SHA を指定した PR の作者を照合できない。".to_string(),
+                    "self_review_pinned_unavailable",
+                );
+            }
+            return None;
+        }
+        if me != author {
             return None;
         }
 
-        let head = jq_empty(pr.get("headRefOid"));
-        let url = jq_empty(pr.get("url"));
         let url_re = static_regex(r"github\.com/[^/]+/([^/]+)/pull/([0-9]+)");
-        let caps = url_re.captures(&url)?;
+        let caps = match url_re.captures(&url) {
+            Some(c) => c,
+            None => {
+                if pinned.is_some() {
+                    return self.deny(
+                        session,
+                        "固定 SHA の照合に必要な PR の URL を取得できない。".to_string(),
+                        "self_review_pinned_unavailable",
+                    );
+                }
+                return None;
+            }
+        };
         let name = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         let number = caps.get(2).map(|m| m.as_str()).unwrap_or("");
         let note = self.review_note(name, number);
@@ -290,6 +498,13 @@ impl<'a> Gate<'a> {
         if !head.is_empty() && note.is_file() {
             if let Ok(text) = std::fs::read_to_string(&note) {
                 if note_has_head_sha(&text, &head) {
+                    if action == Action::Merge {
+                        if let Some((detail, token)) =
+                            self.coderabbit_merge_gate(number, method, pinned, &head, &url)
+                        {
+                            return self.deny(session, detail, token);
+                        }
+                    }
                     self.allow(session, "self_review_ok");
                     return None;
                 }
@@ -308,6 +523,74 @@ impl<'a> Gate<'a> {
             self_review_missing(number, &head7, &note_str),
             "self_review_missing",
         )
+    }
+
+    /// shell の coderabbit-state 照合 (421-478) の移植。state bin が無ければ照合しない。
+    fn coderabbit_merge_gate(
+        &self,
+        number: &str,
+        method: Method,
+        pinned: Option<&str>,
+        head: &str,
+        url: &str,
+    ) -> Option<(String, &'static str)> {
+        let bin = &self.env.coderabbit_state_bin;
+        if bin.is_empty() || !is_executable(bin) {
+            return None;
+        }
+        let repo_full = url_owner_repo(url)?;
+        let args = vec![
+            "--merge-gate-json".to_string(),
+            repo_full.clone(),
+            number.to_string(),
+        ];
+        let (rc, out) = run_status_with_timeout(bin, &args, self.env.gh_timeout);
+        let owner = repo_full.split('/').next().unwrap_or("");
+        if rc == 124 && self.env.coderabbit_strict_owners.iter().any(|o| o == owner) {
+            return Some((
+                CODERABBIT_READ_TIMEOUT.to_string(),
+                "coderabbit_read_timeout",
+            ));
+        }
+        if rc == 12 || (rc == 2 && self.env.coderabbit_strict_owners.iter().any(|o| o == owner)) {
+            return Some((
+                CODERABBIT_STATE_OUTDATED.to_string(),
+                "coderabbit_state_outdated",
+            ));
+        }
+        if rc == 10 || rc == 11 {
+            let message = coderabbit_message(&out);
+            if rc == 11 && coderabbit_is_body_only(&out, &repo_full, number) {
+                if pinned.is_none() {
+                    return Some((
+                        format!(
+                            "CodeRabbit の本文指摘を pool:nits で管理する merge は、--match-head-commit {head} を指定する。"
+                        ),
+                        "coderabbit_pool_unpinned",
+                    ));
+                }
+                let method_note = if method == Method::Squash {
+                    ""
+                } else {
+                    "\n\nsquash 以外の merge では、commit message に指摘ごとの CodeRabbit finding 行が必要になる。"
+                };
+                // pool:nits issue と PR 本文の照合は外部の gh / jq ライブラリに依存する。
+                // 証跡を確認できないまま通さず、fail-closed にする。
+                return Some((
+                    format!(
+                        "CodeRabbit の本文指摘の pool:nits 証跡を照合できない。\n\n{message}{method_note}\n\nPR 本文の CodeRabbit pool / CodeRabbit review 行と、open の pool:nits issue にある元 PR URL、同じ照合行、指摘ごとの CodeRabbit finding 行を確認する。"
+                    ),
+                    "coderabbit_pool_missing",
+                ));
+            }
+            let token = if rc == 10 {
+                "coderabbit_pending"
+            } else {
+                "coderabbit_findings"
+            };
+            return Some((coderabbit_pending(&message), token));
+        }
+        None
     }
 
     fn review_note(&self, name: &str, number: &str) -> PathBuf {
@@ -447,6 +730,158 @@ fn static_regex_ci(pattern: &str) -> Regex {
         .expect("static regex")
 }
 
+fn has_draft_flag(cmd: &str) -> bool {
+    static_regex(r"(?m)(^|[[:space:]])(--draft|-d)([[:space:]]|=|$)").is_match(cmd)
+}
+
+fn is_draft_command(cmd: &str) -> bool {
+    if static_regex(r"(?m)(^|[[:space:]])(--draft|-d)(=|[[:space:]]+)false([[:space:]]|$)")
+        .is_match(cmd)
+    {
+        return false;
+    }
+    has_draft_flag(cmd)
+}
+
+fn strip_github_prefix(repo: &str) -> String {
+    repo.strip_prefix("https://github.com/")
+        .or_else(|| repo.strip_prefix("http://github.com/"))
+        .or_else(|| repo.strip_prefix("github.com/"))
+        .unwrap_or(repo)
+        .to_string()
+}
+
+fn deploy_url_repo(url: &str) -> Option<String> {
+    static_regex(r"^https://github\.com/([^/]+/[^/]+)/pull/[0-9]+$")
+        .captures(url)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
+fn url_owner_repo(url: &str) -> Option<String> {
+    static_regex(r"github\.com/([^/]+/[^/]+)/pull/[0-9]+")
+        .captures(url)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
+fn is_executable(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        std::path::Path::new(path).is_file()
+    }
+}
+
+/// `timeout` と同じ上限で外部コマンドを実行し、終了コードと stdout を返す。
+/// timeout が無い環境では直接実行する (shell の `command -v timeout` と同じ分岐)。
+fn run_status_with_timeout(program: &str, args: &[String], timeout: Duration) -> (i32, String) {
+    let secs = timeout.as_secs().max(1).to_string();
+    let mut cmd = Command::new("timeout");
+    cmd.arg(secs).arg(program).args(args);
+    let output = match cmd.output() {
+        Ok(output) => output,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let mut direct = Command::new(program);
+            direct.args(args);
+            match direct.output() {
+                Ok(output) => output,
+                Err(_) => return (-1, String::new()),
+            }
+        }
+        Err(_) => return (-1, String::new()),
+    };
+    let rc = output.status.code().unwrap_or(-1);
+    let out = String::from_utf8_lossy(&output.stdout)
+        .trim_end_matches(['\n', '\r'])
+        .to_string();
+    (rc, out)
+}
+
+fn coderabbit_message(out: &str) -> String {
+    let parsed: Option<Value> = serde_json::from_str(out).ok();
+    let Some(v) = parsed else {
+        return out.to_string();
+    };
+    let state = v.get("state").and_then(Value::as_str);
+    let reason = v.get("reason").and_then(Value::as_str);
+    let next = v.get("next").and_then(Value::as_str);
+    let (Some(state), Some(reason), Some(next)) = (state, reason, next) else {
+        return out.to_string();
+    };
+    let mut message = format!("判定: {state}\n詳細: {reason}\n次アクション: {next}");
+    if let Some(receipt) = v.get("pool_receipt").and_then(Value::as_str) {
+        if !receipt.is_empty() {
+            message.push('\n');
+            message.push_str(receipt);
+        }
+    }
+    message
+}
+
+fn coderabbit_is_body_only(out: &str, repo: &str, number: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(out) else {
+        return false;
+    };
+    v.get("state").and_then(Value::as_str) == Some("body-only")
+        && v.get("repo").and_then(Value::as_str) == Some(repo)
+        && v.get("pr").map(|pr| match pr {
+            Value::String(s) => s == number,
+            Value::Number(n) => n.to_string() == number,
+            _ => false,
+        }) == Some(true)
+}
+
+/// deploy 後確認の本文が欠けていれば true。
+/// shell の check-deploy-pr-body.py と同じ見出し・節の必須条件を見る。
+fn deploy_body_is_missing(body: &str) -> bool {
+    let without_comments = static_regex(r"(?s)<!--.*?-->")
+        .replace_all(body, "")
+        .to_string();
+    let mut lines: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+    for line in without_comments.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            lines.push(line);
+        }
+    }
+
+    let Some(start) = lines.iter().position(|l| l.trim() == "## deploy 後の確認") else {
+        return true;
+    };
+    let rest = &lines[start + 1..];
+    let end = rest
+        .iter()
+        .position(|l| l.trim_start().starts_with("## "))
+        .unwrap_or(rest.len());
+    let section = &rest[..end];
+
+    for heading in ["### 事前確認", "### 変更後の確認", "### 変更前の確認"] {
+        let Some(idx) = section.iter().position(|l| l.trim() == heading) else {
+            return true;
+        };
+        let after = &section[idx + 1..];
+        let next = after
+            .iter()
+            .position(|l| l.trim_start().starts_with("### "))
+            .unwrap_or(after.len());
+        if after[..next].iter().all(|l| l.trim().is_empty()) {
+            return true;
+        }
+    }
+    false
+}
+
 fn jq_empty(value: Option<&Value>) -> String {
     match value {
         Some(Value::String(s)) => s.clone(),
@@ -575,6 +1010,34 @@ pub fn deny_json(reason: &str) -> String {
     .unwrap_or_default()
 }
 
+#[derive(Serialize)]
+struct ContextEnvelope<'a> {
+    #[serde(rename = "hookSpecificOutput")]
+    hook_specific_output: ContextOutput<'a>,
+}
+
+#[derive(Serialize)]
+struct ContextOutput<'a> {
+    #[serde(rename = "hookEventName")]
+    hook_event_name: &'a str,
+    #[serde(rename = "additionalContext")]
+    additional_context: &'a str,
+}
+
+/// allow と一緒に出す additionalContext。deny と区別する内部 marker を付ける。
+const CONTEXT_MARKER: &str = "\u{1}CTX\u{1}";
+
+/// shell の emit_deploy_context と同じ形の additionalContext。
+pub fn context_json(context: &str) -> String {
+    serde_json::to_string(&ContextEnvelope {
+        hook_specific_output: ContextOutput {
+            hook_event_name: messages::EVENT,
+            additional_context: context,
+        },
+    })
+    .unwrap_or_default()
+}
+
 /// バイナリの本体。panic は呼び出し側 (main) が握り潰す。
 pub fn run_binary<R: Read, W: std::io::Write>(mut input: R, mut out: W) {
     let mut bytes = Vec::new();
@@ -602,7 +1065,11 @@ pub fn run_binary<R: Read, W: std::io::Write>(mut input: R, mut out: W) {
         log: &log,
     };
     if let Some(reason) = gate.handle(&raw) {
-        let _ = writeln!(out, "{}", deny_json(&reason));
+        if let Some(context) = reason.strip_prefix(CONTEXT_MARKER) {
+            let _ = writeln!(out, "{context}");
+        } else {
+            let _ = writeln!(out, "{}", deny_json(&reason));
+        }
         let _ = out.flush();
     }
 }
@@ -640,6 +1107,9 @@ mod tests {
                 keep_lines: 100,
                 stats_file: dir.join("stats.jsonl"),
             },
+            deploy_repo: String::new(),
+            coderabbit_state_bin: String::new(),
+            coderabbit_strict_owners: Vec::new(),
         };
         TestEnv { _dir: dir, env }
     }
@@ -861,6 +1331,262 @@ mod tests {
                 &t.env,
                 &gh,
                 &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"}),),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn auto_merge_is_denied_even_with_disable_auto() {
+        let t = test_env();
+        let gh = FnGh(|_: &[String]| None);
+        for command in [
+            "gh pr merge 1 -R o/r --auto",
+            "gh pr merge 1 -R o/r --squash --auto",
+            "gh pr merge 1 -R o/r --auto --disable-auto",
+        ] {
+            let got = run(&t.env, &gh, &input("Bash", json!({"command": command})));
+            assert!(got.unwrap().contains("--auto"), "{command}");
+        }
+    }
+
+    #[test]
+    fn conflicting_or_duplicate_merge_method_is_denied_before_gh() {
+        let t = test_env();
+        let gh = FnGh(|_: &[String]| None);
+        for command in [
+            "gh pr merge 1 -R o/r --squash --merge",
+            "gh pr merge 1 -R o/r --squash --squash",
+        ] {
+            let got = run(&t.env, &gh, &input("Bash", json!({"command": command})));
+            assert!(got.unwrap().contains("単独のコマンド"), "{command}");
+        }
+    }
+
+    fn self_review_gh(
+        head: &'static str,
+        url: &'static str,
+    ) -> impl Fn(&[String]) -> Option<String> {
+        move |args: &[String]| {
+            if args.first().map(String::as_str) == Some("pr") {
+                Some(
+                    json!({
+                        "url": url,
+                        "author": {"login": "me"},
+                        "headRefOid": head,
+                        "body": ""
+                    })
+                    .to_string(),
+                )
+            } else {
+                Some("me\n".to_string())
+            }
+        }
+    }
+
+    fn write_review_note(t: &TestEnv, name: &str, number: &str, sha: &str) {
+        std::fs::create_dir_all(t.env.reviews_root.join(name).join("reviews")).unwrap();
+        std::fs::write(
+            t.env
+                .reviews_root
+                .join(name)
+                .join("reviews")
+                .join(format!("pr-{number}.md")),
+            format!("---\nhead_sha: {sha}\n---\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ready_denies_missing_deploy_body_for_target_repo() {
+        let mut t = test_env();
+        t.env.deploy_repo = "acme/widget".to_string();
+        let gh = FnGh(self_review_gh(
+            "abcdef123456",
+            "https://github.com/acme/widget/pull/1",
+        ));
+        let got = run(
+            &t.env,
+            &gh,
+            &input("Bash", json!({"command": "gh pr ready 1 -R acme/widget"})),
+        );
+        let got = got.unwrap();
+        assert!(got.contains("deploy 後の確認"), "{got}");
+        assert!(got.contains("draft のまま"), "{got}");
+    }
+
+    #[test]
+    fn ready_allows_complete_deploy_body_for_target_repo() {
+        let mut t = test_env();
+        t.env.deploy_repo = "acme/widget".to_string();
+        write_review_note(&t, "widget", "1", "abcdef123456");
+        let gh = FnGh(move |args: &[String]| {
+            if args.first().map(String::as_str) == Some("pr") {
+                Some(
+                    json!({
+                        "url": "https://github.com/acme/widget/pull/1",
+                        "author": {"login": "me"},
+                        "headRefOid": "abcdef123456",
+                        "body": "## deploy 後の確認\n\n### 事前確認\n- 結果: OK\n\n### 変更後の確認\n- p95: 100ms\n\n### 変更前の確認\n- p95: 120ms\n"
+                    })
+                    .to_string(),
+                )
+            } else {
+                Some("me\n".to_string())
+            }
+        });
+        assert_eq!(
+            run(
+                &t.env,
+                &gh,
+                &input("Bash", json!({"command": "gh pr ready 1 -R acme/widget"})),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn ready_does_not_check_deploy_body_for_other_repos() {
+        let mut t = test_env();
+        t.env.deploy_repo = "acme/widget".to_string();
+        write_review_note(&t, "repo", "1", "abcdef123456");
+        let gh = FnGh(self_review_gh(
+            "abcdef123456",
+            "https://github.com/other/repo/pull/1",
+        ));
+        assert_eq!(
+            run(
+                &t.env,
+                &gh,
+                &input("Bash", json!({"command": "gh pr ready 1 -R other/repo"})),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn match_head_commit_allows_matching_head() {
+        let t = test_env();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        write_review_note(&t, "r", "1", sha);
+        let gh = FnGh(self_review_gh(sha, "https://github.com/o/r/pull/1"));
+        assert_eq!(
+            run(
+                &t.env,
+                &gh,
+                &input(
+                    "Bash",
+                    json!({"command": format!("gh pr merge 1 -R o/r --squash --match-head-commit {sha}")}),
+                ),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn match_head_commit_mismatch_is_denied() {
+        let t = test_env();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let gh = FnGh(self_review_gh(
+            "ffffffffffffffffffffffffffffffffffffffff",
+            "https://github.com/o/r/pull/1",
+        ));
+        let got = run(
+            &t.env,
+            &gh,
+            &input(
+                "Bash",
+                json!({"command": format!("gh pr merge 1 -R o/r --squash --match-head-commit {sha}")}),
+            ),
+        );
+        assert!(got.unwrap().contains("固定 SHA"));
+    }
+
+    #[test]
+    fn match_head_commit_unavailable_is_denied() {
+        let t = test_env();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let gh = FnGh(|_: &[String]| None);
+        let got = run(
+            &t.env,
+            &gh,
+            &input(
+                "Bash",
+                json!({"command": format!("gh pr merge 1 -R o/r --squash --match-head-commit {sha}")}),
+            ),
+        );
+        assert!(got.unwrap().contains("固定 SHA"));
+    }
+
+    #[test]
+    fn coderabbit_pending_denies_merge() {
+        let mut t = test_env();
+        write_review_note(&t, "r", "1", "abcdef123456");
+        let script = t._dir.join("cr-state.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s' '{\"state\":\"pending\",\"reason\":\"review running\",\"next\":\"wait\"}'\nexit 10\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        t.env.coderabbit_state_bin = script.display().to_string();
+        let gh = FnGh(self_review_gh(
+            "abcdef123456",
+            "https://github.com/o/r/pull/1",
+        ));
+        let got = run(
+            &t.env,
+            &gh,
+            &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"})),
+        );
+        let got = got.unwrap();
+        assert!(got.contains("review running"), "{got}");
+    }
+
+    #[test]
+    fn coderabbit_timeout_denies_for_strict_owner() {
+        let mut t = test_env();
+        write_review_note(&t, "r", "1", "abcdef123456");
+        let script = t._dir.join("cr-timeout.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 3\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        t.env.coderabbit_state_bin = script.display().to_string();
+        t.env.gh_timeout = Duration::from_millis(100);
+        t.env.coderabbit_strict_owners = vec!["o".to_string()];
+        let gh = FnGh(self_review_gh(
+            "abcdef123456",
+            "https://github.com/o/r/pull/1",
+        ));
+        let got = run(
+            &t.env,
+            &gh,
+            &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"})),
+        );
+        assert!(got.unwrap().contains("時間制限"));
+    }
+
+    #[test]
+    fn coderabbit_check_is_skipped_without_state_bin() {
+        let mut t = test_env();
+        write_review_note(&t, "r", "1", "abcdef123456");
+        t.env.coderabbit_state_bin = "/nonexistent/coderabbit-state".to_string();
+        let gh = FnGh(self_review_gh(
+            "abcdef123456",
+            "https://github.com/o/r/pull/1",
+        ));
+        assert_eq!(
+            run(
+                &t.env,
+                &gh,
+                &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"})),
             ),
             None
         );

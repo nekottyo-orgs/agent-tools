@@ -75,6 +75,52 @@ draft PR の時点では CI も Copilot レビューも存在しないため、�
   - ユーザーが明示的に許可した場合に限り、コマンド先頭に REVIEW_REQUEST_OK=1 を付けて再実行してよい。
   - 決定の経緯: adr/093-pr-review-request-gate.md";
 
+pub fn merge_auto(repo: &str, number: &str) -> String {
+    format!(
+        "gh pr merge --auto は使えない (repo / CodeRabbit の状態を問わず一律 deny)。
+
+理由: --auto は登録時にしか CodeRabbit の状態を見ない。GitHub が merge する時点では再確認されず、ADR-369 の検査が無効化される。
+
+正規の手順:
+  1. bash ~/.agents/scripts/coderabbit-state.sh --wait {repo} {number} で review 完了を待つ。
+  2. 完了後、gh pr merge {number} -R {repo} --squash --match-head-commit <現 head の完全な SHA> で通常 merge する。
+  - auto-merge を取り消す gh pr merge {number} -R {repo} --disable-auto はそのまま使える。
+  - 決定の経緯: adr/369-coderabbit-wait-before-merge.md と本人の決定 (2026-12-07)"
+    )
+}
+
+pub const DEPLOY_BODY_NOTE: &str = "PR 本文の「## deploy 後の確認」に「### 期待する観測結果」「### デプロイ前後の比較」「### 事前確認」を記入する。事前確認は 1 行 1 項目で「結果: ...」「変更前の値: ...」「未確認 (理由)」「対象外 (理由)」のいずれかにする (例: - p95: 未確認 (stg にメトリクスが無い))。理由は直後の括弧内だけを見るため、理由が状態語の前にある文や括弧なしの文は「<項目>: 未確認 (<理由>)」の形に書き換える (空・なし・無し・理由なし・不明は不可)。括弧の外にある「未確認」「対象外」は、結果や変更前の値の文中の語やラベルであっても状態語として扱うため、理由の一部として書くときは括弧の中に入れる。";
+
+pub fn deploy_body_missing() -> String {
+    format!("{DEPLOY_BODY_NOTE} 確認手順が揃うまで draft のままにする。")
+}
+
+pub fn deploy_body_create_deny() -> String {
+    format!("{DEPLOY_BODY_NOTE} 準備中は --draft を付ける。")
+}
+
+pub fn deploy_body_draft_context() -> String {
+    format!("{DEPLOY_BODY_NOTE} draft を解除する前に本文を更新する。")
+}
+
+pub const CODERABBIT_READ_TIMEOUT: &str =
+    "CodeRabbit の照合が時間制限で中断した。レビューの取得を完了してから merge を再実行する。";
+
+pub const CODERABBIT_STATE_OUTDATED: &str = "CodeRabbit の判定スクリプトを起動できないか、旧形式を返した。判定スクリプトと merge hook の版を揃え、gh と jq を確認する。";
+
+pub fn coderabbit_pending(message: &str) -> String {
+    format!(
+        "CodeRabbit の review が済んでいない、または指摘が残っている。
+
+{message}
+
+対処:
+  - run_in_background (または timeout を 600000 ms に明示) で bash ~/.agents/scripts/coderabbit-state.sh --wait $repo $num を実行して待つ。
+  - 指摘は handle-review で直して返信・resolve する。本文の指摘を直したら push し、新しい review を待つ。
+  - 決定の経緯: adr/369-coderabbit-wait-before-merge.md"
+    )
+}
+
 pub const NO_DRAFT_MCP: &str = "PR は draft で作ること (draft: true が無い)。
 
 非 draft で作ると、実装がまだ動いている段階でレビュアーへ通知が飛ぶ。
