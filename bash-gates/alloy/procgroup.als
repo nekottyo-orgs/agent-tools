@@ -2,16 +2,23 @@
 // 独立プロセスグループ kill (CommandExt::process_group(0) + killpg) の並行モデル。
 //
 // 対応するコード (bash-gates/src/main.rs):
-//   - ChildState (Running / Killed / Reaped) と ChildSlot::{kill_if_running, reap_with}
-//   - wait_exited_no_reap (waitid P_PID WEXITED|WNOWAIT)
-//   - CommandExt::process_group(0) と libc::killpg(pid, libc::SIGKILL)
+//   - ChildState (Running / Killed / Reaped) と ChildSlot::{kill_if_running, reap_with, try_reap_with}
+//   - wait_exited_no_reap (waitid P_PID WEXITED|WNOWAIT) と reset_sigchld_to_default
+//   - CommandExt::process_group(0) と kill_child_process (libc::killpg + 失敗時 libc::kill フォールバック)
 //
 // 前提・範囲:
 //   - 2 本の並列子ゲート (Child1, Child2)、Child1 が起動した孫プロセス (Grandchild1)、
 //     親プロセス (Parent)、PID 再利用先の無関係プロセス (Unrelated) を扱う。
-//   - 孫は process_group(0) で作られた子の pgid を引き継ぐ (setsid 等で別グループへ
-//     脱出する特殊ケースは範囲外)。
+//   - SIGCHLD が SIG_IGN でないこと (実装では reset_sigchld_to_default により子起動前に SIG_DFL へ戻す)。
+//     これにより、終了した子は waitid(WNOWAIT) 時点で Zombie として保持される。
+//   - killpg が成功すること、および孫プロセスが process_group(0) で作られた子の pgid に留まること。
+//     (子や孫が setpgid / setsid で別グループへ脱出した場合、TimeoutKillsGrandchild の前提から外れる)。
 //   - OS による PID 再利用は Free (reap 済み) の後にのみ起こりうる。
+//
+// 対象外の範囲:
+//   - 子が別グループへ移動した際の killpg 失敗 (ESRCH) からの kill(pid) フォールバック (単体・統合テストで検証)。
+//   - waiter スレッドの猶予超過による detach、D 状態による停止遅延、スレッド起動失敗時のクリーンアップ、
+//     TempDir の Drop による一時領域削除。
 //
 // 検証コマンド (Alloy 6.2.0):
 //   java -jar <alloy.jar> exec -f -t text -o <out> bash-gates/alloy/procgroup.als
@@ -25,6 +32,7 @@
 //   run   showRaceExitThenTimeout    -> SAT
 //   run   showRaceTimeoutThenWait    -> SAT
 //   run   showGrandchildKilled       -> SAT
+//   run   showTryReapFallback        -> SAT
 
 module procgroup
 
@@ -47,7 +55,7 @@ abstract sig SlotState {}
 one sig SRunning, SKilled, SReaped extends SlotState {}
 
 abstract sig Event {}
-one sig EvInit, EvChildExit, EvWaitObserve, EvWaitReap, EvTimeoutKill, EvPidReuse, EvGrandchildExit extends Event {}
+one sig EvInit, EvChildExit, EvWaitObserve, EvWaitReap, EvTryReap, EvTimeoutKill, EvPidReuse, EvGrandchildExit extends Event {}
 
 sig Step {
   osState         : Child -> one OsPidState,
@@ -117,6 +125,21 @@ pred step[s, sNext: Step] {
     s.osState[c] = Zombie and
     s.slotState[c] != SReaped and
     sNext.ev = EvWaitReap and sNext.evChild = c and
+    sNext.osState = s.osState ++ (c -> Free) and
+    sNext.slotState = s.slotState ++ (c -> SReaped) and
+    sNext.waitObserved = s.waitObserved and
+    sNext.grandchildAlive = s.grandchildAlive and
+    sNext.parentAlive = s.parentAlive and
+    no sNext.killTarget and
+    sNext.hitReused = s.hitReused and
+    sNext.killCount = s.killCount
+  )
+  or
+  // 3b. try_reap_with (ロック内): waitid(WNOWAIT) 未確認時の非ブロッキング try_wait で Zombie を回収し SReaped へ移す
+  (some c: Child |
+    s.osState[c] = Zombie and
+    s.slotState[c] != SReaped and
+    sNext.ev = EvTryReap and sNext.evChild = c and
     sNext.osState = s.osState ++ (c -> Free) and
     sNext.slotState = s.slotState ++ (c -> SReaped) and
     sNext.waitObserved = s.waitObserved and
@@ -263,3 +286,13 @@ pred showGrandchildKilled {
     s.killCount[Child2] = 0
 }
 run showGrandchildKilled for 8 but 4 Int
+
+// ケース D: waitid(WNOWAIT) 未確認経路で try_reap_with が回収した後、timeout 発火しても kill されない
+pred showTryReapFallback {
+  some s1, s2, s3: Step |
+    lt[s1, s2] and lt[s2, s3] and
+    s1.ev = EvTryReap and s1.evChild = Child1 and
+    s2.ev = EvPidReuse and s2.evChild = Child1 and
+    s3.ev = EvTimeoutKill and s3.evChild = Child1 and no s3.killTarget
+}
+run showTryReapFallback for 8 but 4 Int

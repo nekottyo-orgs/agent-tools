@@ -4,14 +4,28 @@
 
 対応するコード (bash-gates/src/main.rs):
   - ChildState (Running / Killed / Reaped)
-  - ChildSlot::kill_if_running / ChildSlot::reap_with
+  - ChildSlot::{kill_if_running, reap_with, try_reap_with}
   - wait_exited_no_reap (waitid WEXITED | WNOWAIT)
+  - kill_child_process (killpg + 失敗時 kill(pid) フォールバック)
+  - reset_sigchld_to_default / join_waiters_with_grace
 
 前提・範囲:
-  - waitid(WNOWAIT) により、子の終了観測だけでは OS の PID は解放 (free) されない。
-  - reap_with が Mutex 内で wait() と Reaped 遷移を不可分に行う。
-  - kill_if_running が Mutex 内で killpg() と Killed 遷移を不可分に行う。
+  - SIGCHLD が SIG_IGN / SA_NOCLDWAIT でないこと (実装は子起動前に reset_sigchld_to_default で SIG_DFL へ戻す)。
+    これにより子の終了観測だけでは OS の PID は解放 (free) されない。
+  - killpg 成功 (失敗時は同一ロック内で kill(pid) へフォールバック)。孫プロセスの停止は孫が同一 PGID に留まることが前提。
+  - waitid(WNOWAIT) 成功時は reap_with が Mutex 内で wait() と Reaped 遷移を不可分に行う。
+    waitid 失敗時や pid <= 0 時は、ロック外待機 + try_reap_with が Mutex 内で非ブロッキング try_wait() を行い、
+    回収できた場合のみ Reaped へ遷移する (ロック保持中のブロックとロック外 reap をともに防ぐ)。
+  - kill_if_running が Mutex 内で Killed 遷移と killpg() / フォールバック kill() を行う。
   - Mathlib は使わない (core の tactic のみ)。
+
+対象外の範囲:
+  - 複数子・プロセスグループ間の非干渉や孫プロセスへの波及 (alloy/procgroup.als で検証)。
+  - 猶予時間超過による waiter スレッドの detach、D 状態 (割り込み不能スリープ) での即死保証、
+    TempDir の Drop による一時領域削除、スレッド起動失敗時のクリーンアップ。
+
+検証コマンド:
+  - lean bash-gates/lean/ChildLifecycle.lean
 -/
 
 namespace ChildLifecycle

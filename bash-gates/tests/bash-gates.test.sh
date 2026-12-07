@@ -88,10 +88,10 @@ assert_eq 0 "$?" "0. cargo test (Lean のモデルとの突き合わせ) が通�
 
 TMP_ROOT="$(mktemp -d)"
 cleanup() {
-  for pf in "$CTL"/*.grandchild_pid; do
+  for pf in "$CTL"/*.grandchild_pid "$CTL"/*.moved_pid; do
     [ -f "$pf" ] || continue
     gpid="$(cat "$pf" 2>/dev/null || true)"
-    if [ -n "$gpid" ] && ps -p "$gpid" -o args= 2>/dev/null | grep -q 'sleep'; then
+    if [ -n "$gpid" ] && ps -p "$gpid" -o args= 2>/dev/null | grep -qE 'sleep|python3'; then
       kill -KILL "$gpid" 2>/dev/null || true
     fi
   done
@@ -110,6 +110,15 @@ cat >"$TMP_ROOT/fake.sh" <<'FAKE'
 n="$(basename "$0" .sh)"
 cat >/dev/null
 touch "$FAKE_CTL/$n.ran"
+if [ -f "$FAKE_CTL/$n.move_pgid_sleep" ]; then
+  exec python3 -c '
+import os, sys, time
+os.setpgid(0, os.getpgid(os.getppid()))
+with open(sys.argv[1], "w") as f:
+    f.write(str(os.getpid()))
+time.sleep(float(sys.argv[2]))
+' "$FAKE_CTL/$n.moved_pid" "$(cat "$FAKE_CTL/$n.move_pgid_sleep")"
+fi
 if [ -f "$FAKE_CTL/$n.grandchild_sleep" ]; then
   sleep "$(cat "$FAKE_CTL/$n.grandchild_sleep")" &
   echo $! >"$FAKE_CTL/$n.grandchild_pid"
@@ -283,7 +292,8 @@ assert_eq 0 "$?" "7b. timeout 後に孫プロセス (sleep 37) が残ってい�
 
 # 7c. 複数の子が並列のとき、timeout した 1 本のグループだけが終了し、他の生存中/完了済みの子の結果が残る
 reset
-echo 0.1 >"$CTL/a.sleep"; decision a ask "正常子の確認A"
+echo 0.1 >"$CTL/a.sleep"
+echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"正常子の確認A","additionalContext":"完了済み文脈A"}}' >"$CTL/a.out"
 echo 1.5 >"$CTL/b.sleep"; decision b deny "遅れて完了B"
 echo 38 >"$CTL/slow.grandchild_sleep"; decision slow deny "遅い孫"
 SECONDS=0
@@ -292,11 +302,39 @@ out="$(cat "$TMP_ROOT/stdout")"
 gpid_par="$(cat "$CTL/slow.grandchild_pid" 2>/dev/null || true)"
 assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "7c. 並列で一部が timeout しても正常な子の判定が残る"
 assert_eq "遅れて完了B" "$(reason "$out")" "7c. timeout 時に生存していた子 b の結果も巻き込まれず残る"
+assert_eq "完了済み文脈A" "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$out")" "7c. timeout 前に完了した子 a の additionalContext も残る"
 assert_eq 1 "$([ "$SECONDS" -lt 5 ] && echo 1 || echo 0)" "7c. 全体が 5 秒未満で返る (${SECONDS} 秒)"
 assert_eq 0 "$RC" "7c. 終了コードは 0"
 assert_eq 1 "$([ -n "$gpid_par" ] && echo 1 || echo 0)" "7c. 並列実行でも孫プロセスが起動した (pid=${gpid_par:-none})"
 wait_grandchild_gone "$gpid_par" 38
 assert_eq 0 "$?" "7c. timeout した子の孫プロセス (sleep 38) だけ終了し残らない"
+
+# 7e. 別プロセスグループへ移動した偽子でも timeout 後に kill(pid) フォールバックで終了しハングしない
+if command -v python3 >/dev/null 2>&1; then
+  moved_alive() { ps -p "$1" -o args= 2>/dev/null | grep -q 'python3'; }
+  wait_moved_gone() {
+    local tries=0
+    while [ "$tries" -lt 20 ] && moved_alive "$1"; do
+      sleep 0.05
+      tries=$((tries + 1))
+    done
+    if moved_alive "$1"; then
+      kill -KILL "$1" 2>/dev/null || true
+      return 1
+    fi
+    return 0
+  }
+  reset; echo 41 >"$CTL/slow.move_pgid_sleep"; decision slow deny "別グループ移動"
+  SECONDS=0
+  runo 'slowcmd'
+  mpid="$(cat "$CTL/slow.moved_pid" 2>/dev/null || true)"
+  assert_eq 1 "$([ -n "$mpid" ] && echo 1 || echo 0)" "7e. 別グループへ移動した偽子が起動した (pid=${mpid:-none})"
+  assert_empty "$out" "7e. 別グループ移動後に timeout した子は素通り"
+  assert_eq 1 "$([ "$SECONDS" -lt 5 ] && echo 1 || echo 0)" "7e. 別グループ移動子でもハングせず 5 秒未満で返る (${SECONDS} 秒)"
+  assert_eq 0 "$RC" "7e. 終了コードは 0"
+  wait_moved_gone "$mpid"
+  assert_eq 0 "$?" "7e. timeout 後に別グループへ移動した偽子が残っていない"
+fi
 
 # 7d. 境界値: timeout (1 秒) 直前に終わる子は素通りにならず判定が採用される
 reset; echo 0.2 >"$CTL/slow.sleep"; decision slow deny "間に合った"
@@ -326,6 +364,12 @@ out="$(printf 'IN' | env -u BASH_GATES_FRESH BASH_GATES_DIR="$ST" "$BIN")"
 assert_eq "fallback:IN" "$out" "9. source が新しければ未読の stdin ごと退避側へ exec"
 out="$(printf '{}' | BASH_GATES_DIR="$ST" "$BIN")"
 assert_eq 0 "$(grep -c fallback <<<"$out")" "9. FRESH があれば退避側へ行かない"
+
+# 10. SIGCHLD が SIG_IGN で継承されても、子起動前に SIG_DFL へ戻すため子の終了コードと deny 判定が失われない
+reset; decision a deny "SIGCHLD無視でもdeny"
+out="$(bash -c 'trap "" CHLD; jq -cn --arg c "git status" "{tool_name:\"Bash\",tool_input:{command:\$c}}" | "$1" 2>/dev/null' _ "$BIN")"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision // ""' <<<"$out")" "10. SIGCHLD=SIG_IGN 下でも子の deny 判定が失われない"
+assert_eq "SIGCHLD無視でもdeny" "$(reason "$out")" "10. SIGCHLD=SIG_IGN 下でも子の理由文が返る"
 
 printf '結果: pass=%d fail=%d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
