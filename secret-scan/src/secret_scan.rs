@@ -25,7 +25,7 @@
 
 use crate::secret_rules;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 
 const PRAGMA: &str = "secret-scan-gate:allow";
@@ -76,6 +76,27 @@ fn parse_exempts(conf: &Map<String, Value>) -> Result<Vec<Exempt>, String> {
             Ok(Exempt { paths: str_list(e, "paths")?, classes: str_list(e, "classes")? })
         })
         .collect()
+}
+
+/// policy のトップレベル `custom_terms`。無ければ空。形が違えば bad_policy に倒す。
+/// 照合は ASCII の大小を区別しないため、ASCII lowercase をキーにして重複を 1 語に畳み、
+/// 最初に現れた表記と登録順を保つ (非 ASCII は fold しない)。
+/// 重複を残すと同じ一致が語数だけ finding として並び、除外や件数が登録の書き方で変わってしまう。
+fn parse_custom_terms(v: Option<&Value>) -> Result<Vec<String>, String> {
+    let Some(v) = v else { return Ok(vec![]) };
+    let arr = v.as_array().ok_or("custom_terms must be an array")?;
+    let mut seen = HashSet::new();
+    let mut terms = Vec::with_capacity(arr.len());
+    for t in arr {
+        let s = t.as_str().ok_or("custom_terms[] must be strings")?;
+        if s.is_empty() {
+            return Err("custom_terms[] must not be empty".to_string());
+        }
+        if seen.insert(s.to_ascii_lowercase()) {
+            terms.push(s.to_string());
+        }
+    }
+    Ok(terms)
 }
 
 enum Tok {
@@ -437,7 +458,30 @@ pub fn run(args: Vec<String>) -> i32 {
         (Ok(x), Ok(e)) => (x, e),
         (Err(e), _) | (_, Err(e)) => return fail("bad_policy", &format!("policy load failed: {e}")),
     };
-    let rules = secret_rules::build(&entropy);
+    let custom_terms = match parse_custom_terms(policy.get("custom_terms")) {
+        Ok(t) => t,
+        Err(e) => return fail("bad_policy", &format!("policy load failed: {e}")),
+    };
+    let profile = match conf.get("profile") {
+        None => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return fail("bad_policy", &format!("policy load failed: repos[{repo}].profile must be a string")),
+    };
+    let terms_only = match conf.get("terms_only") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return fail("bad_policy", &format!("policy load failed: repos[{repo}].terms_only must be a boolean")),
+    };
+    // custom-terms は public profile のときだけ有効。terms_only は組み込みルールを止めて
+    // custom-terms だけにする (public でなければ結果的に 1 本も走らない)。
+    let custom = if profile == Some("public") { secret_rules::custom_terms(&custom_terms) } else { Vec::new() };
+    let rules = if terms_only {
+        custom
+    } else {
+        let mut rules = secret_rules::build(&entropy);
+        rules.extend(custom);
+        rules
+    };
 
     let mut input = Vec::new();
     if let Err(e) = std::io::stdin().read_to_end(&mut input) {
@@ -658,5 +702,19 @@ mod tests {
         assert!(parse_args(&a(&["--policy", "p"])).is_err());
         assert!(parse_args(&a(&["--policy"])).is_err());
         assert!(parse_args(&a(&["--x", "1"])).is_err());
+    }
+
+    #[test]
+    fn parse_custom_terms_は_ascii_大小違いを畳み最初の表記を保つ() {
+        let v = json!(["AcMe", "acme", "ACME", "q", "Q", "Café", "café", "CAFÉ", "a.b"]);
+        assert_eq!(
+            parse_custom_terms(Some(&v)).unwrap(),
+            vec!["AcMe", "q", "Café", "CAFÉ", "a.b"]
+        );
+        assert_eq!(parse_custom_terms(None).unwrap(), Vec::<String>::new());
+        assert!(parse_custom_terms(Some(&json!("acme"))).is_err());
+        assert!(parse_custom_terms(Some(&json!(null))).is_err());
+        assert!(parse_custom_terms(Some(&json!(["acme", 1]))).is_err());
+        assert!(parse_custom_terms(Some(&json!([""]))).is_err());
     }
 }

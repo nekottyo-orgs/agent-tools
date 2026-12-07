@@ -1130,6 +1130,12 @@ fn malformed_policy_shape_exits_2() {
         ("exempt の paths が配列でない", r#"{"repos": {"example/repo": {"exempt": [{"paths": "docs/**"}]}}}"#.to_string()),
         ("entropy が object でない", r#"{"repos": {"example/repo": {}}, "entropy": 3}"#.to_string()),
         ("entropy の値が数値でない", r#"{"repos": {"example/repo": {}}, "entropy": {"generic": "3"}}"#.to_string()),
+        ("custom_terms が配列でない", r#"{"repos": {"example/repo": {}}, "custom_terms": "acme"}"#.to_string()),
+        ("custom_terms が null", r#"{"repos": {"example/repo": {}}, "custom_terms": null}"#.to_string()),
+        ("custom_terms の要素が文字列でない", r#"{"repos": {"example/repo": {}}, "custom_terms": ["acme", 1]}"#.to_string()),
+        ("custom_terms に空文字がある", r#"{"repos": {"example/repo": {}}, "custom_terms": [""]}"#.to_string()),
+        ("profile が文字列でない", r#"{"repos": {"example/repo": {"profile": 1}}}"#.to_string()),
+        ("terms_only が真偽値でない", r#"{"repos": {"example/repo": {"terms_only": "true"}}}"#.to_string()),
     ];
     let ng: Vec<String> = cases
         .iter()
@@ -1141,4 +1147,211 @@ fn malformed_policy_shape_exits_2() {
         })
         .collect();
     assert!(ng.is_empty(), "{} 件失敗\n{}", ng.len(), ng.join("\n"));
+}
+
+// ---------------------------------------------------------------------------
+// policy の custom_terms (public profile でだけ有効な登録語)
+// ---------------------------------------------------------------------------
+
+fn terms_policy() -> Value {
+    let mut p = policy_json();
+    p["custom_terms"] = json!(["acme", "a.b", "q"]);
+    p["repos"]["example/public"] = json!({"profile": "public"});
+    p["repos"]["example/private"] = json!({"profile": "private"});
+    p["repos"]["example/terms-only"] = json!({"profile": "public", "terms_only": true});
+    p["repos"]["example/terms-only-private"] = json!({"profile": "private", "terms_only": true});
+    p["repos"]["example/exempt"] = json!({
+        "profile": "public",
+        "exempt": [
+            {"paths": ["docs/**"], "classes": ["custom-terms"]},
+            {"paths": ["notes/**"], "classes": ["custom-terms/term"]},
+            {"paths": ["other/**"], "classes": ["credential"]}
+        ]
+    });
+    p
+}
+
+fn term_scan(policy: &Value, repo: &str, path: &str, line: &str) -> Out {
+    let t = Tmp::new();
+    let p = t.file("policy.json", &policy.to_string());
+    let diff = format!("+++ b/{path}\n@@ -0,0 +1 @@\n+{line}\n");
+    scan(&p, repo, diff)
+}
+
+#[test]
+fn custom_terms_public_profile_reports_a_term() {
+    if reference_mode() {
+        return;
+    }
+    let out = term_scan(&terms_policy(), "example/public", "f.md", "host: acme のサービス");
+    assert_eq!(rules_of(&out), "term");
+    let f = findings(&out).expect("scanned:true の JSON");
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0]["class"], "custom-terms");
+    assert_eq!(f[0]["rule"], "term");
+    assert_eq!(f[0]["value"], "acme");
+    // 報告する値は行中の一致そのもの (大文字小文字を畳んだ形にしない)
+    let upper = findings(&term_scan(&terms_policy(), "example/public", "f.md", "ACME")).expect("scanned:true");
+    assert_eq!(upper[0]["value"], "ACME");
+}
+
+#[test]
+fn custom_terms_private_profile_is_silent() {
+    if reference_mode() {
+        return;
+    }
+    assert_eq!(rules_of(&term_scan(&terms_policy(), "example/private", "f.md", "host: acme")), "none");
+}
+
+#[test]
+fn custom_terms_terms_only_runs_only_registered_terms() {
+    if reference_mode() {
+        return;
+    }
+    let p = terms_policy();
+    assert_eq!(rules_of(&term_scan(&p, "example/terms-only", "f.md", "host: acme")), "term");
+    // 組み込みの credential (AWS access key id) は terms_only では走らない
+    let key = format!("aws_access_key_id = {}", akid("AKIA", 11));
+    assert_eq!(rules_of(&term_scan(&p, "example/terms-only", "f.md", &key)), "none");
+    // 通常の repo では同じ行が組み込みルールで検出される (比較対照)
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", &key)), "aws-akid");
+    // 非 public では custom-terms 自体が無効なので、terms_only は 1 本も走らない
+    assert_eq!(rules_of(&term_scan(&p, "example/terms-only-private", "f.md", "host: acme")), "none");
+}
+
+#[test]
+fn custom_terms_boundaries_are_ascii_word_edges() {
+    if reference_mode() {
+        return;
+    }
+    let p = terms_policy();
+    let cases = [
+        ("acme", 1),
+        ("acmex", 0),
+        ("xacme", 0),
+        ("acme.co.jp", 1),
+        ("ACME", 1),
+        ("acme-dev", 1),
+        ("日本語acmeサービス", 1),
+        ("prefix acme suffix", 1),
+        ("acme acme", 2),
+    ];
+    for (line, want) in cases {
+        let out = term_scan(&p, "example/public", "f.md", line);
+        let f = findings(&out).unwrap_or_else(|| panic!("{line}: {}", rules_of(&out)));
+        assert_eq!(f.len(), want, "{line}");
+        assert!(f.iter().all(|x| x["class"] == "custom-terms" && x["rule"] == "term"), "{line}: {f:?}");
+    }
+    // 1 文字の語も同じ境界で判定する
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "q")), "term");
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "qq")), "none");
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "q1")), "none");
+}
+
+#[test]
+fn custom_terms_are_literal_and_ascii_case_folded() {
+    if reference_mode() {
+        return;
+    }
+    let p = terms_policy();
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "a.b")), "term");
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "A.B")), "term");
+    // `.` を正規表現のメタ文字として扱わない
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "axb")), "none");
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "a-b")), "none");
+}
+
+#[test]
+fn custom_terms_use_existing_exemptions_and_pragma() {
+    if reference_mode() {
+        return;
+    }
+    let p = terms_policy();
+    assert_eq!(rules_of(&term_scan(&p, "example/exempt", "docs/a.md", "acme")), "none");
+    assert_eq!(rules_of(&term_scan(&p, "example/exempt", "notes/a.md", "acme")), "none");
+    // credential 向けの除外は custom-terms に影響しない
+    assert_eq!(rules_of(&term_scan(&p, "example/exempt", "other/a.md", "acme")), "term");
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "acme # secret-scan-gate:allow")), "none");
+}
+
+#[test]
+fn empty_custom_terms_array_disables_terms() {
+    if reference_mode() {
+        return;
+    }
+    let mut p = terms_policy();
+    p["custom_terms"] = json!([]);
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "acme")), "none");
+}
+
+#[test]
+fn duplicate_custom_terms_report_each_match_once() {
+    if reference_mode() {
+        return;
+    }
+    let mut p = terms_policy();
+    p["custom_terms"] = json!(["acme", "a.b", "acme", "a.b"]);
+    // 同じ語を何度登録しても、行中の一致 1 つにつき finding は 1 件
+    let once = findings(&term_scan(&p, "example/public", "f.md", "host: acme")).expect("scanned:true");
+    assert_eq!(once.len(), 1, "{once:?}");
+    assert_eq!(once[0]["class"], "custom-terms");
+    assert_eq!(once[0]["rule"], "term");
+    // 行中に 2 回出れば 2 件 (登録回数だけ増えない)
+    let twice = findings(&term_scan(&p, "example/public", "f.md", "acme and acme")).expect("scanned:true");
+    assert_eq!(twice.len(), 2, "{twice:?}");
+    // 重複を畳んでも他の語は残る
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "a.b")), "term");
+}
+
+#[test]
+fn case_insensitive_duplicate_custom_terms_report_each_match_once() {
+    if reference_mode() {
+        return;
+    }
+    let mut p = terms_policy();
+    p["custom_terms"] = json!(["acme", "ACME", "AcMe", "q", "Q", "Café", "café", "CAFÉ"]);
+    let hits = |line: &str| findings(&term_scan(&p, "example/public", "f.md", line)).expect("scanned:true");
+    // ASCII の大小だけが違う重複は 1 語に畳まれ、一致 1 つにつき finding は 1 件
+    for line in ["host: acme", "host: ACME", "host: AcMe", "q", "Q"] {
+        let f = hits(line);
+        assert_eq!(f.len(), 1, "{line}: {f:?}");
+        assert_eq!(f[0]["class"], "custom-terms");
+        assert_eq!(f[0]["rule"], "term");
+    }
+    assert_eq!(hits("acme and ACME").len(), 2);
+    // 非 ASCII 文字を含む語も ASCII 部分だけ fold して重複排除する ("Café" と "café" は 1 件、"CAFÉ" は別語として残る)
+    assert_eq!(hits("café").len(), 1);
+    assert_eq!(hits("CAFÉ").len(), 1);
+}
+
+#[test]
+fn custom_terms_fold_ascii_letters_only() {
+    if reference_mode() {
+        return;
+    }
+    let mut p = terms_policy();
+    p["custom_terms"] = json!(["café"]);
+    let hits = |line: &str| findings(&term_scan(&p, "example/public", "f.md", line)).expect("scanned:true");
+    // ASCII 部分 (c, a, f) だけ大小文字を畳む
+    let lower = hits("café");
+    assert_eq!(lower.len(), 1, "{lower:?}");
+    assert_eq!(lower[0]["value"], "café");
+    let mixed = hits("Café");
+    assert_eq!(mixed.len(), 1, "{mixed:?}");
+    assert_eq!(mixed[0]["value"], "Café");
+    // `é` は Unicode fold しない: `É` は一致せず、アクセントを落とした `e` でも一致しない
+    assert_eq!(hits("CAFÉ").len(), 0, "{:?}", hits("CAFÉ"));
+    assert_eq!(hits("CAFE").len(), 0, "{:?}", hits("CAFE"));
+}
+
+#[test]
+fn custom_terms_are_silent_for_repo_without_profile() {
+    if reference_mode() {
+        return;
+    }
+    // トップレベルに custom_terms があり repo の設定も存在するが、profile が無い repo は対象外
+    let p = terms_policy();
+    assert_eq!(rules_of(&term_scan(&p, "example/repo", "f.md", "host: acme")), "none");
+    // 比較対照: 同じ policy でも public profile の repo では検出する
+    assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "host: acme")), "term");
 }

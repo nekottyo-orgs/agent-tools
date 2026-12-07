@@ -460,6 +460,35 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
     ]
 }
 
+/// policy の `custom_terms` から `custom-terms/term` のルールを作る。
+///
+/// 語は正規表現ではなくリテラルとして扱う。ASCII 英字だけを `[aA]` の形に開いて
+/// 大文字小文字を畳み (Unicode の畳み込みはしない)、前後が `[A-Za-z0-9]` でない位置だけを拾う。
+/// 値は行中で一致した部分文字列そのもの (エントロピー判定はしない)。
+pub fn custom_terms(terms: &[String]) -> Vec<Rule> {
+    terms
+        .iter()
+        .map(|term| {
+            let mut pattern = String::from(r"(?<![A-Za-z0-9])");
+            for c in term.chars() {
+                if c.is_ascii_alphabetic() {
+                    pattern.push('[');
+                    pattern.push(c.to_ascii_lowercase());
+                    pattern.push(c.to_ascii_uppercase());
+                    pattern.push(']');
+                } else {
+                    if matches!(c, '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$') {
+                        pattern.push('\\');
+                    }
+                    pattern.push(c);
+                }
+            }
+            pattern.push_str(r"(?![A-Za-z0-9])");
+            rule("custom-terms", "term", &pattern, plain())
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
