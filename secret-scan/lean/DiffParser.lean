@@ -91,10 +91,15 @@ def initState : ParserState :=
 def ParserState.inHunk (st : ParserState) : Bool :=
   st.remOld > 0 || st.remNew > 0
 
+def maxU64 : Nat := 2 ^ 64 - 1
+
+def satIncU64 (n : Nat) : Nat :=
+  min (n + 1) maxU64
+
 def pushAdded (st : ParserState) (content : String) : ParserState :=
   match st.path with
-  | some p => { st with added := st.added ++ [{ file := p, line := st.lineno, content }], lineno := st.lineno + 1 }
-  | none => { st with lineno := st.lineno + 1 }
+  | some p => { st with added := st.added ++ [{ file := p, line := st.lineno, content }], lineno := satIncU64 st.lineno }
+  | none => { st with lineno := satIncU64 st.lineno }
 
 def flushPendingBinary (st : ParserState) : ParserState :=
   match st.sec with
@@ -316,7 +321,7 @@ def step (st : ParserState) (ln : Line) : Except String ParserState :=
         if isMinusLike ln then
           .ok { st with remOld := st.remOld - 1 }
         else if isSpaceLike ln then
-          .ok { st with remOld := st.remOld - 1, remNew := st.remNew - 1, lineno := st.lineno + 1 }
+          .ok { st with remOld := st.remOld - 1, remNew := st.remNew - 1, lineno := satIncU64 st.lineno }
         else
           stepOutOfHunk st ln
   else
@@ -429,7 +434,7 @@ theorem ss5_out_of_hunk_plus_detected (st st1 st2 : ParserState) (p raw sec : St
   simp [hin, hsec, hpath, pushAdded] at h1
   rcases h1 with rfl
   let mid : ParserState :=
-    { sec := Sec.body, path := some p, lineno := st.lineno + 1, remOld := st.remOld, remNew := st.remNew,
+    { sec := Sec.body, path := some p, lineno := satIncU64 st.lineno, remOld := st.remOld, remNew := st.remNew,
       added := st.added ++ [{ file := p, line := st.lineno, content := raw }], binaries := st.binaries }
   have hin1 : mid.inHunk = false := by simp [mid, ParserState.inHunk, hhunk.1, hhunk.2]
   unfold step stepOutOfHunk at h2
@@ -437,7 +442,7 @@ theorem ss5_out_of_hunk_plus_detected (st st1 st2 : ParserState) (p raw sec : St
   rw [hin1] at h2
   simp [pushAdded] at h2
   rcases h2 with rfl
-  exact ⟨st.lineno, st.lineno + 1, by simp⟩
+  exact ⟨st.lineno, satIncU64 st.lineno, by simp⟩
 
 /-- T4 (SS-5 対照): hunk 内 (`remNew ≥ 2`) の `+++ /dev/null` (`+` 始まり行) と `+secret` は `p` で記録される。-/
 theorem in_hunk_plus_detected (st st1 st2 : ParserState) (p raw sec : String)
@@ -452,7 +457,7 @@ theorem in_hunk_plus_detected (st st1 st2 : ParserState) (p raw sec : String)
   simp [hin, isPlusLike, hpath, pushAdded] at h1
   rcases h1 with rfl
   let mid : ParserState :=
-    { sec := st.sec, path := some p, lineno := st.lineno + 1, remOld := st.remOld, remNew := st.remNew - 1,
+    { sec := st.sec, path := some p, lineno := satIncU64 st.lineno, remOld := st.remOld, remNew := st.remNew - 1,
       added := st.added ++ [{ file := p, line := st.lineno, content := raw }], binaries := st.binaries }
   have hin1 : mid.inHunk = true := by simp [mid, ParserState.inHunk]; right; omega
   unfold step at h2
@@ -460,7 +465,7 @@ theorem in_hunk_plus_detected (st st1 st2 : ParserState) (p raw sec : String)
   rw [hin1] at h2
   simp [isPlusLike, pushAdded] at h2
   rcases h2 with rfl
-  exact ⟨st.lineno, st.lineno + 1, by simp⟩
+  exact ⟨st.lineno, satIncU64 st.lineno, by simp⟩
 
 /-- T5 (SS-4 バイナリ追加/変更の fail-close): hunk 外で `binaryDiffer (.change p)` を読めば、
     `binaries` が必ず 1 件増える (`binaryFile`)。-/

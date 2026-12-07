@@ -693,7 +693,6 @@ fn diff_cases() -> Vec<DiffCase> {
         ),
         ("hunk ごとに行番号を取り直す", r, "+++ b/f.md\n@@ -1,0 +5,2 @@\n+x\n+8.8.8.8\n@@ -9 +20 @@\n+8.8.4.4\n", vec![("f.md", 6), ("f.md", 20)]),
         ("hunk が無ければ行番号は 0 から数える", r, "+++ b/f.md\n+x\n+8.8.8.8\n", vec![("f.md", 1)]),
-        ("hunk が終わった後の +++ では path を切り替えない", r, "+++ b/a.md\n@@ -0,0 +1 @@\n+x\n+++ b/b.md\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("a.md", 1)]),
         (
             "削除行と文脈行も数えて hunk の終わりを決め、行番号は文脈行でも進める",
             r,
@@ -760,6 +759,8 @@ fn diff_cases_rust_only() -> Vec<DiffCase> {
         // /dev/null の判定は、quote や tab を戻す前の文字列で行う。git は /dev/null をそのまま出すので、これらは別名の file
         ("quote した /dev/null は別名の file として走査する", r, "+++ \"/dev/null\"\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("/dev/null", 1)]),
         ("tab の後ろに文字がある /dev/null は別名の file として走査する", r, "+++ /dev/null\tx\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("/dev/null", 1)]),
+        // SS-5: 従来の実装は hunk 後の +++ で path を切り替えるが、Rust 実装は最初の path を保つ
+        ("hunk が終わった後の +++ では path を切り替えない", r, "+++ b/a.md\n@@ -0,0 +1 @@\n+x\n+++ b/b.md\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("a.md", 1)]),
     ]
 }
 

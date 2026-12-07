@@ -115,7 +115,7 @@ def cases : List Case :=
     , toks := [.diffGit (some "x and /dev/null"), .extIndex false, .binaryDiffer (.change (some "x and /dev/null"))] }
   , -- 23. SS-4: 末尾 ` and /dev/null` への rename+変更 -> finding
     { raw := "diff --git a/old.bin b/y and /dev/null\nsimilarity index 53%\nrename from old.bin\nrename to y and /dev/null\nindex 1111111..2222222\nBinary files a/old.bin and b/y and /dev/null differ\n"
-    , toks := [.diffGit none, .extOther, .extOther, .extRenameTo "y and /dev/null", .extIndex false, .binaryDiffer .delete] }
+    , toks := [.diffGit none, .extOther, .extOther, .extRenameTo "y and /dev/null", .extIndex false, .binaryDiffer (.change none)] }
   , -- 24. SS-5: Start の裸の + 行の後に @@ -> ERR
     { raw := "+junk\n@@ -0,0 +1 @@\n+secret\n"
     , toks := [.plusLine "junk", .hunkHeader 1 0 1, .plusLine "secret"] }
