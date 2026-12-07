@@ -982,7 +982,11 @@ fn failure_reports_machine_readable_token() {
     let bad_header = format!("+++ b/f.md\n@@ -1x +1 @@ {marker}\n+x\n").into_bytes();
     let cases: Vec<(&str, Out, &str)> = vec![
         ("引数が足りない", run_cli(&[], b""), "bad_arguments"),
+        ("--repo が空", run_cli(&["--policy", p.to_str().unwrap(), "--repo", ""], b""), "bad_arguments"),
+        ("--repo が owner/name でない", run_cli(&["--policy", p.to_str().unwrap(), "--repo", "noslash"], b""), "bad_arguments"),
         ("policy が object でない", scan(&bad_policy, "example/repo", b""), "bad_policy"),
+        ("repos が欠落", scan(&t.file("no-repos.json", "{}"), "example/repo", b""), "bad_policy"),
+        ("entropy が範囲外", scan(&t.file("bad-ent.json", r#"{"repos":{"example/repo":{}},"entropy":{"generic":30.0}}"#), "example/repo", b""), "bad_policy"),
         ("policy が読めない", scan(&t.0.join("none.json"), "example/repo", b""), "bad_policy"),
         ("不正な UTF-8", scan(&p, "example/repo", invalid_utf8), "invalid_utf8"),
         ("読めない hunk header", scan(&p, "example/repo", bad_header), "bad_hunk_header"),
@@ -1041,10 +1045,22 @@ fn unlisted_repo_is_not_scanned() {
 }
 
 #[test]
-fn policy_without_repos_scans_nothing() {
+fn missing_or_empty_repos_exits_2() {
+    if reference_mode() {
+        return;
+    }
     let t = Tmp::new();
-    let p = t.file("policy.json", "{}");
-    assert_json(&scan(&p, "example/repo", TRIGGER_DIFF), json!({"findings": [], "scanned": false}));
+    for (name, body) in [
+        ("empty.json", "{}"),
+        ("typo.json", r#"{"repo": {"example/repo": {}}}"#),
+        ("empty_repos.json", r#"{"repos": {}}"#),
+    ] {
+        let p = t.file(name, body);
+        let out = scan(&p, "example/repo", TRIGGER_DIFF);
+        assert_eq!(out.code, Some(2), "{name}: stdout={:?} stderr={:?}", out.stdout, out.stderr);
+        assert!(out.stdout.is_empty(), "{name}: stdout={:?}", out.stdout);
+        assert!(out.stderr.lines().any(|l| l == "secret-scan: error=bad_policy"), "{name}: stderr={:?}", out.stderr);
+    }
 }
 
 #[test]
@@ -1079,6 +1095,15 @@ fn bad_arguments_exit_2() {
         ("--repo が無い", vec!["--policy", p]),
         ("--policy が無い", vec!["--repo", "example/repo"]),
         ("--repo の値が無い", vec!["--policy", p, "--repo"]),
+        ("--repo が空", vec!["--policy", p, "--repo", ""]),
+        ("--repo= が空", vec!["--policy", p, "--repo="]),
+        ("--repo にスラッシュが無い", vec!["--policy", p, "--repo", "example-repo"]),
+        ("--repo にスラッシュが 2 つ以上", vec!["--policy", p, "--repo", "a/b/c"]),
+        ("--repo の owner が空", vec!["--policy", p, "--repo", "/repo"]),
+        ("--repo の name が空", vec!["--policy", p, "--repo", "owner/"]),
+        ("--repo に空白が含まれる", vec!["--policy", p, "--repo", "owner/repo name"]),
+        ("--repo に改行が含まれる", vec!["--policy", p, "--repo", "owner/repo\n"]),
+        ("--repo に制御文字が含まれる", vec!["--policy", p, "--repo", "owner/repo\x07"]),
         ("未知の引数", vec!["--policy", p, "--repo", "example/repo", "--unknown", "1"]),
         // bash-gates の subcommand だった頃の呼び方。取り違えた呼び出し側が検出 0 件に化けないこと
         ("subcommand 形", vec!["secret-scan", "--policy", p, "--repo", "example/repo"]),
@@ -1354,4 +1379,192 @@ fn custom_terms_are_silent_for_repo_without_profile() {
     assert_eq!(rules_of(&term_scan(&p, "example/repo", "f.md", "host: acme")), "none");
     // 比較対照: 同じ policy でも public profile の repo では検出する
     assert_eq!(rules_of(&term_scan(&p, "example/public", "f.md", "host: acme")), "term");
+}
+
+// ---------------------------------------------------------------------------
+// SS-3 / SS-12 fail-close 回帰テスト
+// ---------------------------------------------------------------------------
+
+fn assert_fail_with_token(out: &Out, token: &str, desc: &str) {
+    let want_line = format!("secret-scan: error={token}");
+    assert_eq!(out.code, Some(2), "{desc}: exit={:?} stdout={:?} stderr={:?}", out.code, out.stdout, out.stderr);
+    assert!(out.stdout.is_empty(), "{desc}: stdout={:?}", out.stdout);
+    assert!(out.stderr.lines().any(|l| l == want_line), "{desc}: stderr={:?}", out.stderr);
+}
+
+#[test]
+fn ss3_repo_matching_normalizes_ascii_case_and_rejects_collisions() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let akia_diff = format!("+++ b/f.md\n@@ -0,0 +1 @@\n+aws_access_key_id = {}\n", akid("AKIA", 501));
+
+    // 引数側が大文字混じりでも policy の小文字キーと照合して AKIA を検出する
+    let lower_policy = t.file("lower.json", r#"{"repos": {"example/agent-tools": {"profile": "public"}}}"#);
+    assert_eq!(rules_of(&scan(&lower_policy, "Example/Agent-Tools", &akia_diff)), "aws-akid");
+
+    // policy キー側だけ大文字でも小文字の --repo で照合して AKIA を検出する
+    let upper_policy = t.file("upper.json", r#"{"repos": {"Example/Agent-Tools": {"profile": "public"}}}"#);
+    assert_eq!(rules_of(&scan(&upper_policy, "example/agent-tools", &akia_diff)), "aws-akid");
+
+    // 大小違いだけで正規化後に衝突するキーが 2 つある policy は bad_policy で exit 2
+    let dup_policy = t.file(
+        "dup.json",
+        r#"{"repos": {"Example/Repo": {"profile": "public"}, "example/repo": {"profile": "private"}}}"#,
+    );
+    assert_fail_with_token(&scan(&dup_policy, "example/repo", &akia_diff), "bad_policy", "repo 大小衝突");
+
+    // 一方が null エントリでも衝突とみなして exit 2
+    let dup_null = t.file("dup-null.json", r#"{"repos": {"Example/Repo": null, "example/repo": {}}}"#);
+    assert_fail_with_token(&scan(&dup_null, "example/repo", &akia_diff), "bad_policy", "repo 大小衝突 (null)");
+}
+
+#[test]
+fn ss12_entropy_bounds_and_unknown_keys_exit_2() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let cases = [
+        ("entropy 30.0", r#"{"repos": {"example/repo": {}}, "entropy": {"generic": 30.0}}"#),
+        ("entropy 0", r#"{"repos": {"example/repo": {}}, "entropy": {"generic": 0}}"#),
+        ("entropy 負数", r#"{"repos": {"example/repo": {}}, "entropy": {"generic": -1.0}}"#),
+        ("entropy 8.0 超過", r#"{"repos": {"example/repo": {}}, "entropy": {"generic": 8.0001}}"#),
+        ("entropy 巨大値 1e400", r#"{"repos": {"example/repo": {}}, "entropy": {"generic": 1e400}}"#),
+        ("entropy 未知キー", r#"{"repos": {"example/repo": {}}, "entropy": {"generc": 3.0}}"#),
+        ("トップレベル entropies typo", r#"{"repos": {"example/repo": {}}, "entropies": {"generic": 3.0}}"#),
+        ("トップレベル custom_term typo", r#"{"repos": {"example/repo": {}}, "custom_term": ["acme"]}"#),
+        ("repo conf terms-only typo", r#"{"repos": {"example/repo": {"profile": "public", "terms-only": true}}}"#),
+        ("他 repo の terms-only typo", r#"{"repos": {"example/repo": {}, "example/other": {"terms-only": true}}}"#),
+        ("exempt 内未知キー", r#"{"repos": {"example/repo": {"exempt": [{"paths": ["docs/**"], "classes": ["net-*"], "unknown": "x"}]}}}"#),
+    ];
+    for (desc, body) in cases {
+        let p = t.file(&format!("{}.json", desc.replace(' ', "_")), body);
+        assert_fail_with_token(&scan(&p, "example/repo", TRIGGER_DIFF), "bad_policy", desc);
+        // 対象外 repo を渡しても壊れた policy は exit 2 に倒す
+        assert_fail_with_token(&scan(&p, "example/unlisted", TRIGGER_DIFF), "bad_policy", &format!("{desc} (unlisted)"));
+    }
+
+    // 境界値: entropy ちょうど 8.0 と _ 始まりのコメントキーは受理される
+    let ok_policy = t.file(
+        "ok-boundary.json",
+        r#"{
+            "_comment": "ok",
+            "repos": {"example/repo": {"_note": "ok", "exempt": [{"_note": "ok", "paths": ["docs/**"], "classes": ["net-*"], "why": "doc"}]}},
+            "entropy": {"_comment": "max", "generic": 8.0}
+        }"#,
+    );
+    let out = scan(&ok_policy, "example/repo", TRIGGER_DIFF);
+    assert_eq!(rules_of(&out), "ipv4");
+}
+
+#[test]
+fn policy_compatibility_for_main_and_terms_only_layouts() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let akia_diff = format!("+++ b/f.md\n@@ -0,0 +1 @@\n+key={}\n", akid("AKIA", 601));
+
+    // main 版と同型の合成 policy (version, _comment, slack 疑似 repo, exempt.why, classes, entropy._comment)
+    let main_like = json!({
+        "version": 1,
+        "_comment": "main layout",
+        "repos": {
+            "example/private": {
+                "profile": "private",
+                "exempt": [
+                    {"paths": ["handovers/**"], "classes": ["net-*", "email"], "why": "doc"}
+                ]
+            },
+            "example/public": {
+                "profile": "public",
+                "exempt": []
+            },
+            "slack": {
+                "profile": "private",
+                "exempt": [
+                    {"paths": ["*"], "classes": ["net-*", "email"], "why": "pseudo repo"}
+                ]
+            }
+        },
+        "classes": {
+            "net-ipv4": {"rules": ["ipv4"]},
+            "credential": {"rules": ["aws-akid", "generic"]}
+        },
+        "entropy": {
+            "_comment": "thresholds",
+            "generic": 3.0,
+            "aws-secret-key": 4.0,
+            "aws-session-token": 3.5,
+            "datadog": 3.0,
+            "splunk-hec": 2.5,
+            "azure-client-secret": 3.5,
+            "db": 2.0
+        }
+    });
+    let main_path = t.file("main-policy.json", &main_like.to_string());
+    assert_eq!(rules_of(&scan(&main_path, "example/public", &akia_diff)), "aws-akid");
+    assert_eq!(rules_of(&scan(&main_path, "example/private", "+++ b/handovers/a.md\n@@ -0,0 +1 @@\n+8.8.8.8\n")), "none");
+    assert_json(&scan(&main_path, "example/unlisted", TRIGGER_DIFF), json!({"findings": [], "scanned": false}));
+
+    // terms_only 拡張版と同型の合成 policy (custom_terms, scanner.sha256, common_dirs, 多数の terms_only repo)
+    let mut ext_repos = serde_json::Map::new();
+    ext_repos.insert(
+        "example/private".into(),
+        json!({
+            "profile": "private",
+            "common_dirs": ["$HOME/dev/example/.git"],
+            "exempt": [{"paths": ["handovers/**"], "classes": ["net-*"], "why": "doc"}]
+        }),
+    );
+    ext_repos.insert(
+        "example/public".into(),
+        json!({"profile": "public", "common_dirs": ["$HOME/public/.git"], "exempt": []}),
+    );
+    ext_repos.insert(
+        "slack".into(),
+        json!({"profile": "private", "exempt": [{"paths": ["*"], "classes": ["net-*"], "why": "pseudo"}]}),
+    );
+    for i in 0..120 {
+        let name = if i == 0 {
+            "Example/Mixed-Case-Repo".to_string()
+        } else {
+            format!("example/terms-repo-{i}")
+        };
+        ext_repos.insert(name, json!({"profile": "public", "terms_only": true}));
+    }
+    let ext_like = json!({
+        "version": 1,
+        "_comment": "extended layout",
+        "custom_terms": ["acme"],
+        "scanner": {
+            "_comment": "sha256",
+            "sha256": {
+                "aarch64-apple-darwin": "0000",
+                "x86_64-unknown-linux-gnu": "1111"
+            }
+        },
+        "repos": Value::Object(ext_repos),
+        "classes": {
+            "net-ipv4": {"rules": ["ipv4"]},
+            "custom-terms": {"rules": ["term"]}
+        },
+        "entropy": {
+            "_comment": "thresholds",
+            "generic": 3.0,
+            "aws-secret-key": 4.0,
+            "aws-session-token": 3.5,
+            "datadog": 3.0,
+            "splunk-hec": 2.5,
+            "azure-client-secret": 3.5,
+            "db": 2.0
+        }
+    });
+    let ext_path = t.file("ext-policy.json", &ext_like.to_string());
+    assert_eq!(rules_of(&scan(&ext_path, "example/public", "+++ b/f.md\n@@ -0,0 +1 @@\n+host acme\n")), "term");
+    assert_eq!(rules_of(&scan(&ext_path, "example/private", "+++ b/f.md\n@@ -0,0 +1 @@\n+host acme\n")), "none");
+    assert_eq!(rules_of(&scan(&ext_path, "example/mixed-case-repo", "+++ b/f.md\n@@ -0,0 +1 @@\n+host acme\n")), "term");
+    assert_eq!(rules_of(&scan(&ext_path, "example/mixed-case-repo", &akia_diff)), "none");
 }
