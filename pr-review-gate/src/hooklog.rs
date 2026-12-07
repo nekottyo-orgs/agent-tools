@@ -141,22 +141,50 @@ fn try_rotate(config: &LogConfig) -> std::io::Result<()> {
 
 fn rotate_locked(config: &LogConfig) -> std::io::Result<()> {
     let bytes = fs::read(&config.file)?;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if text.ends_with('\n') {
-        lines.pop();
-    }
-    let total = lines.len() as u64;
+    let total = bytes.iter().filter(|&&b| b == b'\n').count() as u64;
     let discard = total.saturating_sub(config.keep_lines);
-    if discard > 0 {
-        distill(&lines[..discard as usize], &config.stats_file);
+    if discard == 0 {
+        return Ok(());
     }
-    let start = lines.len().saturating_sub(config.keep_lines as usize);
-    let mut out = lines[start..].join("\n");
-    if start < lines.len() {
-        out.push('\n');
+
+    let mut seen = 0u64;
+    let mut discard_end = bytes.len();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            seen += 1;
+            if seen == discard {
+                discard_end = idx + 1;
+                break;
+            }
+        }
     }
-    fs::write(&config.file, out)
+    let head_text = String::from_utf8_lossy(&bytes[..discard_end]);
+    let head_lines: Vec<&str> = head_text.lines().collect();
+    distill(&head_lines, &config.stats_file);
+
+    // distill 中に入った並行 O_APPEND を失わないよう、蒸留後に再読み取りして .tmp 経由で置換する。
+    let latest = fs::read(&config.file)?;
+    let mut seen_latest = 0u64;
+    let mut tail_start = latest.len();
+    for (idx, &b) in latest.iter().enumerate() {
+        if b == b'\n' {
+            seen_latest += 1;
+            if seen_latest == discard {
+                tail_start = idx + 1;
+                break;
+            }
+        }
+    }
+    let tmp = PathBuf::from(format!("{}.tmp", config.file.display()));
+    if let Err(e) = fs::write(&tmp, &latest[tail_start..]) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, &config.file) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -368,5 +396,59 @@ mod tests {
             stats_file: PathBuf::from("/proc/definitely/not/writable/stats.jsonl"),
         };
         FileLog { config: cfg }.log("deny", "x", "s");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_noop_when_discard_is_zero() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = temp_dir("noop-zero");
+        let cfg = config(&dir, 10, 5);
+        let mut original = String::new();
+        for _ in 0..3 {
+            original.push_str(&line("2026-12-01T00:00:00Z", "deny"));
+            original.push('\n');
+        }
+        fs::write(&cfg.file, &original).unwrap();
+        let ino_before = fs::metadata(&cfg.file).unwrap().ino();
+
+        FileLog {
+            config: cfg.clone(),
+        }
+        .log("allow", "ok", "s");
+
+        let ino_after = fs::metadata(&cfg.file).unwrap().ino();
+        assert_eq!(ino_before, ino_after);
+        assert!(!cfg.stats_file.exists());
+        assert!(!PathBuf::from(format!("{}.tmp", cfg.file.display())).exists());
+        assert_eq!(fs::read_to_string(&cfg.file).unwrap().lines().count(), 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_replaces_inode_atomically_via_tmp() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = temp_dir("atomic-ino");
+        let cfg = config(&dir, 10, 2);
+        let mut original = String::new();
+        for i in 0..5 {
+            original.push_str(&line(&format!("2026-12-0{}T00:00:00Z", i + 1), "deny"));
+            original.push('\n');
+        }
+        fs::write(&cfg.file, original).unwrap();
+        let ino_before = fs::metadata(&cfg.file).unwrap().ino();
+
+        FileLog {
+            config: cfg.clone(),
+        }
+        .log("allow", "ok", "s");
+
+        let ino_after = fs::metadata(&cfg.file).unwrap().ino();
+        assert_ne!(ino_before, ino_after);
+        assert!(!PathBuf::from(format!("{}.tmp", cfg.file.display())).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

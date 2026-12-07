@@ -2,12 +2,17 @@
 //! 1 回ごとに timeout を掛け、失敗・timeout・spawn 不能は `None` (fail-open 経路)。
 
 use std::io::Read;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub trait GhRunner {
     fn run(&self, args: &[String]) -> Option<String>;
+    fn run_in_dir(&self, args: &[String], cwd: Option<&Path>) -> Option<String> {
+        let _ = cwd;
+        self.run(args)
+    }
 }
 
 pub struct CommandGh {
@@ -19,58 +24,96 @@ pub struct CommandGh {
 /// join で無期限に待たず、この時間で見切って detach する。
 const READER_GRACE: Duration = Duration::from_millis(100);
 
-impl GhRunner for CommandGh {
-    fn run(&self, args: &[String]) -> Option<String> {
-        let mut child = Command::new(&self.program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut stdout = child.stdout.take()?;
-        let (tx, rx) = mpsc::channel();
-        let _reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            let _ = tx.send(buf);
-        });
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExecResult {
+    Exited { code: i32, stdout: Vec<u8> },
+    TimedOut,
+    SpawnOrIoError,
+}
 
-        let deadline = Instant::now() + self.timeout;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    // 子は終了したが、stdout を継承した子孫が pipe を開いたままの
-                    // ことがある。deadline を上限に reader の完了を待つ。
-                    let wait = deadline
-                        .saturating_duration_since(Instant::now())
-                        .max(Duration::from_millis(10));
-                    let buf = match rx.recv_timeout(wait) {
-                        Ok(buf) => buf,
-                        Err(_) => return None,
-                    };
-                    if !status.success() {
-                        return None;
-                    }
-                    return String::from_utf8(buf).ok();
-                }
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        // kill 後も子孫が pipe を保持し得るので、join はしない。
-                        let _ = rx.recv_timeout(READER_GRACE.min(self.timeout));
-                        return None;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => {
+/// bounded な stdout 回収と timeout 制御つきでサブプロセスを実行する。
+pub fn run_command_with_timeout(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> ExecResult {
+    if let Some(dir) = cwd {
+        if !dir.is_dir() {
+            return ExecResult::SpawnOrIoError;
+        }
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return ExecResult::SpawnOrIoError,
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return ExecResult::SpawnOrIoError;
+    };
+    let (tx, rx) = mpsc::channel();
+    let _reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // 子は終了したが、stdout を継承した子孫が pipe を開いたままの
+                // ことがある。deadline を上限に reader の完了を待つ。
+                let wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(10));
+                let buf = match rx.recv_timeout(wait) {
+                    Ok(buf) => buf,
+                    Err(_) => return ExecResult::SpawnOrIoError,
+                };
+                return ExecResult::Exited {
+                    code: status.code().unwrap_or(-1),
+                    stdout: buf,
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = rx.recv_timeout(READER_GRACE.min(self.timeout));
-                    return None;
+                    // kill 後も子孫が pipe を保持し得るので、join はしない。
+                    let _ = rx.recv_timeout(READER_GRACE.min(timeout));
+                    return ExecResult::TimedOut;
                 }
+                std::thread::sleep(Duration::from_millis(5));
             }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = rx.recv_timeout(READER_GRACE.min(timeout));
+                return ExecResult::SpawnOrIoError;
+            }
+        }
+    }
+}
+
+impl GhRunner for CommandGh {
+    fn run(&self, args: &[String]) -> Option<String> {
+        self.run_in_dir(args, None)
+    }
+
+    fn run_in_dir(&self, args: &[String], cwd: Option<&Path>) -> Option<String> {
+        match run_command_with_timeout(&self.program, args, cwd, self.timeout) {
+            ExecResult::Exited { code: 0, stdout } => String::from_utf8(stdout).ok(),
+            _ => None,
         }
     }
 }
@@ -146,5 +189,28 @@ mod tests {
             "reader join hung: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn run_command_with_timeout_handles_subsecond_and_descendant() {
+        let start = Instant::now();
+        let res = run_command_with_timeout(
+            "sh",
+            &["-c".to_string(), "sleep 2".to_string()],
+            None,
+            Duration::from_millis(80),
+        );
+        assert_eq!(res, ExecResult::TimedOut);
+        assert!(start.elapsed() < Duration::from_millis(800));
+
+        let start2 = Instant::now();
+        let res2 = run_command_with_timeout(
+            "sh",
+            &["-c".to_string(), "sleep 3 & printf hi".to_string()],
+            None,
+            Duration::from_millis(120),
+        );
+        assert_eq!(res2, ExecResult::SpawnOrIoError);
+        assert!(start2.elapsed() < Duration::from_secs(1));
     }
 }

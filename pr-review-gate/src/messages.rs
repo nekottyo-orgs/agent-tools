@@ -108,14 +108,14 @@ pub const CODERABBIT_READ_TIMEOUT: &str =
 
 pub const CODERABBIT_STATE_OUTDATED: &str = "CodeRabbit の判定スクリプトを起動できないか、旧形式を返した。判定スクリプトと merge hook の版を揃え、gh と jq を確認する。";
 
-pub fn coderabbit_pending(message: &str) -> String {
+pub fn coderabbit_pending(message: &str, repo: &str, number: &str) -> String {
     format!(
         "CodeRabbit の review が済んでいない、または指摘が残っている。
 
 {message}
 
 対処:
-  - run_in_background (または timeout を 600000 ms に明示) で bash ~/.agents/scripts/coderabbit-state.sh --wait $repo $num を実行して待つ。
+  - run_in_background (または timeout を 600000 ms に明示) で bash ~/.agents/scripts/coderabbit-state.sh --wait {repo} {number} を実行して待つ。
   - 指摘は handle-review で直して返信・resolve する。本文の指摘を直したら push し、新しい review を待つ。
   - 決定の経緯: adr/369-coderabbit-wait-before-merge.md"
     )
