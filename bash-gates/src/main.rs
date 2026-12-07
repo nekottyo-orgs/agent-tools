@@ -11,8 +11,9 @@
 //   - 迷ったら全員起動: 入力 JSON が壊れている、command が文字列でない
 //   - 親自身が子を起動できないとき (manifest が読めない・子が 0 本・一時領域を作れない・子を起動できない・panic) は
 //     deny。素通りにすると fail-close の gate (secret の検査など) まで黙って止まる
-//   - 子の結果の扱い: exit 2 は stderr を理由とする deny、その他の
-//     非 0・壊れた出力・timeout は素通り。deny > ask、理由文は同文を 1 つにまとめる
+//   - 子の結果の扱い: exit 2 は stderr を理由とする deny。timeout・signal 終了・0/2 以外の非 0・
+//     exit 0 で壊れた JSON や未知の permissionDecision は、entry の fail_mode (既定 fail_close) に従い
+//     fail_close なら deny、fail_open なら素通りにする。deny > ask、理由文は同文を 1 つにまとめる
 //   - 子の stdin・stdout・stderr はファイルにする。孫 (jq、lint) がパイプを握ったまま残ると、
 //     子を kill しても読み取りが返らないため
 //   - バイナリが source より古いときは、stdin を読む前に bash-gates.sh (取り込み側が置く退避用の script) へ exec してビルドし直させる。
@@ -30,7 +31,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{mpsc, Arc, Mutex};
@@ -46,7 +47,16 @@ struct Manifest {
     dispatched: Vec<Entry>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FailMode {
+    #[default]
+    FailClose,
+    FailOpen,
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Entry {
     command: String,
     via: String,
@@ -56,6 +66,8 @@ struct Entry {
     words: Vec<String>,
     #[serde(default)]
     substrings: Vec<String>,
+    #[serde(default)]
+    fail_mode: FailMode,
 }
 
 fn default_timeout() -> u64 {
@@ -314,6 +326,49 @@ fn wait_exited_no_reap(pid: libc::pid_t) -> bool {
     }
 }
 
+fn exit_status_to_child_status(res: std::io::Result<std::process::ExitStatus>) -> ChildStatus {
+    match res {
+        Ok(s) => match s.code() {
+            Some(code) => ChildStatus::Exited(code),
+            None => match s.signal() {
+                Some(sig) => ChildStatus::Signaled(sig),
+                None => ChildStatus::WaitFailed,
+            },
+        },
+        Err(_) => ChildStatus::WaitFailed,
+    }
+}
+
+fn wait_and_reap_child_status_with<W>(
+    pid: libc::pid_t,
+    slot: &ChildSlot,
+    child: &mut std::process::Child,
+    wait_fn: W,
+) -> ChildStatus
+where
+    W: FnOnce(libc::pid_t) -> bool,
+{
+    if wait_fn(pid) {
+        slot.reap_with(|| exit_status_to_child_status(child.wait()))
+    } else {
+        // 終了未確認のときにロックを保持したまま wait() すると kill_if_running とデッドロックするため、
+        // ロック外で sleep しつつロック内で非ブロッキング try_wait() を回す
+        loop {
+            let done = slot.try_reap_with(|| match child.try_wait() {
+                Ok(Some(s)) => Some(exit_status_to_child_status(Ok(s))),
+                Ok(None) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => None,
+                Err(e) => Some(exit_status_to_child_status(Err(e))),
+            });
+            if let Some(st) = done {
+                return st;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(test)]
 fn wait_and_reap_child_with<W>(
     pid: libc::pid_t,
     slot: &ChildSlot,
@@ -323,32 +378,21 @@ fn wait_and_reap_child_with<W>(
 where
     W: FnOnce(libc::pid_t) -> bool,
 {
-    if wait_fn(pid) {
-        slot.reap_with(|| child.wait().ok().and_then(|s| s.code()))
-    } else {
-        // 終了未確認のときにロックを保持したまま wait() すると kill_if_running とデッドロックするため、
-        // ロック外で sleep しつつロック内で非ブロッキング try_wait() を回す
-        loop {
-            let done = slot.try_reap_with(|| match child.try_wait() {
-                Ok(Some(s)) => Some(s.code()),
-                Ok(None) => None,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => None,
-                Err(_) => Some(None),
-            });
-            if let Some(code) = done {
-                return code;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    match wait_and_reap_child_status_with(pid, slot, child, wait_fn) {
+        ChildStatus::Exited(c) => Some(c),
+        _ => None,
     }
 }
 
 // 猶予内に終了通知が届いた waiter だけ join し、猶予を超えた waiter (D 状態等) は detach して戻る
-fn join_waiters_with_grace(
-    rx: &mpsc::Receiver<(usize, Option<i32>)>,
+fn join_waiters_with_grace_with<T, F>(
+    rx: &mpsc::Receiver<(usize, T)>,
     handles: &mut [Option<std::thread::JoinHandle<()>>],
     grace: Duration,
-) {
+    mut on_msg: F,
+) where
+    F: FnMut(usize, T),
+{
     let deadline = Instant::now() + grace;
     while handles.iter().any(Option::is_some) {
         let rem = deadline.saturating_duration_since(Instant::now());
@@ -357,13 +401,22 @@ fn join_waiters_with_grace(
         } else {
             rx.recv_timeout(rem).ok()
         };
-        let Some((i, _)) = msg else {
+        let Some((i, val)) = msg else {
             break;
         };
+        on_msg(i, val);
         if let Some(h) = handles.get_mut(i).and_then(Option::take) {
             let _ = h.join();
         }
     }
+}
+
+fn join_waiters_with_grace<T>(
+    rx: &mpsc::Receiver<(usize, T)>,
+    handles: &mut [Option<std::thread::JoinHandle<()>>],
+    grace: Duration,
+) {
+    join_waiters_with_grace_with(rx, handles, grace, |_, _| {});
 }
 
 fn reap_killed_pid_briefly(pid: libc::pid_t, grace: Duration) {
@@ -387,6 +440,33 @@ fn reap_killed_pid_briefly(pid: libc::pid_t, grace: Duration) {
     }
 }
 
+fn validate_entries(entries: &[Entry], path: &Path) -> Result<(), String> {
+    if entries.is_empty() {
+        return Err(format!(
+            "bash-gates: {} の dispatched に via={PARENT} の子が無い。manifest を直してから再実行すること",
+            path.display()
+        ));
+    }
+    for e in entries {
+        if e.words.is_empty() && e.substrings.is_empty() {
+            return Err(format!(
+                "bash-gates: {} の {} にきっかけ語が無い (words と substrings が両方空)。manifest を直してから再実行すること",
+                path.display(),
+                e.command
+            ));
+        }
+        if e.timeout == 0 || e.timeout > 300 {
+            return Err(format!(
+                "bash-gates: {} の {} の timeout ({}) が範囲外 (1..=300)。manifest を直してから再実行すること",
+                path.display(),
+                e.command,
+                e.timeout
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run(hooks: &Path, input: &[u8]) -> Option<String> {
     run_with_manifest(hooks, &manifest_path(hooks), input, run_children)
 }
@@ -395,19 +475,25 @@ fn run_with_manifest<F>(hooks: &Path, path: &Path, input: &[u8], exec_children: 
 where
     F: FnOnce(&Path, &Path, &Path, &[Entry]) -> Vec<Option<Outcome>>,
 {
-    let Some(manifest) = fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok())
-    else {
+    let Ok(bytes) = fs::read(path) else {
         return deny(format!("bash-gates: {} を読めず、Bash の gate を起動できない。ファイルを直してから再実行すること", path.display()));
+    };
+    let manifest = match serde_json::from_slice::<Manifest>(&bytes) {
+        Ok(m) => m,
+        Err(err) if err.is_data() => {
+            return deny(format!("bash-gates: {} の manifest 検証に失敗 ({err})。ファイルを直してから再実行すること", path.display()));
+        }
+        Err(_) => {
+            return deny(format!("bash-gates: {} を読めず、Bash の gate を起動できない。ファイルを直してから再実行すること", path.display()));
+        }
     };
     let entries: Vec<Entry> = manifest
         .dispatched
         .into_iter()
         .filter(|e| e.via == PARENT)
         .collect();
-    if entries.is_empty() {
-        return deny(format!("bash-gates: {} の dispatched に via={PARENT} の子が無い。manifest を直してから再実行すること", path.display()));
+    if let Err(reason) = validate_entries(&entries, &path) {
+        return deny(reason);
     }
     let picked = select(entries, input);
     if picked.is_empty() {
@@ -430,6 +516,71 @@ where
     let outcomes = exec_children(hooks, tmp.path(), &stdin_path, &picked);
     drop(tmp);
     merge(outcomes)
+}
+
+#[derive(Clone, Copy)]
+enum ChildStatus {
+    Pending,
+    TimedOut,
+    Exited(i32),
+    Signaled(i32),
+    WaitFailed,
+}
+
+fn fail_outcome(e: &Entry, name: String, detail: String) -> Option<Outcome> {
+    if e.fail_mode == FailMode::FailOpen {
+        return None;
+    }
+    Some(Outcome {
+        reason: format!("bash-gates: {name} が異常終了したため拒否する ({detail})。fail_mode=fail_close"),
+        name,
+        decision: Some("deny".into()),
+        ctx: None,
+        sys: None,
+    })
+}
+
+fn parse_child_stdout(e: &Entry, name: String, out_path: &Path) -> Option<Outcome> {
+    let Ok(bytes) = fs::read(out_path) else {
+        return fail_outcome(e, name, "stdout の読取に失敗".into());
+    };
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return fail_outcome(e, name, "stdout が JSON として読めない".into());
+    };
+    if !v.is_object() {
+        return fail_outcome(e, name, "stdout が JSON オブジェクトではない".into());
+    }
+    let h = match v.get("hookSpecificOutput") {
+        None => None,
+        Some(hv) => match hv.as_object() {
+            Some(obj) => Some(obj),
+            None => return fail_outcome(e, name, "hookSpecificOutput が JSON オブジェクトではない".into()),
+        },
+    };
+    let decision = match h.and_then(|o| o.get("permissionDecision")) {
+        None => None,
+        Some(dv) => match dv.as_str() {
+            Some("deny") => Some("deny".to_string()),
+            Some("ask") => Some("ask".to_string()),
+            _ => {
+                let shown = dv.as_str().map(|s| format!("{s:?}")).unwrap_or_else(|| dv.to_string());
+                return fail_outcome(e, name, format!("未知の permissionDecision ({shown})"));
+            }
+        },
+    };
+    let s = |o: Option<&serde_json::Map<String, Value>>, k: &str| {
+        o.and_then(|o| o.get(k)).and_then(Value::as_str).map(String::from)
+    };
+    Some(Outcome {
+        name,
+        decision,
+        reason: s(h, "permissionDecisionReason").unwrap_or_default(),
+        ctx: s(h, "additionalContext"),
+        sys: s(v.as_object(), "systemMessage"),
+    })
 }
 
 fn run_children(hooks: &Path, tmp: &Path, stdin_path: &Path, picked: &[Entry]) -> Vec<Option<Outcome>> {
@@ -459,12 +610,17 @@ where
 
     let (tx, rx) = mpsc::channel();
     let start = Instant::now();
-    let mut pending: Vec<(usize, Arc<ChildSlot>, Instant)> = Vec::new();
+    let mut pending: Vec<(usize, libc::pid_t, Arc<ChildSlot>, Instant)> = Vec::new();
     let mut handles: Vec<Option<std::thread::JoinHandle<()>>> = (0..picked.len()).map(|_| None).collect();
+    let mut statuses = vec![ChildStatus::Pending; picked.len()];
     let mut unspawned = vec![false; picked.len()];
     let mut thread_err: Option<(usize, String)> = None;
 
     for (i, e) in picked.iter().enumerate() {
+        let Some(deadline) = start.checked_add(Duration::from_secs(e.timeout)) else {
+            statuses[i] = ChildStatus::TimedOut;
+            continue;
+        };
         let spawned = (|| {
             Command::new(hooks.join(&e.command))
                 .stdin(File::open(stdin_path).ok()?)
@@ -484,18 +640,18 @@ where
         let waiter_slot = Arc::clone(&slot);
         let tx_child = tx.clone();
         let task: Box<dyn FnOnce() + Send> = Box::new(move || {
-            let code = wait_and_reap_child_with(pid, &waiter_slot, &mut child, wait_exited_no_reap);
-            let _ = tx_child.send((i, code));
+            let st = wait_and_reap_child_status_with(pid, &waiter_slot, &mut child, wait_exited_no_reap);
+            let _ = tx_child.send((i, st));
         });
         match spawn_thread(i, task) {
             Ok(h) => {
                 handles[i] = Some(h);
-                pending.push((i, slot, start + Duration::from_secs(e.timeout)));
+                pending.push((i, pid, slot, deadline));
             }
             Err(err) => {
                 // 全子へ即時に SIGKILL を並列送出できるよう、当該子の短時間 reap 待機より先に既起動 pending 子群も kill する
                 slot.kill_if_running(kill_child_process);
-                for (_, prev_slot, _) in &pending {
+                for (_, _, prev_slot, _) in &pending {
                     prev_slot.kill_if_running(kill_child_process);
                 }
                 reap_killed_pid_briefly(pid, reap_grace);
@@ -535,13 +691,15 @@ where
         return out;
     }
 
-    let mut codes: Vec<Option<i32>> = vec![None; picked.len()];
     while !pending.is_empty() {
-        let next = pending.iter().map(|p| p.2).min().unwrap_or(start);
+        let next = pending.iter().map(|p| p.3).min().unwrap_or(start);
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
-            Ok((i, code)) => {
+            Ok((i, st)) => {
+                // timeout 等で既に確定した状態を後着の wait 結果 (SIGKILL 等) で上書きしない
+                if matches!(statuses[i], ChildStatus::Pending) {
+                    statuses[i] = st;
+                }
                 if let Some(pos) = pending.iter().position(|p| p.0 == i) {
-                    codes[i] = code;
                     pending.swap_remove(pos);
                 }
                 if let Some(h) = handles[i].take() {
@@ -550,10 +708,13 @@ where
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let now = Instant::now();
-                pending.retain(|(_, slot, deadline)| {
+                pending.retain(|(i, pid, slot, deadline)| {
                     if *deadline <= now {
-                        // timeout した子は素通り扱い。独立プロセスグループと子単体の双方へ SIGKILL を送る
-                        slot.kill_if_running(kill_child_process);
+                        // 独立プロセスグループと子単体の双方へ SIGKILL を送る
+                        // (既に reap 済みで kill_if_running が false のときは後着の wait 結果を優先する)
+                        if slot.kill_if_running(kill_child_process) || *pid <= 1 {
+                            statuses[*i] = ChildStatus::TimedOut;
+                        }
                         return false;
                     }
                     true
@@ -562,7 +723,11 @@ where
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    join_waiters_with_grace(&rx, &mut handles, reap_grace);
+    join_waiters_with_grace_with(&rx, &mut handles, reap_grace, |i, st| {
+        if matches!(statuses[i], ChildStatus::Pending) {
+            statuses[i] = st;
+        }
+    });
     drop(handles);
 
     picked
@@ -570,7 +735,7 @@ where
         .enumerate()
         .map(|(i, e)| {
             let name = e.command.trim_end_matches(".sh").to_string();
-            // 子の非 0・timeout は素通りが契約だが、起動すらできないのは親の故障なので deny
+            // 起動すらできないのは親の故障なので fail_mode によらず deny
             if unspawned[i] {
                 return Some(Outcome {
                     reason: format!("bash-gates: {} を起動できない。ファイルの有無と実行権を確認すること", hooks.join(&e.command).display()),
@@ -580,27 +745,21 @@ where
                     sys: None,
                 });
             }
-            match codes[i]? {
-                2 => Some(Outcome {
+            match statuses[i] {
+                ChildStatus::Exited(2) => Some(Outcome {
                     name,
                     decision: Some("deny".into()),
                     reason: fs::read_to_string(tmp.join(format!("{i}.err"))).unwrap_or_default(),
                     ctx: None,
                     sys: None,
                 }),
-                0 => {
-                    let v: Value = serde_json::from_slice(&fs::read(tmp.join(format!("{i}.out"))).ok()?).ok()?;
-                    let h = v.get("hookSpecificOutput");
-                    let s = |o: Option<&Value>, k: &str| o.and_then(|o| o.get(k)).and_then(Value::as_str).map(String::from);
-                    Some(Outcome {
-                        name,
-                        decision: s(h, "permissionDecision"),
-                        reason: s(h, "permissionDecisionReason").unwrap_or_default(),
-                        ctx: s(h, "additionalContext"),
-                        sys: s(Some(&v), "systemMessage"),
-                    })
+                ChildStatus::Exited(0) => parse_child_stdout(e, name, &tmp.join(format!("{i}.out"))),
+                ChildStatus::Exited(code) => fail_outcome(e, name, format!("終了コード {code}")),
+                ChildStatus::TimedOut => fail_outcome(e, name, format!("timeout ({}秒)", e.timeout)),
+                ChildStatus::Signaled(sig) => fail_outcome(e, name, format!("signal {sig} で終了")),
+                ChildStatus::WaitFailed | ChildStatus::Pending => {
+                    fail_outcome(e, name, "終了コードを取得できない".into())
                 }
-                _ => None,
             }
         })
         .collect()
@@ -689,6 +848,7 @@ mod tests {
                     timeout: 10,
                     words: words.clone(),
                     substrings: substrings.clone(),
+                    fail_mode: FailMode::FailClose,
                 };
                 let input = serde_json::to_vec(&json!({"tool_input": {"command": raw}})).unwrap();
                 triggered(&entry(), &[raw.as_str()]) == trig && (select(vec![entry()], &input).len() == 1) == sel
@@ -1227,6 +1387,7 @@ mod tests {
                 timeout: 10,
                 words: vec![],
                 substrings: vec![],
+                fail_mode: FailMode::FailClose,
             })
             .collect();
 
@@ -1270,5 +1431,66 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+    }
+
+    #[test]
+    fn manifest_entry_deserialization_and_validation() {
+        let base = r#"{"managed":[],"external":[],"inactive":[],"excluded":[],"dispatched":[{"command":"other.sh","via":"another.sh"},{"command":"a.sh","via":"bash-gates.sh","words":["git"]}]}"#;
+        let m: Manifest = serde_json::from_str(base).unwrap();
+        assert_eq!(m.dispatched.len(), 2);
+        assert!(m.dispatched[1].fail_mode == FailMode::FailClose);
+        assert_eq!(m.dispatched[1].timeout, 10);
+
+        let entries: Vec<Entry> = m.dispatched.into_iter().filter(|e| e.via == PARENT).collect();
+        assert!(validate_entries(&entries, Path::new("m.json")).is_ok());
+
+        let unknown_field = r#"{"dispatched":[{"command":"a.sh","via":"bash-gates.sh","word":["git"]}]}"#;
+        assert!(serde_json::from_str::<Manifest>(unknown_field).is_err());
+
+        let unknown_mode = r#"{"dispatched":[{"command":"a.sh","via":"bash-gates.sh","words":["git"],"fail_mode":"nope"}]}"#;
+        assert!(serde_json::from_str::<Manifest>(unknown_mode).is_err());
+
+        let e_boundary = |timeout, words: Vec<&str>, substrings: Vec<&str>| Entry {
+            command: "a.sh".into(),
+            via: PARENT.into(),
+            timeout,
+            words: words.into_iter().map(String::from).collect(),
+            substrings: substrings.into_iter().map(String::from).collect(),
+            fail_mode: FailMode::FailClose,
+        };
+        assert!(validate_entries(&[e_boundary(1, vec!["git"], vec![])], Path::new("m.json")).is_ok());
+        assert!(validate_entries(&[e_boundary(300, vec![], vec!["sub"])], Path::new("m.json")).is_ok());
+        assert!(validate_entries(&[e_boundary(0, vec!["git"], vec![])], Path::new("m.json")).is_err());
+        assert!(validate_entries(&[e_boundary(301, vec!["git"], vec![])], Path::new("m.json")).is_err());
+        assert!(validate_entries(&[e_boundary(10, vec![], vec![])], Path::new("m.json")).is_err());
+    }
+
+    #[test]
+    fn checked_add_overflow_is_treated_as_timeout() {
+        let entries = vec![
+            Entry {
+                command: "over_close.sh".into(),
+                via: PARENT.into(),
+                timeout: u64::MAX,
+                words: vec!["x".into()],
+                substrings: vec![],
+                fail_mode: FailMode::FailClose,
+            },
+            Entry {
+                command: "over_open.sh".into(),
+                via: PARENT.into(),
+                timeout: u64::MAX,
+                words: vec!["x".into()],
+                substrings: vec![],
+                fail_mode: FailMode::FailOpen,
+            },
+        ];
+        let out = run_children(Path::new("/nonexistent"), Path::new("/nonexistent"), Path::new("/nonexistent"), &entries);
+        assert_eq!(out.len(), 2);
+        let close = out[0].as_ref().expect("fail_close should deny on checked_add overflow");
+        assert_eq!(close.decision.as_deref(), Some("deny"));
+        assert!(close.reason.contains("over_close"));
+        assert!(close.reason.contains("timeout"));
+        assert!(out[1].is_none(), "fail_open should allow on checked_add overflow");
     }
 }

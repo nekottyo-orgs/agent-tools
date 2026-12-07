@@ -140,6 +140,7 @@ if [ -f "$FAKE_CTL/$n.grandchild_sleep" ]; then
   echo $! >"$FAKE_CTL/$n.grandchild_pid"
   wait
 fi
+[ -f "$FAKE_CTL/$n.sig" ] && kill -s "$(cat "$FAKE_CTL/$n.sig")" "$$"
 [ -f "$FAKE_CTL/$n.sleep" ] && sleep "$(cat "$FAKE_CTL/$n.sleep")"
 [ -f "$FAKE_CTL/$n.err" ] && cat "$FAKE_CTL/$n.err" >&2
 [ -f "$FAKE_CTL/$n.out" ] && cat "$FAKE_CTL/$n.out"
@@ -263,19 +264,43 @@ out="$(run 'git status')"
 assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. exit 2 は deny"
 assert_contains "$(reason "$out")" "stderr の理由" "6. exit 2 は stderr が理由文"
 
-reset; echo 1 >"$CTL/a.rc"; echo "壊れた" >"$CTL/b.out"
-decision c deny "理由C"
-out="$(run 'git status')"
-assert_eq "理由C" "$(reason "$out")" "6. exit 1 と壊れた JSON の子は素通りで他の子は生きる"
-reset; echo 1 >"$CTL/a.rc"; echo "壊れた" >"$CTL/b.out"
-out="$(run 'git status')"
-assert_empty "$out" "6. 全員素通りなら stdout 空"
+reset; echo 1 >"$CTL/a.rc"
+runo 'git status'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. fail-close(既定) の exit 1 は deny"
+assert_contains "$(reason "$out")" "a" "6. exit 1 の deny 理由に gate 名が含まれる"
+assert_contains "$(reason "$out")" "1" "6. exit 1 の deny 理由に終了コードが含まれる"
+assert_eq 0 "$RC" "6. exit 1 を deny にしても親は exit 0"
 
-# 7. timeout: 1 秒の子が 5 秒 sleep しても素通りで、全体は 5 秒未満
+reset; echo "壊れた" >"$CTL/b.out"
+runo 'git status'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. fail-close(既定) の壊れた JSON は deny"
+assert_contains "$(reason "$out")" "b" "6. 壊れた JSON の deny 理由に gate 名が含まれる"
+assert_eq 0 "$RC" "6. 壊れた JSON を deny にしても親は exit 0"
+
+reset; echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"block","permissionDecisionReason":"x"}}' >"$CTL/a.out"
+runo 'git status'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. 未知の permissionDecision(block) は deny"
+assert_contains "$(reason "$out")" "a" "6. 未知 decision(block) の deny 理由に gate 名が含まれる"
+assert_contains "$(reason "$out")" "block" "6. 未知 decision(block) の deny 理由に値が含まれる"
+
+reset; echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":""}}' >"$CTL/a.out"
+runo 'git status'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. permissionDecision 空文字も未知として deny"
+assert_contains "$(reason "$out")" "a" "6. 空文字 decision の deny 理由に gate 名が含まれる"
+
+reset; echo "TERM" >"$CTL/a.sig"
+runo 'git status'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. signal 終了も fail-close で deny"
+assert_contains "$(reason "$out")" "a" "6. signal 終了の deny 理由に gate 名が含まれる"
+assert_contains "$(reason "$out")" "signal" "6. signal 終了の deny 理由に signal が含まれる"
+
+# 7. timeout: 1 秒の子が 5 秒 sleep すると fail-close(既定) は deny で、全体は 5 秒未満
 reset; echo 5 >"$CTL/slow.sleep"; decision slow deny "遅い"
 SECONDS=0
 runo 'slowcmd'
-assert_empty "$out" "7. timeout した子は素通り"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "7. timeout した fail-close の子は deny"
+assert_contains "$(reason "$out")" "slow" "7. timeout の deny 理由に gate 名が含まれる"
+assert_contains "$(reason "$out")" "timeout" "7. timeout の deny 理由に timeout が含まれる"
 assert_eq 1 "$([ "$SECONDS" -lt 5 ] && echo 1 || echo 0)" "7. 全体が 5 秒未満で返る (${SECONDS} 秒)"
 assert_eq 0 "$RC" "7. 終了コードは 0"
 
@@ -300,7 +325,9 @@ SECONDS=0
 runo 'slowcmd'
 gpid="$(cat "$CTL/slow.grandchild_pid" 2>/dev/null || true)"
 assert_eq 1 "$([ -n "$gpid" ] && echo 1 || echo 0)" "7b. 孫プロセスが起動した (pid=${gpid:-none})"
-assert_empty "$out" "7b. 孫待ちで timeout した子は素通り"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "7b. 孫待ちで timeout した fail-close の子は deny"
+assert_contains "$(reason "$out")" "slow" "7b. timeout の deny 理由に gate 名が含まれる"
+assert_contains "$(reason "$out")" "timeout" "7b. timeout の deny 理由に timeout が含まれる"
 assert_eq 1 "$([ "$SECONDS" -lt 5 ] && echo 1 || echo 0)" "7b. 全体が 5 秒未満で返る (${SECONDS} 秒)"
 assert_eq 0 "$RC" "7b. 終了コードは 0"
 wait_grandchild_gone "$gpid" 37
@@ -317,7 +344,9 @@ run_raw '{broken' >"$TMP_ROOT/stdout"
 out="$(cat "$TMP_ROOT/stdout")"
 gpid_par="$(cat "$CTL/slow.grandchild_pid" 2>/dev/null || true)"
 assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "7c. 並列で一部が timeout しても正常な子の判定が残る"
-assert_eq "遅れて完了B" "$(reason "$out")" "7c. timeout 時に生存していた子 b の結果も巻き込まれず残る"
+assert_contains "$(reason "$out")" "遅れて完了B" "7c. timeout 時に生存していた子 b の結果も巻き込まれず残る"
+assert_contains "$(reason "$out")" "slow" "7c. timeout した子 slow の deny 理由も残る"
+assert_contains "$(reason "$out")" "timeout" "7c. timeout した子 slow の理由に timeout が含まれる"
 assert_eq "完了済み文脈A" "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$out")" "7c. timeout 前に完了した子 a の additionalContext も残る"
 assert_eq 1 "$([ "$SECONDS" -lt 5 ] && echo 1 || echo 0)" "7c. 全体が 5 秒未満で返る (${SECONDS} 秒)"
 assert_eq 0 "$RC" "7c. 終了コードは 0"
@@ -345,7 +374,9 @@ if command -v python3 >/dev/null 2>&1; then
   runo 'slowcmd'
   mpid="$(cat "$CTL/slow.moved_pid" 2>/dev/null || true)"
   assert_eq 1 "$([ -n "$mpid" ] && echo 1 || echo 0)" "7e. 別グループへ移動した偽子が起動した (pid=${mpid:-none})"
-  assert_empty "$out" "7e. 別グループ移動後に timeout した子は素通り"
+  assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "7e. 別グループ移動後に timeout した fail-close の子は deny"
+  assert_contains "$(reason "$out")" "slow" "7e. 別グループ移動後の timeout 理由に gate 名が含まれる"
+  assert_contains "$(reason "$out")" "timeout" "7e. 別グループ移動後の timeout 理由に timeout が含まれる"
   assert_eq 1 "$([ "$SECONDS" -lt 5 ] && echo 1 || echo 0)" "7e. 別グループ移動子でもハングせず 5 秒未満で返る (${SECONDS} 秒)"
   assert_eq 0 "$RC" "7e. 終了コードは 0"
   wait_moved_gone "$mpid"
@@ -359,7 +390,9 @@ if command -v python3 >/dev/null 2>&1; then
   gpid="$(cat "$CTL/slow.grandchild_pid" 2>/dev/null || true)"
   assert_eq 1 "$([ -n "$mpid" ] && echo 1 || echo 0)" "7f. 孫を残して別グループ移動した偽子が起動した (pid=${mpid:-none})"
   assert_eq 1 "$([ -n "$gpid" ] && echo 1 || echo 0)" "7f. 旧 PGID に残る孫プロセスが起動した (pid=${gpid:-none})"
-  assert_empty "$out" "7f. 孫を残して別グループ移動後に timeout した子は素通り"
+  assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "7f. 孫を残して別グループ移動後に timeout した fail-close の子は deny"
+  assert_contains "$(reason "$out")" "slow" "7f. 孫を残して別グループ移動後の timeout 理由に gate 名が含まれる"
+  assert_contains "$(reason "$out")" "timeout" "7f. 孫を残して別グループ移動後の timeout 理由に timeout が含まれる"
   assert_eq 1 "$([ "$SECONDS" -lt 5 ] && echo 1 || echo 0)" "7f. ハングせず 5 秒未満で返る (${SECONDS} 秒)"
   assert_eq 0 "$RC" "7f. 終了コードは 0"
   wait_moved_gone "$mpid"
@@ -374,17 +407,126 @@ runo 'slowcmd'
 assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "7d. timeout 前に終わった子は結果が採用される"
 assert_eq "間に合った" "$(reason "$out")" "7d. timeout 前に終わった子の理由が残る"
 
-# 8. 通常終了・timeout 後に TMPDIR に bash-gates.* の一時ディレクトリが残らない
+# 7g. 通常終了・timeout 後に TMPDIR に bash-gates.* の一時ディレクトリが残らない
 ISOLATED_TMP="$TMP_ROOT/isolated-tmp"
 mkdir -p "$ISOLATED_TMP"
 reset; decision a deny "理由A"
 TMPDIR="$ISOLATED_TMP" run 'git status' >/dev/null
-assert_eq "" "$(find "$ISOLATED_TMP" -mindepth 1 -maxdepth 1 -name 'bash-gates.*')" "8. 通常終了後に一時ディレクトリが残らない"
+assert_eq "" "$(find "$ISOLATED_TMP" -mindepth 1 -maxdepth 1 -name 'bash-gates.*')" "7g. 通常終了後に一時ディレクトリが残らない"
 reset; echo 39 >"$CTL/slow.grandchild_sleep"
 TMPDIR="$ISOLATED_TMP" run 'slowcmd' >/dev/null
 gpid_tmp="$(cat "$CTL/slow.grandchild_pid" 2>/dev/null || true)"
 [ -n "$gpid_tmp" ] && wait_grandchild_gone "$gpid_tmp" 39 || true
-assert_eq "" "$(find "$ISOLATED_TMP" -mindepth 1 -maxdepth 1 -name 'bash-gates.*')" "8. timeout 終了後に一時ディレクトリが残らない"
+assert_eq "" "$(find "$ISOLATED_TMP" -mindepth 1 -maxdepth 1 -name 'bash-gates.*')" "7g. timeout 終了後に一時ディレクトリが残らない"
+
+# 8. fail_mode: "fail_open" を明示した子は exit 1 / 壊れた JSON / 未知 decision / timeout で素通り
+cat >"$TMP_ROOT/open.json" <<'J'
+{"dispatched":[
+ {"command":"a.sh","via":"bash-gates.sh","timeout":10,"words":["git"],"fail_mode":"fail_open"},
+ {"command":"b.sh","via":"bash-gates.sh","timeout":10,"words":["git"],"fail_mode":"fail_open"},
+ {"command":"c.sh","via":"bash-gates.sh","timeout":10,"words":["git"],"fail_mode":"fail_close"},
+ {"command":"slow.sh","via":"bash-gates.sh","timeout":1,"words":["slowcmd"],"fail_mode":"fail_open"}]}
+J
+reset; echo 1 >"$CTL/a.rc"; echo "壊れた" >"$CTL/b.out"
+decision c deny "理由C"
+out="$(BASH_GATES_MANIFEST="$TMP_ROOT/open.json" run 'git status')"
+assert_eq "理由C" "$(reason "$out")" "8. fail_open の exit 1 と壊れた JSON は素通りで fail_close の子は生きる"
+
+reset; echo 1 >"$CTL/a.rc"
+echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"block"}}' >"$CTL/b.out"
+out="$(BASH_GATES_MANIFEST="$TMP_ROOT/open.json" run 'git status')"
+assert_empty "$out" "8. fail_open だけが異常なら stdout 空"
+
+reset; echo 5 >"$CTL/slow.sleep"
+SECONDS=0
+BASH_GATES_MANIFEST="$TMP_ROOT/open.json" runo 'slowcmd'
+assert_empty "$out" "8. fail_open の子が timeout したら素通り"
+assert_eq 1 "$([ "$SECONDS" -lt 5 ] && echo 1 || echo 0)" "8. fail_open の timeout も 5 秒未満で返る (${SECONDS} 秒)"
+assert_eq 0 "$RC" "8. fail_open の timeout も exit 0"
+
+# 8b. manifest 検証 (BG-5)
+cat >"$TMP_ROOT/typo.json" <<'J'
+{"dispatched":[{"command":"a.sh","via":"bash-gates.sh","word":["git"]}]}
+J
+BASH_GATES_MANIFEST="$TMP_ROOT/typo.json" runo 'ls'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "8b. 未知フィールド (word typo) は deny"
+assert_eq 0 "$RC" "8b. 未知フィールドでも exit 0"
+
+cat >"$TMP_ROOT/notrig.json" <<'J'
+{"dispatched":[{"command":"a.sh","via":"bash-gates.sh","timeout":10}]}
+J
+BASH_GATES_MANIFEST="$TMP_ROOT/notrig.json" runo 'ls'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "8b. words/substrings 両方空は deny"
+assert_contains "$(reason "$out")" "a.sh" "8b. きっかけ語空の理由に entry 名が含まれる"
+assert_contains "$(reason "$out")" "きっかけ語" "8b. きっかけ語空の理由にきっかけ語が無い旨が含まれる"
+assert_eq 0 "$(grep -c '読め' <<<"$(reason "$out")")" "8b. 検証エラーは『読めない』ではなく検証理由を出す"
+
+cat >"$TMP_ROOT/t0.json" <<'J'
+{"dispatched":[{"command":"a.sh","via":"bash-gates.sh","timeout":0,"words":["git"]}]}
+J
+BASH_GATES_MANIFEST="$TMP_ROOT/t0.json" runo 'ls'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "8b. timeout 0 は deny"
+assert_contains "$(reason "$out")" "a.sh" "8b. timeout 0 の理由に entry 名が含まれる"
+assert_contains "$(reason "$out")" "0" "8b. timeout 0 の理由に値 0 が含まれる"
+assert_eq 0 "$(grep -c '読め' <<<"$(reason "$out")")" "8b. timeout 0 の理由に『読め』を出さない"
+
+cat >"$TMP_ROOT/t301.json" <<'J'
+{"dispatched":[{"command":"a.sh","via":"bash-gates.sh","timeout":301,"words":["git"]}]}
+J
+BASH_GATES_MANIFEST="$TMP_ROOT/t301.json" runo 'ls'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "8b. timeout 301 は deny"
+assert_contains "$(reason "$out")" "a.sh" "8b. timeout 301 の理由に entry 名が含まれる"
+assert_contains "$(reason "$out")" "301" "8b. timeout 301 の理由に値 301 が含まれる"
+
+cat >"$TMP_ROOT/tu64max.json" <<'J'
+{"dispatched":[{"command":"a.sh","via":"bash-gates.sh","timeout":18446744073709551615,"words":["git"]}]}
+J
+BASH_GATES_MANIFEST="$TMP_ROOT/tu64max.json" runo 'ls'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "8b. timeout u64::MAX は panic せず deny"
+assert_eq 0 "$RC" "8b. timeout u64::MAX でも exit 0"
+
+cat >"$TMP_ROOT/t300.json" <<'J'
+{"dispatched":[
+ {"command":"a.sh","via":"bash-gates.sh","timeout":300,"words":["git"]},
+ {"command":"b.sh","via":"bash-gates.sh","timeout":1,"substrings":["SUB_OK"]},
+ {"command":"other.sh","via":"another.sh"}]}
+J
+reset; decision a deny "境界300"
+out="$(BASH_GATES_MANIFEST="$TMP_ROOT/t300.json" run 'git status')"
+assert_eq "境界300" "$(reason "$out")" "8b. timeout 300・timeout 1・他 via 混在・片方空は正常動作"
+reset
+out="$(BASH_GATES_MANIFEST="$TMP_ROOT/t300.json" run 'ls')"
+assert_empty "$out" "8b. timeout 300 境界 manifest で非該当コマンドは stdout 空"
+
+cat >"$TMP_ROOT/badmode.json" <<'J'
+{"dispatched":[{"command":"a.sh","via":"bash-gates.sh","words":["git"],"fail_mode":"unknown_mode"}]}
+J
+BASH_GATES_MANIFEST="$TMP_ROOT/badmode.json" runo 'git status'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "8b. fail_mode 未知の値は deny"
+assert_eq 0 "$RC" "8b. fail_mode 未知の値でも exit 0"
+
+# 8c. 現行の本番 manifest 形式 (トップレベル 4 キー・fail_mode 省略・via=github-post-gates.sh 混在) で正常時の挙動が変わらない
+cat >"$TMP_ROOT/prod_shape.json" <<'J'
+{"managed":[{"event":"PreToolUse","command":"bash-gates.sh"}],
+ "external":[],
+ "inactive":[],
+ "excluded":[],
+ "dispatched":[
+  {"command":"other.sh","via":"github-post-gates.sh"},
+  {"command":"a.sh","via":"bash-gates.sh","timeout":10,"words":["git"],"substrings":["SECRET_SCAN_SKIP"]},
+  {"command":"b.sh","via":"bash-gates.sh","timeout":90,"words":["git"]},
+  {"command":"sub.sh","via":"bash-gates.sh","substrings":["SUB_SKIP"]}]}
+J
+reset
+out="$(BASH_GATES_MANIFEST="$TMP_ROOT/prod_shape.json" run 'ls -la')"
+assert_empty "$out" "8c. 本番形式 manifest で非該当は stdout 空"
+reset; decision a deny "本番互換deny"
+out="$(BASH_GATES_MANIFEST="$TMP_ROOT/prod_shape.json" run 'git status')"
+assert_eq "本番互換deny" "$(reason "$out")" "8c. 本番形式 manifest で正常な子の deny は従来どおり"
+reset
+echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"通知のみ"}}' >"$CTL/sub.out"
+out="$(BASH_GATES_MANIFEST="$TMP_ROOT/prod_shape.json" run 'SUB_SKIP=1 make')"
+assert_eq "通知のみ" "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$out")" "8c. 本番形式 manifest で additionalContext のみも従来どおり"
 
 # 9. バイナリが source より新しくなければ、stdin を読まずに退避側へ exec する。FRESH があれば比べない
 ST="$TMP_ROOT/stale"
