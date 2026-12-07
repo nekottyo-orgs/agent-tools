@@ -162,9 +162,9 @@ fn check_ipv4(raw: &str) -> bool {
 fn check_ipv6(raw: &str) -> bool {
     let Ok(a) = raw.split('%').next().unwrap_or("").parse::<Ipv6Addr>() else { return false };
     let ip = u128::from(a);
-    // IANA が global unicast に割り当てている唯一の範囲 (2000::/3, RFC 4291 §2.4)。
-    // is_global 単独では abc::def や dead::beef、multicast、NAT64 を撃ってしまうため AND を取る
-    is_global6(ip) && ip >> 125 == 1
+    // IANA が global unicast に割り当てている唯一の範囲 (2000::/3, RFC 4291 §2.4) と
+    // IPv4-mapped (::ffff:0:0/96) を通す。is_global6 単独では abc::def や dead::beef、multicast、NAT64 を撃ってしまうため絞る
+    is_global6(ip) && (ip >> 125 == 1 || ip >> 32 == 0xFFFF)
 }
 
 fn check_aws_account(account: &str) -> bool {
@@ -176,11 +176,34 @@ fn check_aws_account(account: &str) -> bool {
     account.chars().collect::<std::collections::HashSet<_>>().len() > 4
 }
 
+/// scp-like な SSH 指定 (`git@host:owner/repo`, `user@host:~/path`, `user@host:/path`, `user@host:repo.git` 等) か。
+/// `email:password` (例: `alice@example.com:s3cr3t`) を誤認しないよう、パスと断定できる形に限る。
+fn is_ssh_scp_rest(rest: &str) -> bool {
+    let Some(after) = rest.strip_prefix(':') else { return false };
+    let token = after.split(|c: char| c.is_whitespace() || "\"'`)]}>,;".contains(c)).next().unwrap_or("");
+    if token.is_empty() {
+        return false;
+    }
+    if token == "*" || token.ends_with(".git") {
+        return true;
+    }
+    if !token.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~/-".contains(&b)) {
+        return false;
+    }
+    if token.starts_with('/') {
+        return token.len() > 1 && !token.starts_with("//");
+    }
+    token.starts_with("~/")
+        || token.starts_with("./")
+        || token.starts_with("../")
+        || token
+            .split_once('/')
+            .is_some_and(|(head, tail)| !head.is_empty() && !tail.is_empty() && !head.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn check_email(local: &str, domain: &str, rest: &str) -> bool {
     let domain_lower = domain.to_lowercase();
-    // SSH URL 形 (`git@github.com:owner/repo`)。直後がパス区切りの `:`
-    let mut rc = rest.chars();
-    if rc.next() == Some(':') && rc.next().is_some_and(|c| c.is_ascii_alphanumeric() || "._~*}-".contains(c)) {
+    if is_ssh_scp_rest(rest) {
         return false;
     }
     if local.to_lowercase() == "git" && VCS_SSH_HOSTS.contains(&domain_lower.as_str()) {
@@ -243,13 +266,17 @@ fn is_network_notation(cidr: &Regex, rest: &str, full_bits: u32) -> bool {
     m.get(1).is_some_and(|d| d.as_str().chars().fold(0u32, |a, c| a * 10 + nd_value(c)) < full_bits)
 }
 
+fn before_of<'a>(c: &Captures<str>, line: &'a str) -> &'a str {
+    &line[..c.get(0).map_or(0, |m| m.start())]
+}
+
 fn rest_of<'a>(c: &Captures<str>, line: &'a str) -> &'a str {
     &line[c.get(0).map_or(line.len(), |m| m.end())..]
 }
 
 pub fn build(entropy: &Entropy) -> Vec<Rule> {
     let ent = |key: &str, default: f64| entropy.get(key, default);
-    let cidr = Rc::new(re(r"^/(\d{1,3})(?![0-9])"));
+    let cidr = Rc::new(re(r"^/(\d{1,3})(?![0-9A-Za-z_/?#%&=+~-]|\.[0-9A-Za-z_/-])"));
     let (cidr4, cidr6) = (cidr.clone(), cidr);
 
     let mac_check: Check = Box::new(|c, _| check_mac(group(c, 1)).then(|| group(c, 1).to_string()));
@@ -260,7 +287,9 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
         (v.chars().any(|x| matches!(x, 'A'..='F' | 'a'..='f')) && check_mac(v)).then(|| v.to_string())
     });
     let ipv4_check: Check = Box::new(move |c, line| {
-        (!is_network_notation(&cidr4, rest_of(c, line), 32) && check_ipv4(group(c, 1))).then(|| group(c, 1).to_string())
+        let is_url_host = before_of(c, line).ends_with("://");
+        ((is_url_host || !is_network_notation(&cidr4, rest_of(c, line), 32)) && check_ipv4(group(c, 1)))
+            .then(|| group(c, 1).to_string())
     });
     let ipv6_check: Check = Box::new(move |c, line| {
         (!is_network_notation(&cidr6, rest_of(c, line), 128) && check_ipv6(group(c, 1))).then(|| group(c, 1).to_string())
@@ -313,7 +342,7 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
         rule("credential", "slack", r"xox[abprs]-[0-9A-Za-z-]{10,}", plain()),
         rule("credential", "llm-key", r"(?<![A-Za-z0-9_-])sk-(?:ant-)?[A-Za-z0-9_-]{20,}", plain()),
         rule("credential", "stripe", r"(?<![A-Za-z0-9_])(?:sk|rk)_(?:live|test)_[0-9a-zA-Z]{20,}", plain()),
-        rule("credential", "pem", r"-----BEGIN(?: [A-Z]+)* PRIVATE KEY-----", plain()),
+        rule("credential", "pem", r"-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY(?: BLOCK)?-----", plain()),
         rule(
             "credential",
             "jwt",
@@ -530,6 +559,12 @@ mod tests {
         assert!(!check_mac("01:00:5e:00:00:01") && !check_mac("00:00:5e:00:53:01") && !check_mac("0:0:0:0:0:0"));
         assert!(!check_aws_account("123456789012") && !check_aws_account("111122223333") && check_aws_account("493827160529"));
         assert!(!check_email("git", "GitHub.com", "") && !check_email("a", "b.io", "") && check_email("alice", "corp.io", ""));
-        assert!(!check_email("alice", "corp.io", ":path") && check_email("alice", "corp.io", ": x"));
+        assert!(check_email("alice", "corp.io", ":s3cr3t") && check_email("alice", "corp.io", ": x"));
+        assert!(check_email("alice", "corp.io", ":8080/api"));
+        assert!(!check_email("alice", "corp.io", ":owner/repo") && !check_email("alice", "corp.io", ":/srv/repo"));
+        assert!(!check_email("alice", "corp.io", ":~/repo") && !check_email("alice", "corp.io", ":repo.git"));
+        assert!(check_ipv6("::ffff:0808:0808") && check_ipv6("::FFFF:0808:0808"));
+        assert!(!check_ipv6("::ffff:0a00:0001") && !check_ipv6("::ffff:7f00:0001"));
+        assert!(!check_ipv6("::ffff:a9fe:0001") && !check_ipv6("::ffff:c0a8:0101"));
     }
 }

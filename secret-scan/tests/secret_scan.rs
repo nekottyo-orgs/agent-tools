@@ -292,6 +292,16 @@ mod net_ipv4 {
             c("global IPv4", "resolver=8.8.8.8", "ipv4"),
             c("括弧内の global IPv4", "dns (8.8.8.8) ok", "ipv4"),
             c("単一ホストの /32 は撃つ", "host 8.8.8.8/32", "ipv4"),
+            c("境界: /33 は CIDR 範囲外なので撃つ", "host 8.8.8.8/33", "ipv4"),
+            c("素の URL 内 IPv4 は撃つ", "https://34.117.59.81/users", "ipv4"),
+            c("URL 内の数字パス (/10/users) を CIDR と誤認しない", "https://34.117.59.81/10/users", "ipv4"),
+            c("URL 内の数字パス (/0/users) を CIDR と誤認しない", "https://34.117.59.81/0/users", "ipv4"),
+            c("URL 内のパス (/10users) を CIDR と誤認しない", "https://34.117.59.81/10users", "ipv4"),
+            c("URL 内のクエリ付き数字パス (/10?v=1)", "https://34.117.59.81/10?v=1", "ipv4"),
+            c("URL 内の拡張子付き数字パス (/10.json)", "https://34.117.59.81/10.json", "ipv4"),
+            c("URL 内の末尾数字パス (https://.../10)", "https://34.117.59.81/10", "ipv4"),
+            c("URL 内の /32 パス", "https://34.117.59.81/32/users", "ipv4"),
+            c("URL 内の /33 パス", "https://34.117.59.81/33/users", "ipv4"),
             c("RFC 1918 private", "gateway 192.168.1.1", "none"),
             c("RFC 1918 private (10/8)", "gateway 10.0.0.1", "none"),
             c("loopback", "bind 127.0.0.1", "none"),
@@ -303,7 +313,11 @@ mod net_ipv4 {
             c("RFC 5737 TEST-NET-3", "host 203.0.113.9", "none"),
             c("バージョン文字列", "installed v1.2.3.4 today", "none"),
             c("5 つ組 (8.8.8.8.1) は撃たない", "ver 8.8.8.8.1", "none"),
+            c("CIDR 表記 (/0) は範囲の記述で撃たない", "route 8.8.8.0/0 via gw", "none"),
+            c("CIDR 表記 (/8) は範囲の記述で撃たない", "route 34.0.0.0/8 via gw", "none"),
             c("CIDR 表記 (/24) は範囲の記述で撃たない", "route 8.8.8.0/24 via gw", "none"),
+            c("CIDR 表記 (文末ピリオド) は範囲の記述で撃たない", "Allow 8.8.8.0/24.", "none"),
+            c("CIDR 表記 (カンマ区切り) は範囲の記述で撃たない", "cidr=8.8.8.0/24, 8.8.4.0/24", "none"),
         ]
     }
     stop_pass!();
@@ -317,6 +331,22 @@ mod net_ipv6 {
             c("global unicast IPv6", "aaaa 2606:4700:4700::1111 bbbb", "ipv6"),
             c("Google DNS IPv6", "nameserver 2001:4860:4860::8888", "ipv6"),
             c("単一ホストの /128 は撃つ", "host 2001:4860:4860::8888/128", "ipv6"),
+            c("global unicast IPv6 (大文字 hex)", "nameserver 2001:4860:4860::8888".to_uppercase(), "ipv6"),
+            c("IPv4-mapped IPv6 (ドット形は net-ipv4 で撃つ)", "::ffff:8.8.8.8", "ipv4"),
+            c("IPv4-mapped IPv6 (16進圧縮形)", "::ffff:0808:0808", "ipv6"),
+            c("IPv4-mapped IPv6 (16進大文字)", "::FFFF:0808:0808", "ipv6"),
+            c("IPv4-mapped IPv6 (16進先頭ゼロ省略)", "::ffff:808:808", "ipv6"),
+            c("IPv4-mapped IPv6 (16進非圧縮形)", "0:0:0:0:0:ffff:0808:0808", "ipv6"),
+            c("IPv4-mapped IPv6 (16進 /128)", "::ffff:0808:0808/128", "ipv6"),
+            c("IPv4-mapped IPv6 (private 10/8 16進)", "::ffff:0a00:0001", "none"),
+            c("IPv4-mapped IPv6 (private 192.168/16 16進)", "::ffff:c0a8:0101", "none"),
+            c("IPv4-mapped IPv6 (loopback 16進)", "::ffff:7f00:0001", "none"),
+            c("IPv4-mapped IPv6 (link-local 16進)", "::ffff:a9fe:0101", "none"),
+            c("IPv4-mapped IPv6 (CIDR /96)", "::ffff:0:0/96", "none"),
+            c("IPv4-mapped IPv6 (CIDR /120)", "::ffff:0808:0800/120", "none"),
+            c("loopback 非圧縮形", "0:0:0:0:0:0:0:1", "none"),
+            c("link-local 大文字", "FE80::1", "none"),
+            c("ULA 大文字", "FD00::1", "none"),
             c("RFC 3849 文書用", "doc addr 2001:db8::1", "none"),
             c("link-local", "iface fe80::1", "none"),
             c("ULA", "ula fd00::1", "none"),
@@ -337,10 +367,21 @@ mod email {
     use super::*;
 
     fn cases() -> Vec<Case> {
+        let prod_mail = cat(&["alice", "@", "corp.example-prod.io"]);
+        let auth_url = cat(&["https://alice:s3cr3t", "@", "corp.example-prod.io:8080/api"]);
         vec![
             c("実メールアドレス", format!("contact {} for detail", mail()), "email"),
             c("mailto: 内のメールアドレス", format!("mailto:{}", mail()), "email"),
+            c("素のメールアドレス (example-prod.io)", format!("contact {prod_mail}"), "email"),
+            c("email:password 形式 (英数字)", format!("{prod_mail}:s3cr3t"), "email"),
+            c("email:password 形式 (記号・英数字混在)", format!("{prod_mail}:P4ssw0rd_99!"), "email"),
+            c("認証付き URL の port 付きホスト", auth_url, "email"),
             c("SSH URL の git@github.com", "git clone git@github.com:example/repo.git ./repo", "none"),
+            c("SSH URL (独自ホスト owner/repo)", "git clone git@git.example-corp.io:owner/repo", "none"),
+            c("SSH URL (独自ホスト .git 終端)", "git clone git@git.example-corp.io:myrepo.git", "none"),
+            c("SSH URL (scp 絶対パス)", "scp deploy@host.example-corp.io:/srv/app/conf .", "none"),
+            c("SSH URL (scp ホームパス)", "scp deploy@host.example-corp.io:~/data/file .", "none"),
+            c("SSH URL (scp 相対パス)", "scp deploy@host.example-corp.io:./local/file .", "none"),
             c("SSH URL の case パターン", "  git@github.com:*)", "none"),
             c("SSH URL の変数展開", r#"  repo="${url#git@github.com:}""#, "none"),
             c("noreply 系", "Co-Authored-By: Claude <noreply@anthropic.com>", "none"),
@@ -554,6 +595,8 @@ mod prefix_rules {
             c("stripe: sk_live_", format!("KEY={}{}", cat(&["sk_", "live_"]), gen(ALNUM, 24, 312)), "stripe"),
             c("pem: RSA PRIVATE KEY の header", pem(" RSA"), "pem"),
             c("pem: 種別無しの PRIVATE KEY の header", pem(""), "pem"),
+            c("pem: PGP PRIVATE KEY BLOCK の header", cat(&["-----BEGIN", " PGP", " PRIVATE", " KEY BLOCK-----"]), "pem"),
+            c("pem: SSH2 ENCRYPTED PRIVATE KEY の header", cat(&["-----BEGIN", " SSH2 ENCRYPTED", " PRIVATE", " KEY-----"]), "pem"),
             c("jwt: 3 部構成", format!("Authorization: Bearer {}", jwt(320)), "jwt"),
             c("npm: npm_ (36 桁)", format!("NPM={npm}{}", gen(ALNUM, 36, 321)), "npm"),
             c("aws-session-token: キー名付き", format!("aws_session_token={st}"), "aws-session-token"),
@@ -573,6 +616,8 @@ mod prefix_rules {
             c("llm-key: 短い値は撃たない", format!("KEY={sk}short"), "none"),
             c("llm-key: 語の途中の sk- は撃たない", "risk-assessment-framework-document", "none"),
             c("pem: 公開鍵 / 証明書は撃たない", "-----BEGIN CERTIFICATE-----", "none"),
+            c("pem: PGP 公開鍵ブロックは撃たない", "-----BEGIN PGP PUBLIC KEY BLOCK-----", "none"),
+            c("pem: SSH2 公開鍵は撃たない", "-----BEGIN SSH2 PUBLIC KEY-----", "none"),
             c("jwt: 2 部構成は撃たない", format!("t {}{}.{}{}", cat(&["ey", "J"]), gen(URLSAFE, 20, 320), cat(&["ey", "J"]), gen(URLSAFE, 20, 321)), "none"),
             c("npm: 35 桁は撃たない", format!("NPM={npm}{}", gen(ALNUM, 35, 321)), "none"),
             c("npm: 37 桁は撃たない (後ろの境界)", format!("NPM={npm}{}", gen(ALNUM, 37, 321)), "none"),
@@ -756,11 +801,15 @@ fn diff_cases_rust_only() -> Vec<DiffCase> {
         // git は非 ASCII の path を `"b/docs/\346..."` の形で出す。戻した path で除外を照合し、報告にも戻した名前を使う
         ("quote された path も戻して除外を効かせる", "example/docs", "+++ \"b/docs/\\346\\227\\245.md\"\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![]),
         ("quote された path は戻した名前で報告する", r, "+++ \"b/\\346\\227\\245.md\"\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("日.md", 1)]),
-        // /dev/null の判定は、quote や tab を戻す前の文字列で行う。git は /dev/null をそのまま出すので、これらは別名の file
+        // /dev/null の判定は quote を戻す前、かつ tab 以降のタイムスタンプを除去した文字列で行う
         ("quote した /dev/null は別名の file として走査する", r, "+++ \"/dev/null\"\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("/dev/null", 1)]),
         ("tab の後ろに文字がある /dev/null は別名の file として走査する", r, "+++ /dev/null\tx\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("/dev/null", 1)]),
         // SS-5: 従来の実装は hunk 後の +++ で path を切り替えるが、Rust 実装は最初の path を保つ
         ("hunk が終わった後の +++ では path を切り替えない", r, "+++ b/a.md\n@@ -0,0 +1 @@\n+x\n+++ b/b.md\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("a.md", 1)]),
+        ("i/ 接頭辞も剥がす", r, "+++ i/f.md\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("f.md", 1)]),
+        ("mnemonicPrefix (i/) でも docs/** の exempt が効く", "example/docs", "+++ i/docs/sample.md\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![]),
+        ("対照: b/ で docs/** の exempt が効く", "example/docs", "+++ b/docs/sample.md\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![]),
+        ("対照: i/ でも exempt 外は止める", "example/docs", "+++ i/src/sample.md\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("src/sample.md", 1)]),
     ]
 }
 
