@@ -1090,24 +1090,37 @@ fn bad_arguments_exit_2() {
     let t = Tmp::new();
     let p = t.file("policy.json", &policy_json().to_string());
     let p = p.to_str().unwrap();
-    let cases: Vec<(&str, Vec<&str>)> = vec![
+    let mut cases: Vec<(&str, Vec<&str>)> = vec![
         ("引数無し", vec![]),
         ("--repo が無い", vec!["--policy", p]),
         ("--policy が無い", vec!["--repo", "example/repo"]),
         ("--repo の値が無い", vec!["--policy", p, "--repo"]),
-        ("--repo が空", vec!["--policy", p, "--repo", ""]),
-        ("--repo= が空", vec!["--policy", p, "--repo="]),
-        ("--repo にスラッシュが無い", vec!["--policy", p, "--repo", "example-repo"]),
-        ("--repo にスラッシュが 2 つ以上", vec!["--policy", p, "--repo", "a/b/c"]),
-        ("--repo の owner が空", vec!["--policy", p, "--repo", "/repo"]),
-        ("--repo の name が空", vec!["--policy", p, "--repo", "owner/"]),
-        ("--repo に空白が含まれる", vec!["--policy", p, "--repo", "owner/repo name"]),
-        ("--repo に改行が含まれる", vec!["--policy", p, "--repo", "owner/repo\n"]),
-        ("--repo に制御文字が含まれる", vec!["--policy", p, "--repo", "owner/repo\x07"]),
         ("未知の引数", vec!["--policy", p, "--repo", "example/repo", "--unknown", "1"]),
         // bash-gates の subcommand だった頃の呼び方。取り違えた呼び出し側が検出 0 件に化けないこと
         ("subcommand 形", vec!["secret-scan", "--policy", p, "--repo", "example/repo"]),
     ];
+    if !reference_mode() {
+        cases.extend([
+            ("--repo が空", vec!["--policy", p, "--repo", ""]),
+            ("--repo= が空", vec!["--policy", p, "--repo="]),
+            ("--repo にスラッシュが無い", vec!["--policy", p, "--repo", "example-repo"]),
+            ("--repo にスラッシュが 2 つ以上", vec!["--policy", p, "--repo", "a/b/c"]),
+            ("--repo の owner が空", vec!["--policy", p, "--repo", "/repo"]),
+            ("--repo の name が空", vec!["--policy", p, "--repo", "owner/"]),
+            ("--repo に空白が含まれる", vec!["--policy", p, "--repo", "owner/repo name"]),
+            ("--repo に改行が含まれる", vec!["--policy", p, "--repo", "owner/repo\n"]),
+            ("--repo に制御文字が含まれる", vec!["--policy", p, "--repo", "owner/repo\x07"]),
+            ("--repo に SSH URL 記号が含まれる", vec!["--policy", p, "--repo", "git@github.com:example/repo"]),
+            ("--repo にコロンが含まれる", vec!["--policy", p, "--repo", "example/repo:extra"]),
+            ("--repo の name がドット", vec!["--policy", p, "--repo", "example/."]),
+            ("--repo の name がドット2つ", vec!["--policy", p, "--repo", "example/.."]),
+            ("--repo の owner がドット", vec!["--policy", p, "--repo", "./repo"]),
+            ("--repo の owner がドット2つ", vec!["--policy", p, "--repo", "../repo"]),
+            ("--repo にゼロ幅スペースが含まれる", vec!["--policy", p, "--repo", "example/repo\u{200b}"]),
+            ("--repo に BOM が含まれる", vec!["--policy", p, "--repo", "example/repo\u{feff}"]),
+            ("--repo に非 ASCII 文字が含まれる", vec!["--policy", p, "--repo", "Ｎekottyo/repo"]),
+        ]);
+    }
     let ng: Vec<String> = cases
         .iter()
         .filter_map(|(desc, args)| {
@@ -1567,4 +1580,175 @@ fn policy_compatibility_for_main_and_terms_only_layouts() {
     assert_eq!(rules_of(&scan(&ext_path, "example/private", "+++ b/f.md\n@@ -0,0 +1 @@\n+host acme\n")), "none");
     assert_eq!(rules_of(&scan(&ext_path, "example/mixed-case-repo", "+++ b/f.md\n@@ -0,0 +1 @@\n+host acme\n")), "term");
     assert_eq!(rules_of(&scan(&ext_path, "example/mixed-case-repo", &akia_diff)), "none");
+}
+
+#[test]
+fn valid_repo_slug_formats_are_accepted() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let akia_diff = format!("+++ b/f.md\n@@ -0,0 +1 @@\n+aws_access_key_id = {}\n", akid("AKIA", 611));
+    let p = t.file(
+        "slugs.json",
+        r#"{
+            "repos": {
+                "example-org/repo_name.js": {"profile": "public"},
+                "example.org/.github": {"profile": "public"},
+                "example/_site": {"profile": "public"},
+                "Example123/Repo-01": {"profile": "public"}
+            }
+        }"#,
+    );
+    for repo in [
+        "example-org/repo_name.js",
+        "example.org/.github",
+        "example/_site",
+        "Example123/Repo-01",
+        "example123/repo-01",
+    ] {
+        assert_eq!(rules_of(&scan(&p, repo, &akia_diff)), "aws-akid", "{repo}");
+    }
+}
+
+#[test]
+fn exact_duplicate_json_keys_exit_2() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let akia_diff = format!("+++ b/f.md\n@@ -0,0 +1 @@\n+aws_access_key_id = {}\n", akid("AKIA", 612));
+    let cases = [
+        (
+            "exact dup null overwrite",
+            r#"{"repos": {"example/repo": {"profile": "public"}, "example/repo": null}}"#,
+        ),
+        (
+            "exact dup terms_only overwrite",
+            r#"{"repos": {"example/repo": {"profile": "public"}, "example/repo": {"profile": "public", "terms_only": true}}}"#,
+        ),
+        (
+            "top-level dup repos",
+            r#"{"repos": {"example/repo": {"profile": "public"}}, "repos": {"example/other": {}}}"#,
+        ),
+        (
+            "top-level dup custom_terms",
+            r#"{"repos": {"example/repo": {"profile": "public"}}, "custom_terms": ["acme"], "custom_terms": []}"#,
+        ),
+        (
+            "top-level dup entropy",
+            r#"{"repos": {"example/repo": {}}, "entropy": {"generic": 30.0}, "entropy": {"generic": 3.0}}"#,
+        ),
+        (
+            "nested dup in repo conf",
+            r#"{"repos": {"example/repo": {"terms_only": false, "terms_only": true}}}"#,
+        ),
+        (
+            "nested dup in entropy",
+            r#"{"repos": {"example/repo": {}}, "entropy": {"generic": 30.0, "generic": 3.0}}"#,
+        ),
+        (
+            "nested dup in exempt",
+            r#"{"repos": {"example/repo": {"exempt": [{"paths": ["a/**"], "paths": ["b/**"]}]}}}"#,
+        ),
+        (
+            "nested dup in classes",
+            r#"{"repos": {"example/repo": {}}, "classes": {"net-ipv4": {}, "net-ipv4": {}}}"#,
+        ),
+        (
+            "escaped dup key",
+            r#"{"\u0072epos": {"example/repo": {}}, "repos": {"example/repo": {}}}"#,
+        ),
+    ];
+    for (desc, body) in cases {
+        let p = t.file(&format!("{}.json", desc.replace(' ', "_")), body);
+        assert_fail_with_token(&scan(&p, "example/repo", &akia_diff), "bad_policy", desc);
+        assert_fail_with_token(&scan(&p, "example/unlisted", &akia_diff), "bad_policy", &format!("{desc} (unlisted)"));
+    }
+}
+
+#[test]
+fn invalid_policy_repo_keys_exit_2() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let cases = [
+        ("empty key obj", r#"{"repos": {"": {}}}"#),
+        ("empty key null", r#"{"repos": {"": null}}"#),
+        ("underscore null", r#"{"repos": {"_comment": null}}"#),
+        ("underscore string", r#"{"repos": {"_comment": "note"}}"#),
+        ("underscore obj", r#"{"repos": {"_comment": {}}}"#),
+        ("underscore repo", r#"{"repos": {"_example/repo": {}}}"#),
+        ("trailing space", r#"{"repos": {"example/repo ": {"profile": "public"}}}"#),
+        ("leading space", r#"{"repos": {" example/repo": {}}}"#),
+        ("tab", r#"{"repos": {"example/repo\t": {}}}"#),
+        ("newline", r#"{"repos": {"example/repo\n": {}}}"#),
+        ("control char", r#"{"repos": {"example/repo\u0007": {}}}"#),
+        ("double slash", r#"{"repos": {"example//repo": {}}}"#),
+        ("trailing slash", r#"{"repos": {"example/repo/": {}}}"#),
+        ("leading slash", r#"{"repos": {"/repo": {}}}"#),
+        ("three segments", r#"{"repos": {"a/b/c": {}}}"#),
+        ("url key", r#"{"repos": {"https://github.com/example/repo": {}}}"#),
+        ("ssh key", r#"{"repos": {"git@github.com:example/repo": {}}}"#),
+        ("dot segment", r#"{"repos": {"example/.": {}}}"#),
+        ("dotdot segment", r#"{"repos": {"example/..": {}}}"#),
+        ("single dot", r#"{"repos": {".": {}}}"#),
+    ];
+    for (desc, body) in cases {
+        let p = t.file(&format!("{}.json", desc.replace(' ', "_")), body);
+        assert_fail_with_token(&scan(&p, "example/repo", TRIGGER_DIFF), "bad_policy", desc);
+        assert_fail_with_token(&scan(&p, "example/unlisted", TRIGGER_DIFF), "bad_policy", &format!("{desc} (unlisted)"));
+    }
+}
+
+#[test]
+fn invalid_repo_profile_exits_2() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let cases = [
+        ("Public capitalized", r#"{"custom_terms": ["acme"], "repos": {"example/repo": {"profile": "Public", "terms_only": true}}}"#),
+        ("pubilc typo", r#"{"custom_terms": ["acme"], "repos": {"example/repo": {"profile": "pubilc"}}}"#),
+        ("public trailing space", r#"{"repos": {"example/repo": {"profile": "public "}}}"#),
+        ("Private capitalized", r#"{"repos": {"example/repo": {"profile": "Private"}}}"#),
+        ("empty profile", r#"{"repos": {"example/repo": {"profile": ""}}}"#),
+        ("internal profile", r#"{"repos": {"example/repo": {"profile": "internal"}}}"#),
+        ("null profile", r#"{"repos": {"example/repo": {"profile": null}}}"#),
+    ];
+    for (desc, body) in cases {
+        let p = t.file(&format!("{}.json", desc.replace(' ', "_")), body);
+        assert_fail_with_token(&scan(&p, "example/repo", TRIGGER_DIFF), "bad_policy", desc);
+        assert_fail_with_token(&scan(&p, "example/unlisted", TRIGGER_DIFF), "bad_policy", &format!("{desc} (unlisted)"));
+    }
+}
+
+#[test]
+fn restricted_comment_keys_exit_2() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let cases = [
+        ("single underscore", r#"{"_": "ok", "repos": {"example/repo": {}}}"#),
+        ("double underscore", r#"{"__": "ok", "repos": {"example/repo": {}}}"#),
+        ("top-level non-string int", r#"{"_comment": 123, "repos": {"example/repo": {}}}"#),
+        ("top-level non-string obj", r#"{"_comment": {"a": 1}, "repos": {"example/repo": {}}}"#),
+        ("entropy non-string", r#"{"repos": {"example/repo": {}}, "entropy": {"_comment": 3.0}}"#),
+        ("repo conf non-string", r#"{"repos": {"example/repo": {"_note": null}}}"#),
+        ("exempt non-string", r#"{"repos": {"example/repo": {"exempt": [{"_note": [], "paths": ["docs/**"], "classes": ["net-*"]}]}}}"#),
+        ("shadow top repos", r#"{"_repos": "x", "repos": {"example/repo": {}}}"#),
+        ("shadow top custom_terms", r#"{"_custom_terms": "x", "repos": {"example/repo": {}}}"#),
+        ("shadow top double underscore", r#"{"__entropy": "x", "repos": {"example/repo": {}}}"#),
+        ("shadow entropy generic", r#"{"repos": {"example/repo": {}}, "entropy": {"_generic": "3.0"}}"#),
+        ("shadow repo profile", r#"{"repos": {"example/repo": {"_profile": "public"}}}"#),
+        ("shadow repo terms_only", r#"{"repos": {"example/repo": {"_terms_only": "true"}}}"#),
+        ("shadow exempt paths", r#"{"repos": {"example/repo": {"exempt": [{"_paths": "docs/**", "paths": ["docs/**"], "classes": ["net-*"]}]}}}"#),
+    ];
+    for (desc, body) in cases {
+        let p = t.file(&format!("{}.json", desc.replace(' ', "_")), body);
+        assert_fail_with_token(&scan(&p, "example/repo", TRIGGER_DIFF), "bad_policy", desc);
+        assert_fail_with_token(&scan(&p, "example/unlisted", TRIGGER_DIFF), "bad_policy", &format!("{desc} (unlisted)"));
+    }
 }

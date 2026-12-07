@@ -40,8 +40,23 @@ const ALLOWED_REPO_KEYS: [&str; 4] = ["profile", "exempt", "terms_only", "common
 const ALLOWED_EXEMPT_KEYS: [&str; 3] = ["paths", "classes", "why"];
 
 fn reject_unknown_keys(obj: &Map<String, Value>, allowed: &[&str], context: &str) -> Result<(), String> {
-    for key in obj.keys() {
-        if !key.starts_with('_') && !allowed.contains(&key.as_str()) {
+    for (key, val) in obj {
+        if key.starts_with('_') {
+            // `_` 始まりはコメント専用。単体 (`_` / `__`)・非文字列・既知キーの影 (`_custom_terms` 等) を
+            // 許すと、コメントアウトの混入や編集ミスが静かな無効化 (fail-open) になるため拒否する。
+            let base = key.trim_start_matches('_');
+            if base.is_empty() {
+                return Err(format!("invalid comment key in {context}: {key}"));
+            }
+            if !val.is_string() {
+                return Err(format!("comment key in {context} must be a string: {key}"));
+            }
+            if allowed.contains(&base) {
+                return Err(format!("comment key shadows known key in {context}: {key}"));
+            }
+            continue;
+        }
+        if !allowed.contains(&key.as_str()) {
             return Err(format!("unknown key in {context}: {key}"));
         }
     }
@@ -122,6 +137,7 @@ fn parse_policy(v: &Value) -> Result<Policy, String> {
     }
     let mut repos = HashMap::with_capacity(repos_obj.len());
     for (raw_key, val) in repos_obj {
+        validate_policy_repo_key(raw_key)?;
         let norm = raw_key.to_ascii_lowercase();
         if repos.contains_key(&norm) {
             return Err(format!("duplicate repo key after normalization: {norm}"));
@@ -133,7 +149,10 @@ fn parse_policy(v: &Value) -> Result<Policy, String> {
                 let exempts = parse_exempts(c)?;
                 let profile = match c.get("profile") {
                     None => None,
-                    Some(Value::String(s)) => Some(s.clone()),
+                    Some(Value::String(s)) => match s.as_str() {
+                        "public" | "private" => Some(s.clone()),
+                        _ => return Err(format!("repos[{raw_key}].profile must be \"public\" or \"private\"")),
+                    },
                     Some(_) => return Err(format!("repos[{raw_key}].profile must be a string")),
                 };
                 let terms_only = match c.get("terms_only") {
@@ -455,15 +474,36 @@ fn added_lines(diff: &str) -> Result<Vec<(String, u64, &str)>, String> {
     Ok(out)
 }
 
+fn is_valid_repo_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 fn validate_repo_arg(repo: &str) -> Result<(), String> {
-    if repo.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("--repo must not contain whitespace or control characters".into());
-    }
     let Some((owner, name)) = repo.split_once('/') else {
         return Err("--repo must be in owner/name format".into());
     };
-    if owner.is_empty() || name.is_empty() || name.contains('/') {
+    if name.contains('/') || !is_valid_repo_segment(owner) || !is_valid_repo_segment(name) {
         return Err("--repo must be in owner/name format".into());
+    }
+    Ok(())
+}
+
+fn validate_policy_repo_key(raw_key: &str) -> Result<(), String> {
+    // `_` 始まりはコメントキー混入と空 repos ガード回避を防ぐため拒否する (GitHub owner も `_` 始まり不可)。
+    // 単一トークン疑似エントリ ("slack") は許容しつつ、`/` を含む場合は CLI と同じ owner/name 形式を課す。
+    if raw_key.is_empty() || raw_key.starts_with('_') {
+        return Err(format!("invalid repo key in policy: {raw_key}"));
+    }
+    let valid = if raw_key.contains('/') {
+        validate_repo_arg(raw_key).is_ok()
+    } else {
+        is_valid_repo_segment(raw_key)
+    };
+    if !valid {
+        return Err(format!("invalid repo key in policy: {raw_key}"));
     }
     Ok(())
 }
@@ -492,9 +532,90 @@ fn parse_args(args: &[String]) -> Result<(String, String), String> {
     Ok((policy, repo))
 }
 
+/// `serde_json::Value` は同一オブジェクト内の重複キーを後勝ち上書きするため、
+/// 全階層で重複キーを拒否する `Deserialize` ラッパー経由で読み込む。
+struct NoDupValue(Value);
+
+impl<'de> serde::Deserialize<'de> for NoDupValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NoDupVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for NoDupVisitor {
+            type Value = NoDupValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(NoDupValue(Value::Bool(v)))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(NoDupValue(Value::Number(v.into())))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(NoDupValue(Value::Number(v.into())))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|n| NoDupValue(Value::Number(n)))
+                    .ok_or_else(|| E::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(NoDupValue(Value::String(v.to_owned())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(NoDupValue(Value::String(v)))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(NoDupValue(Value::Null))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(NoDupValue(Value::Null))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut vec = Vec::new();
+                while let Some(elem) = seq.next_element::<NoDupValue>()? {
+                    vec.push(elem.0);
+                }
+                Ok(NoDupValue(Value::Array(vec)))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut obj = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if obj.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!("duplicate JSON key: {key}")));
+                    }
+                    let val = map.next_value::<NoDupValue>()?;
+                    obj.insert(key, val.0);
+                }
+                Ok(NoDupValue(Value::Object(obj)))
+            }
+        }
+
+        deserializer.deserialize_any(NoDupVisitor)
+    }
+}
+
+fn parse_json_no_dup_keys(bytes: &[u8]) -> Result<Value, String> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let v = <NoDupValue as serde::Deserialize>::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(v.0)
+}
+
 fn load_policy(path: &str) -> Result<Value, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let v = parse_json_no_dup_keys(&bytes)?;
     if !v.is_object() {
         return Err("policy must be an object".into());
     }
@@ -767,10 +888,32 @@ mod tests {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(parse_args(&a(&["--policy", "p", "--repo=o/r"])), Ok(("p".into(), "o/r".into())));
         assert_eq!(parse_args(&a(&["--policy", "p", "--repo", "Owner/Repo"])), Ok(("p".into(), "Owner/Repo".into())));
+        assert_eq!(parse_args(&a(&["--policy", "p", "--repo", "Example123/repo_name.js"])), Ok(("p".into(), "Example123/repo_name.js".into())));
+        assert_eq!(parse_args(&a(&["--policy", "p", "--repo", "example.org/.github"])), Ok(("p".into(), "example.org/.github".into())));
+        assert_eq!(parse_args(&a(&["--policy", "p", "--repo", "example/_site"])), Ok(("p".into(), "example/_site".into())));
         assert!(parse_args(&a(&["--policy", "p"])).is_err());
         assert!(parse_args(&a(&["--policy"])).is_err());
         assert!(parse_args(&a(&["--x", "1"])).is_err());
-        for bad_repo in ["", "slack", "/r", "o/", "a/b/c", "o/r x", "o/r\t", "o/r\n", "o/r\0"] {
+        for bad_repo in [
+            "",
+            "slack",
+            "/r",
+            "o/",
+            "a/b/c",
+            "o/r x",
+            "o/r\t",
+            "o/r\n",
+            "o/r\0",
+            "git@github.com:o/r",
+            "o/r:x",
+            "o/.",
+            "o/..",
+            "./r",
+            "../r",
+            "o/r\u{200b}",
+            "o/r\u{feff}",
+            "Ｎekottyo/r",
+        ] {
             assert!(parse_args(&a(&["--policy", "p", "--repo", bad_repo])).is_err(), "{bad_repo:?}");
         }
     }
@@ -817,9 +960,39 @@ mod tests {
             json!({"repos": {"example/repo": {}}, "custom_term": ["acme"]}),
             json!({"repos": {"example/repo": {"terms-only": true}}}),
             json!({"repos": {"example/repo": {"exempt": [{"paths": ["docs/**"], "unknown": 1}]}}}),
+            json!({"repos": {"": {}}}),
+            json!({"repos": {"_comment": null}}),
+            json!({"repos": {"example/repo ": {}}}),
+            json!({"repos": {"example//repo": {}}}),
+            json!({"repos": {"example/..": {}}}),
+            json!({"repos": {"example/repo": {"profile": "Public"}}}),
+            json!({"repos": {"example/repo": {"profile": "pubilc"}}}),
+            json!({"repos": {"example/repo": {"profile": null}}}),
+            json!({"_": "ok", "repos": {"example/repo": {}}}),
+            json!({"_comment": 1, "repos": {"example/repo": {}}}),
+            json!({"_repos": "x", "repos": {"example/repo": {}}}),
+            json!({"repos": {"example/repo": {"_profile": "public"}}}),
+            json!({"repos": {"example/repo": {}}, "entropy": {"_generic": "3.0"}}),
+            json!({"repos": {"example/repo": {"exempt": [{"_paths": "a", "paths": ["a"]}]}}}),
         ] {
             assert!(parse_policy(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn parse_json_no_dup_keys_は_全階層で重複を拒否する() {
+        assert!(parse_json_no_dup_keys(br#"{"repos":{"a/b":{"profile":"public"}}}"#).is_ok());
+        for dup in [
+            br#"{"repos":{"a/b":{"profile":"public"},"a/b":null}}"#.as_slice(),
+            br#"{"repos":{"a/b":{"profile":"public"},"a/b":{"profile":"public","terms_only":true}}}"#.as_slice(),
+            br#"{"repos":{"a/b":{}},"repos":{"c/d":{}}}"#.as_slice(),
+            br#"{"repos":{"a/b":{"terms_only":false,"terms_only":true}}}"#.as_slice(),
+            br#"{"repos":{"a/b":{}},"entropy":{"generic":3.0,"generic":4.0}}"#.as_slice(),
+            br#"{"\u0072epos":{"a/b":{}},"repos":{"a/b":{}}}"#.as_slice(),
+        ] {
+            assert!(parse_json_no_dup_keys(dup).is_err(), "{}", String::from_utf8_lossy(dup));
+        }
+        assert!(parse_json_no_dup_keys(br#"{"repos":{"a/b":{}}} trailing"#).is_err());
     }
 
     #[test]
