@@ -60,6 +60,11 @@ fn missing_tool_input_is_allowed() {
 }
 
 #[test]
+fn missing_tool_name_is_allowed() {
+    assert_allowed(br#"{"tool_input":{"command":"gh pr create --title x"}}"#);
+}
+
+#[test]
 fn unknown_tool_is_allowed() {
     assert_allowed(br#"{"tool_name":"Write","tool_input":{}}"#);
 }
