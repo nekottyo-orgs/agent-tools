@@ -9,9 +9,62 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::cmdpos::{cmdpos_line, Mode};
+use crate::cmdpos::{cmdpos_match_offset, mask_pairs, slice_simple_command, Mode};
 
 pub const GH_POST_PREFIX: &str = r"(^|[^[:alnum:]_.-])gh([[:space:]]+-[^[:space:]]+([[:space:]]+[^-][^[:space:]]*)?)*[[:space:]]+";
+
+pub const CREATE_VALUE_FLAGS: &[&str] = &[
+    "-a",
+    "--assignee",
+    "-B",
+    "--base",
+    "-b",
+    "--body",
+    "-F",
+    "--body-file",
+    "-H",
+    "--head",
+    "--hostname",
+    "-l",
+    "--label",
+    "-m",
+    "--milestone",
+    "-p",
+    "--project",
+    "--recover",
+    "-R",
+    "--repo",
+    "-r",
+    "--reviewer",
+    "-T",
+    "--template",
+    "-t",
+    "--title",
+];
+
+pub const EDIT_VALUE_FLAGS: &[&str] = &[
+    "--add-assignee",
+    "--add-label",
+    "--add-project",
+    "--add-reviewer",
+    "-B",
+    "--base",
+    "-b",
+    "--body",
+    "-F",
+    "--body-file",
+    "--hostname",
+    "-m",
+    "--milestone",
+    "--remove-assignee",
+    "--remove-label",
+    "--remove-project",
+    "--remove-reviewer",
+    "-R",
+    "--repo",
+    "-t",
+    "--title",
+];
 
 fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("static regex"))
@@ -22,14 +75,6 @@ fn var_ref_re() -> &'static Regex {
     re(
         &R,
         r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
-    )
-}
-
-fn gh_cmd_any_re() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    re(
-        &R,
-        &format!(r"{GH_POST_PREFIX}(pr|issue|release|api)([[:space:]]|$)"),
     )
 }
 
@@ -364,9 +409,10 @@ pub fn effective_cwd(prefix: &str, cur: &str, home: &str, tmpdir: &str) -> Strin
 /// 実行位置にある `gh` コマンドの種別 (`"pr create"` 等) を返す。
 pub fn cmd_kind(cmd: &str) -> Option<String> {
     let pattern = format!(r"{GH_POST_PREFIX}(pr|issue|release|api)([[:space:]]|$)");
-    let n = cmdpos_line(cmd, &pattern, Mode::Execute)?;
-    let line = cmd.split('\n').nth(n - 1)?;
-    let m = gh_kind_re().find(line)?.as_str();
+    let offset = cmdpos_match_offset(cmd, &pattern, Mode::Execute)?;
+    let seg = slice_simple_command(cmd, offset);
+    let masked_seg = mask_pairs(seg);
+    let m = gh_kind_re().find(&masked_seg)?.as_str();
     let stripped = gh_strip_prefix_re().replace(m, "");
     let trimmed = stripped.trim();
     if trimmed.is_empty() {
@@ -379,61 +425,82 @@ pub fn cmd_kind(cmd: &str) -> Option<String> {
 /// 実行位置の `gh` から、その単純コマンドの終わりまで `(seg, prefix)` を返す。
 pub fn cmd_segment_and_prefix(cmd: &str) -> (String, String) {
     let pattern = format!(r"{GH_POST_PREFIX}(pr|issue|release|api)([[:space:]]|$)");
-    let Some(n) = cmdpos_line(cmd, &pattern, Mode::Execute) else {
+    let Some(offset) = cmdpos_match_offset(cmd, &pattern, Mode::Execute) else {
         return (cmd.to_string(), String::new());
     };
-    let lines: Vec<&str> = cmd.split('\n').collect();
-    let Some(&first_line) = lines.get(n - 1) else {
-        return (cmd.to_string(), String::new());
+    let seg = slice_simple_command(cmd, offset).to_string();
+    let prefix = cmd[..offset].to_string();
+    (seg, prefix)
+}
+
+/// トークン列から `long_flag` / `short_flag` の値を出現順に抽出する。
+/// 他の値を取るフラグ (`value_flags`) の直後の値トークンはフラグとして誤認しない。
+pub fn extract_flag_values_tokenized(
+    seg: &str,
+    long_flag: &str,
+    short_flag: Option<&str>,
+    value_flags: &[&str],
+) -> Vec<String> {
+    let tokens = tokenize(seg);
+    let long_eq = if long_flag.is_empty() {
+        None
+    } else {
+        Some(format!("{long_flag}="))
     };
-    let Some(m) = gh_cmd_any_re().find(first_line) else {
-        return (cmd.to_string(), String::new());
-    };
-    let m_str = m.as_str();
-    let rest_lines = lines[n - 1..].join("\n");
-    let after_m = &rest_lines[m.end()..];
-    let chars: Vec<char> = after_m.chars().collect();
-    let mut out = String::from(m_str);
-    let mut q: Option<char> = None;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if let Some(quote) = q {
-            if quote == '"' && c == '\\' {
-                out.push(c);
-                if i + 1 < chars.len() {
-                    i += 1;
-                    out.push(chars[i]);
-                }
+    let short_eq = short_flag.map(|sf| format!("{sf}="));
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if !long_flag.is_empty() && tok == long_flag {
+            if let Some(val) = tokens.get(i + 1) {
+                out.push(val.clone());
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(prefix) = long_eq.as_deref() {
+            if let Some(val) = tok.strip_prefix(prefix) {
+                out.push(val.to_string());
                 i += 1;
                 continue;
-            } else if c == quote {
-                q = None;
             }
-        } else {
-            match c {
-                '"' | '\'' => q = Some(c),
-                '\\' => {
-                    out.push(c);
-                    if i + 1 < chars.len() {
-                        i += 1;
-                        out.push(chars[i]);
-                    }
+        }
+        if let Some(sf) = short_flag {
+            if tok == sf {
+                if let Some(val) = tokens.get(i + 1) {
+                    out.push(val.clone());
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            if let Some(prefix) = short_eq.as_deref() {
+                if let Some(val) = tok.strip_prefix(prefix) {
+                    out.push(val.to_string());
                     i += 1;
                     continue;
                 }
-                ';' | '&' | '|' | '\n' => break,
-                _ => {}
+            }
+            if let Some(val) = tok.strip_prefix(sf) {
+                if !val.is_empty() {
+                    out.push(val.to_string());
+                    i += 1;
+                    continue;
+                }
             }
         }
-        out.push(c);
+        if value_flags.contains(&tok) {
+            i += 2;
+            continue;
+        }
         i += 1;
     }
-    let prefix = cmd
-        .split_once(&out)
-        .map(|(p, _)| p.to_string())
-        .unwrap_or_default();
-    (out, prefix)
+    out
 }
 
 fn has_escaped_newlines(body: &str) -> bool {
@@ -592,10 +659,19 @@ pub fn extract_create_body(
 /// `gh pr create` のトークン列から `--draft` / `-d` の最後の指定を読む。
 pub fn is_draft_command(seg: &str) -> bool {
     let mut draft = false;
+    let mut skip_next = false;
     for token in tokenize(seg) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if token == "--" {
+            break;
+        }
         match token.as_str() {
             "-d" | "--draft" | "-d=true" | "--draft=true" => draft = true,
-            "-d=false" | "--draft=false" => draft = false,
+            t if t.starts_with("-d=") || t.starts_with("--draft=") => draft = false,
+            t if CREATE_VALUE_FLAGS.contains(&t) => skip_next = true,
             _ => {}
         }
     }
@@ -714,5 +790,55 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn at8_cmd_segment_and_prefix_ignores_quoted_gh() {
+        let cmd = "echo \"gh pr create\" && gh pr create --body-file /tmp/b.md";
+        let (seg, prefix) = cmd_segment_and_prefix(cmd);
+        assert_eq!(seg, "gh pr create --body-file /tmp/b.md");
+        assert_eq!(prefix, "echo \"gh pr create\" && ");
+        assert_eq!(cmd_kind(cmd).as_deref(), Some("pr create"));
+
+        let kind_cmd = "echo \"gh issue list\" && gh pr create --body-file /tmp/b.md";
+        assert_eq!(cmd_kind(kind_cmd).as_deref(), Some("pr create"));
+    }
+
+    #[test]
+    fn draft_flag_skips_value_taking_flag_arguments() {
+        assert!(!is_draft_command("gh pr create --title \"--draft\""));
+        assert!(!is_draft_command("gh pr create --title \"fix -d bug\""));
+        assert!(is_draft_command("gh pr create --title \"--draft\" --draft"));
+    }
+
+    #[test]
+    fn extract_flag_values_tokenized_handles_combined_and_short_attached() {
+        assert_eq!(
+            extract_flag_values_tokenized(
+                "gh pr create --draft --reviewer copilot -r alice",
+                "--reviewer",
+                Some("-r"),
+                CREATE_VALUE_FLAGS,
+            ),
+            vec!["copilot".to_string(), "alice".to_string()]
+        );
+        assert_eq!(
+            extract_flag_values_tokenized(
+                "gh pr create --draft --title \"-r bob\" -ralice",
+                "--reviewer",
+                Some("-r"),
+                CREATE_VALUE_FLAGS,
+            ),
+            vec!["alice".to_string()]
+        );
+        assert_eq!(
+            extract_flag_values_tokenized(
+                "gh pr edit 123 -R owner/repo --add-reviewer alice",
+                "",
+                Some("-R"),
+                EDIT_VALUE_FLAGS,
+            ),
+            vec!["owner/repo".to_string()]
+        );
     }
 }

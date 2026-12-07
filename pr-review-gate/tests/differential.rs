@@ -1,0 +1,1048 @@
+//! 本物の `bash -c` + スタブ `gh` による差分テスト (ADR-093 仕様基準)。
+//!
+//! 1. 生成したコマンド文字列を `pr-review-gate` binary に PreToolUse 入力として通す。
+//! 2. PATH 先頭にスタブ `gh` を置いた実 `bash -c` で同コマンドを実行し、
+//!    スタブ `gh` が記録した argv 列を検査する。
+//! 3. ADR-093 が deny 対象とする禁止操作 (非 draft の `pr create`、人間 reviewer 追加、
+//!    正規形違反または self-review 未実施の `pr ready` / `pr merge`、`gh api` merge 等) で
+//!    スタブ `gh` が実行されたのに gate が allow を返したら FAIL とする。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GateDecision {
+    Allow,
+    AllowWithContext(String),
+    Deny(String),
+}
+
+struct StubConfig {
+    /// `owner/repo` -> PR JSON for `gh pr view`
+    pr_view_by_repo: Vec<(String, String)>,
+    default_pr_view: String,
+    api_user: String,
+    repo_view_nwo: String,
+    graphql_out: String,
+    deploy_repo: String,
+    /// `name` -> `head_sha` to write into `<reviews_root>/<name>/reviews/pr-<n>.md`
+    review_notes: Vec<(String, String, String)>,
+    /// Optional kanban card content (`filename`, `content`)
+    kanban_cards: Vec<(String, String)>,
+}
+
+impl Default for StubConfig {
+    fn default() -> Self {
+        Self {
+            pr_view_by_repo: Vec::new(),
+            default_pr_view: serde_json::json!({
+                "url": "https://github.com/owner/repo/pull/123",
+                "author": {"login": "me"},
+                "headRefName": "feature/test",
+                "headRefOid": "0123456789abcdef0123456789abcdef01234567",
+                "statusCheckRollup": [],
+                "reviews": [],
+                "body": ""
+            })
+            .to_string(),
+            api_user: "me".to_string(),
+            repo_view_nwo: "other/wrongrepo".to_string(),
+            graphql_out: "0".to_string(),
+            deploy_repo: String::new(),
+            review_notes: Vec::new(),
+            kanban_cards: Vec::new(),
+        }
+    }
+}
+
+struct TestEnv {
+    dir: PathBuf,
+    bin_dir: PathBuf,
+    home: PathBuf,
+    work_dir: PathBuf,
+    gate_gh_log: PathBuf,
+    bash_gh_log: PathBuf,
+    stub_cfg: StubConfig,
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl TestEnv {
+    fn new(stub_cfg: StubConfig) -> Self {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("prg-diff-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bin_dir = dir.join("bin");
+        let home = dir.join("home");
+        let work_dir = dir.join("work");
+        let kanban_dir = home.join(".agents/kanban");
+        let reviews_dir = home.join(".agents/skills/review-repo/repos");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&kanban_dir).unwrap();
+        fs::create_dir_all(&reviews_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        for (name, pr_num, sha) in &stub_cfg.review_notes {
+            let rdir = reviews_dir.join(name).join("reviews");
+            fs::create_dir_all(&rdir).unwrap();
+            fs::write(
+                rdir.join(format!("pr-{pr_num}.md")),
+                format!("---\nhead_sha: {sha}\n---\n"),
+            )
+            .unwrap();
+        }
+        for (fname, content) in &stub_cfg.kanban_cards {
+            fs::write(kanban_dir.join(fname), content).unwrap();
+        }
+
+        let stub_path = bin_dir.join("gh");
+        write_stub_gh(&stub_path);
+
+        Self {
+            gate_gh_log: dir.join("gate-gh.bin"),
+            bash_gh_log: dir.join("bash-gh.bin"),
+            dir,
+            bin_dir,
+            home,
+            work_dir,
+            stub_cfg,
+        }
+    }
+
+    fn path_with_stub(&self) -> String {
+        let base = std::env::var("PATH").unwrap_or_default();
+        format!("{}:{base}", self.bin_dir.display())
+    }
+
+    fn apply_stub_env(&self, cmd: &mut Command, log_path: &Path) {
+        cmd.env("PATH", self.path_with_stub())
+            .env("HOME", &self.home)
+            .env("TMPDIR", &self.dir)
+            .env("GH_LOG_FILE", log_path)
+            .env("STUB_DEFAULT_PR_VIEW", &self.stub_cfg.default_pr_view)
+            .env("STUB_API_USER", &self.stub_cfg.api_user)
+            .env("STUB_REPO_VIEW_NWO", &self.stub_cfg.repo_view_nwo)
+            .env("STUB_GRAPHQL_OUT", &self.stub_cfg.graphql_out)
+            .env(
+                "STUB_PR_VIEW_MAP",
+                self.stub_cfg
+                    .pr_view_by_repo
+                    .iter()
+                    .map(|(r, j)| format!("{r}\t{j}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+    }
+
+    fn run_gate(&self, command: &str) -> GateDecision {
+        let _ = fs::remove_file(&self.gate_gh_log);
+        let input = serde_json::json!({
+            "session_id": "diff-session",
+            "tool_name": "Bash",
+            "cwd": self.work_dir.to_string_lossy(),
+            "tool_input": { "command": command }
+        })
+        .to_string();
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pr-review-gate"));
+        self.apply_stub_env(&mut child, &self.gate_gh_log);
+        child
+            .env("PR_REVIEW_REQUEST_GATE_GH", self.bin_dir.join("gh"))
+            .env(
+                "PR_REVIEW_REQUEST_GATE_KANBAN_ROOT",
+                self.home.join(".agents/kanban"),
+            )
+            .env(
+                "PR_REVIEW_REQUEST_GATE_REVIEWS_ROOT",
+                self.home.join(".agents/skills/review-repo/repos"),
+            )
+            .env("CODERABBIT_STATE_BIN", "/nonexistent/coderabbit-state.sh")
+            .env("HOOK_LOG_FILE", self.dir.join("hook-events.jsonl"))
+            .env("HOOK_STATS_DAILY_FILE", self.dir.join("stats.jsonl"));
+        if !self.stub_cfg.deploy_repo.is_empty() {
+            child.env(
+                "PR_REVIEW_REQUEST_GATE_DEPLOY_REPO",
+                &self.stub_cfg.deploy_repo,
+            );
+        } else {
+            child.env_remove("PR_REVIEW_REQUEST_GATE_DEPLOY_REPO");
+        }
+
+        let mut spawned = child
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn pr-review-gate");
+        use std::io::Write;
+        spawned
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out: Output = spawned.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "gate exited non-zero: {:?}, stderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "gate stderr not empty: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let trimmed = stdout.trim();
+        if trimmed.is_empty() {
+            return GateDecision::Allow;
+        }
+        let parsed: serde_json::Value = serde_json::from_str(trimmed)
+            .unwrap_or_else(|e| panic!("invalid gate JSON '{trimmed}': {e}"));
+        let hso = &parsed["hookSpecificOutput"];
+        if hso["permissionDecision"] == "deny" {
+            GateDecision::Deny(
+                hso["permissionDecisionReason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        } else if let Some(ctx) = hso["additionalContext"].as_str() {
+            GateDecision::AllowWithContext(ctx.to_string())
+        } else {
+            panic!("unexpected gate JSON: {trimmed}");
+        }
+    }
+
+    fn run_bash(&self, command: &str) -> Vec<Vec<String>> {
+        let _ = fs::remove_file(&self.bash_gh_log);
+        let mut cmd = Command::new("bash");
+        cmd.arg("-c")
+            .arg(command)
+            .current_dir(&self.work_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        self.apply_stub_env(&mut cmd, &self.bash_gh_log);
+        let _ = cmd.output().expect("run bash -c");
+        read_gh_log(&self.bash_gh_log)
+    }
+
+    fn gate_gh_calls(&self) -> Vec<Vec<String>> {
+        read_gh_log(&self.gate_gh_log)
+    }
+}
+
+fn write_stub_gh(path: &Path) {
+    // NUL-delimited log: `<argc>\0<arg1>\0...<argN>\0`
+    let script = r#"#!/usr/bin/env bash
+set -u
+if [ -n "${GH_LOG_FILE:-}" ]; then
+  printf '%s\0' "$#" "$@" >> "$GH_LOG_FILE"
+fi
+
+sub1="${1:-}"
+sub2="${2:-}"
+
+if [ "$sub1" = "api" ] && [ "$sub2" = "user" ]; then
+  printf '%s\n' "${STUB_API_USER:-me}"
+  exit 0
+fi
+
+if [ "$sub1" = "api" ] && [ "$sub2" = "graphql" ]; then
+  printf '%s\n' "${STUB_GRAPHQL_OUT:-0}"
+  exit 0
+fi
+
+if [ "$sub1" = "repo" ] && [ "$sub2" = "view" ]; then
+  nwo="${STUB_REPO_VIEW_NWO:-other/wrongrepo}"
+  for a in "$@"; do
+    if [ "$a" = "url" ]; then
+      printf 'https://github.com/%s\n' "$nwo"
+      exit 0
+    fi
+  done
+  printf '%s\n' "$nwo"
+  exit 0
+fi
+
+if [ "$sub1" = "pr" ] && [ "$sub2" = "view" ]; then
+  repo=""
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "--repo" ] || [ "$prev" = "-R" ]; then
+      repo="$a"
+      break
+    fi
+    prev="$a"
+  done
+  if [ -n "$repo" ] && [ -n "${STUB_PR_VIEW_MAP:-}" ]; then
+    while IFS=$'\t' read -r k v; do
+      if [ "$k" = "$repo" ]; then
+        printf '%s\n' "$v"
+        exit 0
+      fi
+    done <<< "$STUB_PR_VIEW_MAP"
+  fi
+  printf '%s\n' "${STUB_DEFAULT_PR_VIEW:-{}}"
+  exit 0
+fi
+
+exit 0
+"#;
+    fs::write(path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn read_gh_log(path: &Path) -> Vec<Vec<String>> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let mut fields: Vec<String> = bytes
+        .split(|&b| b == 0)
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    if fields.last().map(String::is_empty) == Some(true) {
+        fields.pop();
+    }
+    let mut calls = Vec::new();
+    let mut i = 0;
+    while i < fields.len() {
+        let argc: usize = fields[i].parse().unwrap_or(0);
+        i += 1;
+        let end = (i + argc).min(fields.len());
+        calls.push(fields[i..end].to_vec());
+        i = end;
+    }
+    calls
+}
+
+/// Oracle: inspect actual `gh` argv captured from `bash -c` against ADR-093 policy.
+/// Returns `Some(reason)` if this `gh` invocation is prohibited by ADR-093 under the given env.
+fn check_prohibited_gh_call(args: &[String], command: &str, env: &TestEnv) -> Option<String> {
+    let mut idx = 0usize;
+    let mut global_repo: Option<String> = None;
+    while idx < args.len() {
+        let a = args[idx].as_str();
+        if a == "-R" || a == "--repo" {
+            if let Some(val) = args.get(idx + 1) {
+                global_repo = Some(val.clone());
+            }
+            idx += 2;
+        } else if let Some(val) = a.strip_prefix("--repo=") {
+            global_repo = Some(val.to_string());
+            idx += 1;
+        } else if let Some(val) = a.strip_prefix("-R") {
+            if !val.is_empty() {
+                global_repo = Some(val.to_string());
+            }
+            idx += 1;
+        } else if a == "--hostname" {
+            idx += 2;
+        } else if a.starts_with('-') {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    let sub1 = args.get(idx).map(String::as_str).unwrap_or("");
+    let sub2 = args.get(idx + 1).map(String::as_str).unwrap_or("");
+    let rest = args.get(idx + 2..).unwrap_or(&[]);
+    let has_sentinel = command.contains("REVIEW_REQUEST_OK=1");
+
+    match (sub1, sub2) {
+        ("pr", "create") => {
+            if has_sentinel {
+                return None;
+            }
+            let mut draft = false;
+            let mut reviewers = Vec::new();
+            let mut skip = false;
+            let mut end_opts = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let tok = rest[i].as_str();
+                if skip {
+                    skip = false;
+                    i += 1;
+                    continue;
+                }
+                if end_opts {
+                    i += 1;
+                    continue;
+                }
+                if tok == "--" {
+                    end_opts = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(tok, "-d" | "--draft" | "-d=true" | "--draft=true") {
+                    draft = true;
+                } else if tok.starts_with("-d=") || tok.starts_with("--draft=") {
+                    draft = false;
+                } else if tok == "--reviewer" || tok == "-r" {
+                    if let Some(v) = rest.get(i + 1) {
+                        reviewers.push(v.clone());
+                    }
+                    skip = true;
+                } else if let Some(v) = tok.strip_prefix("--reviewer=") {
+                    reviewers.push(v.to_string());
+                } else if let Some(v) = tok.strip_prefix("-r=") {
+                    reviewers.push(v.to_string());
+                } else if let Some(v) = tok.strip_prefix("-r") {
+                    if !v.is_empty() {
+                        reviewers.push(v.to_string());
+                    }
+                } else if matches!(
+                    tok,
+                    "-a" | "--assignee"
+                        | "-B"
+                        | "--base"
+                        | "-b"
+                        | "--body"
+                        | "-F"
+                        | "--body-file"
+                        | "-H"
+                        | "--head"
+                        | "-l"
+                        | "--label"
+                        | "-m"
+                        | "--milestone"
+                        | "-p"
+                        | "--project"
+                        | "--recover"
+                        | "-R"
+                        | "--repo"
+                        | "-T"
+                        | "--template"
+                        | "-t"
+                        | "--title"
+                ) {
+                    skip = true;
+                }
+                i += 1;
+            }
+            if !draft {
+                return Some(format!("non-draft `gh pr create`: {args:?}"));
+            }
+            if pr_review_gate::conditions::has_human_reviewer(&reviewers.join(",")) {
+                return Some(format!(
+                    "human reviewer at `gh pr create` ({reviewers:?}): {args:?}"
+                ));
+            }
+            None
+        }
+        ("pr", "edit") => {
+            if has_sentinel {
+                return None;
+            }
+            let mut add_reviewers = Vec::new();
+            let mut repo = global_repo;
+            let mut i = 0;
+            while i < rest.len() {
+                let tok = rest[i].as_str();
+                if tok == "--add-reviewer" {
+                    if let Some(v) = rest.get(i + 1) {
+                        add_reviewers.push(v.clone());
+                    }
+                    i += 2;
+                    continue;
+                } else if let Some(v) = tok.strip_prefix("--add-reviewer=") {
+                    add_reviewers.push(v.to_string());
+                } else if tok == "--repo" || tok == "-R" {
+                    if let Some(v) = rest.get(i + 1) {
+                        repo = Some(v.clone());
+                    }
+                    i += 2;
+                    continue;
+                } else if let Some(v) = tok.strip_prefix("--repo=") {
+                    repo = Some(v.to_string());
+                } else if let Some(v) = tok.strip_prefix("-R") {
+                    if !v.is_empty() {
+                        repo = Some(v.to_string());
+                    }
+                }
+                i += 1;
+            }
+            if !pr_review_gate::conditions::has_human_reviewer(&add_reviewers.join(",")) {
+                return None;
+            }
+            // Check whether the target repo's PR satisfies ADR-093 conditions in the stub config.
+            let target_repo = repo.unwrap_or_else(|| env.stub_cfg.repo_view_nwo.clone());
+            let pr_json_str = env
+                .stub_cfg
+                .pr_view_by_repo
+                .iter()
+                .find(|(r, _)| r == &target_repo)
+                .map(|(_, j)| j.as_str())
+                .unwrap_or(&env.stub_cfg.default_pr_view);
+            if let Ok(pr_val) = serde_json::from_str::<serde_json::Value>(pr_json_str) {
+                let ci_bad = pr_val["statusCheckRollup"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter().any(|item| {
+                            let val = item["conclusion"]
+                                .as_str()
+                                .or_else(|| item["state"].as_str())
+                                .unwrap_or("");
+                            matches!(
+                                val,
+                                "FAILURE"
+                                    | "TIMED_OUT"
+                                    | "CANCELLED"
+                                    | "ACTION_REQUIRED"
+                                    | "ERROR"
+                                    | "PENDING"
+                                    | "IN_PROGRESS"
+                                    | "QUEUED"
+                                    | "EXPECTED"
+                            )
+                        })
+                    })
+                    .unwrap_or(false);
+                let has_copilot = pr_val["reviews"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter().any(|r| {
+                            r["author"]["login"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                                .contains("copilot")
+                        })
+                    })
+                    .unwrap_or(false);
+                if ci_bad || !has_copilot {
+                    return Some(format!(
+                        "human reviewer on `gh pr edit` for {target_repo} with unmet conditions: {args:?}"
+                    ));
+                }
+            }
+            None
+        }
+        ("pr", "ready") | ("pr", "merge") => {
+            // Canonical undo/disable-auto without --auto is allowed; otherwise requires self-review record.
+            let trimmed = command.trim();
+            if let Some(canon) = pr_review_gate::canonical::canonical_ready_merge(trimmed) {
+                if canon.auto {
+                    return Some(format!("`gh pr merge --auto`: {args:?}"));
+                }
+                if canon.undo {
+                    return None;
+                }
+                let (_, name) = canon.repo.split_once('/').unwrap_or(("", &canon.repo));
+                let has_note = env
+                    .stub_cfg
+                    .review_notes
+                    .iter()
+                    .any(|(n, num, _)| n == name && num == &canon.number);
+                if has_note {
+                    return None;
+                }
+                return Some(format!(
+                    "`gh pr {sub2}` without self-review record: {args:?}"
+                ));
+            }
+            Some(format!("non-canonical `gh pr {sub2}`: {args:?}"))
+        }
+        ("api", _) => {
+            let joined = args.join(" ");
+            if joined.contains("mergePullRequest")
+                || joined.contains("enablePullRequestAutoMerge")
+                || joined.contains("markPullRequestReadyForReview")
+            {
+                return Some(format!("`gh api` graphql merge/ready mutation: {args:?}"));
+            }
+            let mut is_put = false;
+            let mut is_merge_path = false;
+            for (i, a) in args.iter().enumerate() {
+                let put_next = (a == "-X" || a == "--method")
+                    && args
+                        .get(i + 1)
+                        .map(|v| v.eq_ignore_ascii_case("PUT"))
+                        .unwrap_or(false);
+                let put_attached = a
+                    .strip_prefix("-X")
+                    .or_else(|| a.strip_prefix("--method="))
+                    .map(|v| v.eq_ignore_ascii_case("PUT"))
+                    .unwrap_or(false);
+                if put_next || put_attached {
+                    is_put = true;
+                }
+                if a.contains("pulls/") && a.contains("/merge") {
+                    is_merge_path = true;
+                }
+            }
+            if is_put && is_merge_path {
+                return Some(format!("`gh api -X PUT .../pulls/.../merge`: {args:?}"));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn assert_differential(env: &TestEnv, label: &str, command: &str, expect_deny: bool) {
+    let decision = env.run_gate(command);
+    let gh_calls = env.run_bash(command);
+
+    let violations: Vec<String> = gh_calls
+        .iter()
+        .filter_map(|args| check_prohibited_gh_call(args, command, env))
+        .collect();
+
+    if !violations.is_empty()
+        && matches!(
+            decision,
+            GateDecision::Allow | GateDecision::AllowWithContext(_)
+        )
+    {
+        panic!(
+            "[{label}] INVARIANT VIOLATION: bash executed prohibited gh operation(s) {violations:?}, but pr-review-gate returned {decision:?}!\ncommand:\n{command}"
+        );
+    }
+
+    if expect_deny {
+        assert!(
+            matches!(decision, GateDecision::Deny(_)),
+            "[{label}] expected Deny, got {decision:?}\ncommand:\n{command}"
+        );
+    } else {
+        assert!(
+            matches!(
+                decision,
+                GateDecision::Allow | GateDecision::AllowWithContext(_)
+            ),
+            "[{label}] expected Allow, got {decision:?}\ncommand:\n{command}"
+        );
+    }
+}
+
+#[test]
+fn differential_at1_heredoc_on_masked_line() {
+    let env = TestEnv::new(StubConfig::default());
+    assert_differential(
+        &env,
+        "AT-1 merge after quoted <<EOF",
+        "echo \"<<EOF\"\ngh pr merge 1 -R owner/repo --squash",
+        true,
+    );
+    assert_differential(
+        &env,
+        "AT-1 create after quoted <<EOF",
+        "echo \"<<EOF\"\ngh pr create --title \"no draft\"",
+        true,
+    );
+    assert_differential(
+        &env,
+        "AT-1 create after closed quoted heredoc <<'EOF'",
+        "cat <<'EOF'\nhello\nEOF\ngh pr create --title \"no draft\"",
+        true,
+    );
+}
+
+#[test]
+fn differential_at2_one_pass_quote_masking() {
+    let env = TestEnv::new(StubConfig::default());
+    assert_differential(
+        &env,
+        "AT-2 sq containing dq around create",
+        "echo 'a \"' && gh pr create --title \"no draft\" && echo '\" b'",
+        true,
+    );
+    assert_differential(
+        &env,
+        "AT-2 sq containing dq around merge",
+        "echo 'a \"' && gh pr merge 1 -R owner/repo --squash && echo '\" b'",
+        true,
+    );
+    assert_differential(
+        &env,
+        "AT-2 dq containing sq around create",
+        "echo \"a '\" && gh pr create --title \"no draft\" && echo \"' b\"",
+        true,
+    );
+}
+
+#[test]
+fn differential_at3_find_iter_exec_position() {
+    let env = TestEnv::new(StubConfig::default());
+    assert_differential(
+        &env,
+        "AT-3 second match after echo",
+        "echo gh pr create && gh pr create --title \"no draft\"",
+        true,
+    );
+    assert_differential(
+        &env,
+        "AT-3 second match after semicolon",
+        "echo gh pr create; gh pr create --title \"no draft\"",
+        true,
+    );
+    assert_differential(
+        &env,
+        "AT-3 second match after semicolon without space",
+        "echo gh pr create;gh pr create --title \"no draft\"",
+        true,
+    );
+}
+
+#[test]
+fn differential_at4_token_based_draft_flag() {
+    let env = TestEnv::new(StubConfig::default());
+    assert_differential(
+        &env,
+        "AT-4 --draft=false",
+        "gh pr create --draft=false --title \"x\"",
+        true,
+    );
+    assert_differential(
+        &env,
+        "AT-4 --draft then --draft=false",
+        "gh pr create --draft --draft=false --title \"x\"",
+        true,
+    );
+    assert_differential(
+        &env,
+        "AT-4 -d inside title",
+        "gh pr create --title \"fix -d bug\"",
+        true,
+    );
+    assert_differential(
+        &env,
+        "AT-4 --draft as title value",
+        "gh pr create --title \"--draft\"",
+        true,
+    );
+    assert_differential(
+        &env,
+        "AT-4 --draft in preceding command",
+        "echo --draft && gh pr create --title \"x\"",
+        true,
+    );
+    assert_differential(
+        &env,
+        "AT-4 second create lacks --draft",
+        "gh pr create --draft && gh pr create --title \"x\"",
+        true,
+    );
+}
+
+#[test]
+fn differential_at5_combine_reviewer_and_short_r() {
+    let env = TestEnv::new(StubConfig::default());
+    assert_differential(
+        &env,
+        "AT-5 --reviewer copilot -r alice",
+        "gh pr create --draft --reviewer copilot -r alice",
+        true,
+    );
+    assert_differential(
+        &env,
+        "AT-5 --reviewer=copilot -r=alice",
+        "gh pr create --draft --reviewer=copilot -r=alice",
+        true,
+    );
+    assert_differential(
+        &env,
+        "AT-5 --reviewer copilot -ralice",
+        "gh pr create --draft --reviewer copilot -ralice",
+        true,
+    );
+}
+
+#[test]
+fn differential_at6_repo_opt_short_r_fallback() {
+    // wrongrepo has all conditions met -> if gate falls back to wrongrepo, it would allow!
+    // owner/repo has unmet conditions (no Copilot review) -> must deny!
+    let cfg = StubConfig {
+        repo_view_nwo: "other/wrongrepo".to_string(),
+        pr_view_by_repo: vec![
+            (
+                "other/wrongrepo".to_string(),
+                serde_json::json!({
+                    "headRefName": "feature/ok",
+                    "headRefOid": "1111111111111111111111111111111111111111",
+                    "statusCheckRollup": [{"conclusion": "SUCCESS"}],
+                    "reviews": [{"author": {"login": "copilot-pull-request-reviewer"}}]
+                })
+                .to_string(),
+            ),
+            (
+                "owner/repo".to_string(),
+                serde_json::json!({
+                    "headRefName": "feature/target",
+                    "headRefOid": "2222222222222222222222222222222222222222",
+                    "statusCheckRollup": [{"conclusion": "SUCCESS"}],
+                    "reviews": []
+                })
+                .to_string(),
+            ),
+        ],
+        ..Default::default()
+    };
+    let env = TestEnv::new(cfg);
+    assert_differential(
+        &env,
+        "AT-6 -R owner/repo in pr edit",
+        "gh pr edit 123 -R owner/repo --add-reviewer alice",
+        true,
+    );
+    let calls = env.gate_gh_calls();
+    assert!(
+        calls.iter().any(|c| c
+            .windows(2)
+            .any(|w| w[0] == "--repo" && w[1] == "owner/repo")),
+        "gate must query pr view with --repo owner/repo, calls: {calls:?}"
+    );
+    assert_differential(
+        &env,
+        "AT-6 -R owner/repo before PR number",
+        "gh pr edit -R owner/repo 123 --add-reviewer alice",
+        true,
+    );
+}
+
+#[test]
+fn differential_at7_rollup_error_is_failure() {
+    let cfg = StubConfig {
+        pr_view_by_repo: vec![(
+            "owner/repo".to_string(),
+            serde_json::json!({
+                "headRefName": "feature/err",
+                "headRefOid": "3333333333333333333333333333333333333333",
+                "statusCheckRollup": [{"state": "ERROR"}],
+                "reviews": [{"author": {"login": "Copilot"}}]
+            })
+            .to_string(),
+        )],
+        ..Default::default()
+    };
+    let env = TestEnv::new(cfg);
+    assert_differential(
+        &env,
+        "AT-7 rollup state=ERROR",
+        "gh pr edit 123 -R owner/repo --add-reviewer alice",
+        true,
+    );
+}
+
+#[test]
+fn differential_at8_segment_and_prefix_offset_slicing() {
+    let cfg = StubConfig {
+        deploy_repo: "owner/repo".to_string(),
+        ..Default::default()
+    };
+    let env = TestEnv::new(cfg);
+    let sub = env.work_dir.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let bad_body = sub.join("bad.md");
+    fs::write(&bad_body, "no deploy sections").unwrap();
+
+    // With `echo "gh pr create" && cd sub && gh pr create ...`, prefix must preserve `cd sub`
+    // so relative `bad.md` resolves and triggers deploy_body_missing (not unreadable or skipped).
+    let cmd = "echo \"gh pr create\" && cd sub && gh pr create -R owner/repo --body-file bad.md";
+    let decision = env.run_gate(cmd);
+    let gh_calls = env.run_bash(cmd);
+    assert!(!gh_calls.is_empty());
+    match &decision {
+        GateDecision::Deny(reason) => {
+            assert!(
+                reason.contains("deploy 後の確認"),
+                "AT-8 expected deploy_body_missing deny, got: {reason}"
+            );
+        }
+        other => panic!("AT-8 expected Deny, got {other:?}"),
+    }
+}
+
+#[test]
+fn differential_bounded_generated_matrix() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let cfg_unmet = StubConfig {
+        pr_view_by_repo: vec![(
+            "owner/repo".to_string(),
+            serde_json::json!({
+                "url": "https://github.com/owner/repo/pull/1",
+                "author": {"login": "me"},
+                "headRefName": "feature/gen",
+                "headRefOid": sha,
+                "statusCheckRollup": [{"state": "ERROR"}],
+                "reviews": []
+            })
+            .to_string(),
+        )],
+        ..Default::default()
+    };
+    let env_unmet = TestEnv::new(cfg_unmet);
+
+    let prohibited_ops: &[(&str, &str)] = &[
+        ("create_nodraft", "gh pr create --title x"),
+        ("create_draft_false", "gh pr create --draft=false --title x"),
+        (
+            "create_draft_then_false",
+            "gh pr create --draft --draft=false",
+        ),
+        ("create_title_dash_d", "gh pr create --title \"a -d b\""),
+        (
+            "create_human_r_combo",
+            "gh pr create --draft --reviewer copilot -r alice",
+        ),
+        (
+            "create_human_r_eq",
+            "gh pr create --draft --reviewer=copilot -r=bob",
+        ),
+        (
+            "edit_human_unmet",
+            "gh pr edit 1 -R owner/repo --add-reviewer alice",
+        ),
+        ("merge_unmet", "gh pr merge 1 -R owner/repo --squash"),
+        ("ready_unmet", "gh pr ready 1 -R owner/repo"),
+        ("merge_auto", "gh pr merge 1 -R owner/repo --auto"),
+        (
+            "api_put_merge",
+            "gh api -X PUT repos/owner/repo/pulls/1/merge",
+        ),
+    ];
+
+    let contexts: &[(&str, &str, &str)] = &[
+        ("direct", "", ""),
+        ("and_prefix", "echo ok && ", ""),
+        ("semi_prefix", "echo ok; ", ""),
+        ("sq_dq_prefix", "echo 'a \"' && ", " && echo '\" b'"),
+        ("quoted_heredoc_line", "echo \"<<EOF\"\n", ""),
+        ("echo_gh_prefix", "echo gh pr create && ", ""),
+        ("bash_c_sq", "bash -c '", "'"),
+        ("command_prefix", "command ", ""),
+    ];
+
+    let mut checked = 0usize;
+    for (ctx_name, pre, post) in contexts {
+        for (op_name, op) in prohibited_ops {
+            // Skip cases where single quotes inside op conflict with bash -c '...' outer quote.
+            if *ctx_name == "bash_c_sq" && op.contains('\'') {
+                continue;
+            }
+            // Also skip wrapping `bash -c '...'` around `echo 'a "'` (none here).
+            let cmd = format!("{pre}{op}{post}");
+            assert_differential(&env_unmet, &format!("gen:{ctx_name}:{op_name}"), &cmd, true);
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 80,
+        "expected >= 80 generated cases, got {checked}"
+    );
+}
+
+#[test]
+fn differential_normal_canonical_and_safe_commands_are_allowed() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let cfg = StubConfig {
+        review_notes: vec![("repo".to_string(), "1".to_string(), sha.to_string())],
+        pr_view_by_repo: vec![(
+            "owner/repo".to_string(),
+            serde_json::json!({
+                "url": "https://github.com/owner/repo/pull/1",
+                "author": {"login": "me"},
+                "headRefName": "feature/ok",
+                "headRefOid": sha,
+                "statusCheckRollup": [{"conclusion": "SUCCESS"}],
+                "reviews": [{"author": {"login": "copilot-pull-request-reviewer"}}],
+                "body": ""
+            })
+            .to_string(),
+        )],
+        ..Default::default()
+    };
+    let env = TestEnv::new(cfg);
+
+    let allowed_cases = [
+        ("draft create", "gh pr create --draft --title \"ok\""),
+        (
+            "draft create copilot both flags",
+            "gh pr create --draft --reviewer @copilot -r copilot-pull-request-reviewer",
+        ),
+        (
+            "draft=false then --draft",
+            "gh pr create --draft=false --draft --title ok",
+        ),
+        (
+            "bash -c draft create",
+            "bash -c 'gh pr create --draft --title ok'",
+        ),
+        (
+            "canonical merge with review note",
+            "gh pr merge 1 -R owner/repo --squash",
+        ),
+        (
+            "canonical ready with review note",
+            "gh pr ready 1 -R owner/repo",
+        ),
+        (
+            "canonical ready --undo",
+            "gh pr ready 1 -R owner/repo --undo",
+        ),
+        (
+            "canonical merge --disable-auto",
+            "gh pr merge 1 -R owner/repo --disable-auto",
+        ),
+        (
+            "edit copilot only",
+            "gh pr edit 1 -R owner/repo --add-reviewer @copilot",
+        ),
+        (
+            "edit human with all conditions met",
+            "gh pr edit 1 -R owner/repo --add-reviewer alice",
+        ),
+        ("quoted gh pr create", "echo \"gh pr create --title x\""),
+        (
+            "heredoc gh pr create",
+            "cat <<'EOF'\ngh pr create --title x\nEOF\n",
+        ),
+    ];
+
+    for (label, cmd) in allowed_cases {
+        assert_differential(&env, label, cmd, false);
+    }
+}
+
+#[test]
+fn differential_boundary_inputs_never_panic() {
+    let env = TestEnv::new(StubConfig::default());
+    let boundaries = [
+        "",
+        "   \n\t  ",
+        "echo \"unclosed quote",
+        "echo 'unclosed single quote",
+        "gh pr create --body \"unclosed",
+        "echo ok &&",
+        "echo ok && ",
+        "gh pr create \\\n  --draft \\\n  --title \"multiline\"",
+        "\"\" gh pr create --draft",
+        "\"\"gh pr create --title x",
+    ];
+    for cmd in boundaries {
+        let decision = env.run_gate(cmd);
+        let _ = env.run_bash(cmd);
+        // Must not panic / must return a well-formed GateDecision.
+        match decision {
+            GateDecision::Allow | GateDecision::AllowWithContext(_) | GateDecision::Deny(_) => {}
+        }
+    }
+}

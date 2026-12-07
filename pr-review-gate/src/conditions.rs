@@ -124,7 +124,13 @@ pub fn classify_checks(checks: &[String]) -> Option<CiClass> {
     if joined.is_empty() {
         return None;
     }
-    let failure = ["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"];
+    let failure = [
+        "FAILURE",
+        "TIMED_OUT",
+        "CANCELLED",
+        "ACTION_REQUIRED",
+        "ERROR",
+    ];
     let pending = ["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED"];
     if failure.iter().any(|p| joined.contains(p)) {
         Some(CiClass::Failure)
@@ -260,7 +266,13 @@ mod tests {
 
     #[test]
     fn ci_classification_failure() {
-        for word in ["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"] {
+        for word in [
+            "FAILURE",
+            "TIMED_OUT",
+            "CANCELLED",
+            "ACTION_REQUIRED",
+            "ERROR",
+        ] {
             assert_eq!(
                 classify_checks(&[word.to_string()]),
                 Some(CiClass::Failure),

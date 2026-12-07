@@ -25,10 +25,10 @@ use serde::Serialize;
 use serde_json::Value;
 
 use canonical::{canonical_ready_merge, Action, Method};
-use cmdpos::{cmdpos_line, Mode};
+use cmdpos::{cmdpos_line, extract_exec_segments, Mode};
 use conditions::{
-    check_classification, classify_checks, count_pending_items, extract_flag_values_all,
-    find_linked_kanban, has_human_reviewer, note_has_head_sha, CiClass,
+    check_classification, classify_checks, count_pending_items, find_linked_kanban,
+    has_human_reviewer, note_has_head_sha, CiClass,
 };
 use deploy_body::deploy_body_is_missing;
 use gh::{run_command_with_timeout, CommandGh, ExecResult, GhRunner};
@@ -226,8 +226,10 @@ impl<'a> Gate<'a> {
 
         let create_pat = format!(r"{GH_PREFIX}pr[[:space:]]+create([[:space:]]|$)");
         let edit_pat = format!(r"{GH_PREFIX}pr[[:space:]]+edit([[:space:]]|$)");
-        let is_create = cmdpos_line(&cmd, &create_pat, Mode::Execute).is_some();
-        let is_edit = cmdpos_line(&cmd, &edit_pat, Mode::Execute).is_some();
+        let create_segs = extract_exec_segments(&cmd, &create_pat);
+        let edit_segs = extract_exec_segments(&cmd, &edit_pat);
+        let is_create = !create_segs.is_empty();
+        let is_edit = !edit_segs.is_empty();
         if !is_create && !is_edit {
             return None;
         }
@@ -248,45 +250,78 @@ impl<'a> Gate<'a> {
                 .and_then(|ctx| self.allow_context(session, "deploy_body_draft", &ctx));
         }
 
-        let repo_opt = extract_flag_values_all(&cmd, "--repo")
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-
         if is_create {
-            let draft_flag = has_draft_flag(&cmd);
-            if !draft_flag {
+            if !create_segs
+                .iter()
+                .all(|seg| bash_post::is_draft_command(seg))
+            {
                 return self.deny(session, NO_DRAFT.to_string(), "no_draft");
             }
-            let mut reviewers = extract_flag_values_all(&cmd, "--reviewer");
-            if reviewers.is_empty() {
-                reviewers = extract_flag_values_all(&cmd, "-r");
-            }
-            if has_human_reviewer(&reviewers.join(",")) {
+            let has_human = create_segs.iter().any(|seg| {
+                let reviewers = bash_post::extract_flag_values_tokenized(
+                    seg,
+                    "--reviewer",
+                    Some("-r"),
+                    bash_post::CREATE_VALUE_FLAGS,
+                );
+                has_human_reviewer(&reviewers.join(","))
+            });
+            if has_human {
                 return self.deny(
                     session,
                     REVIEWER_AT_CREATE.to_string(),
                     "reviewer_at_create",
                 );
             }
-            self.allow(session, "ok");
-            if let Some(context) = deploy_context {
-                return self.allow_context(session, "deploy_body_draft", &context);
-            }
-            return None;
         }
 
-        // gh pr edit --add-reviewer
-        let reviewers = extract_flag_values_all(&cmd, "--add-reviewer").join(",");
-        if !has_human_reviewer(&reviewers) {
-            return None;
+        let mut edit_checked = false;
+        for seg in &edit_segs {
+            let reviewers = bash_post::extract_flag_values_tokenized(
+                seg,
+                "--add-reviewer",
+                None,
+                bash_post::EDIT_VALUE_FLAGS,
+            )
+            .join(",");
+            if !has_human_reviewer(&reviewers) {
+                continue;
+            }
+            let Some(pr) = pr_number_from_url(seg).or_else(|| pr_number_from_edit(seg)) else {
+                continue;
+            };
+            let repo_opt = bash_post::extract_flag_values_tokenized(
+                seg,
+                "--repo",
+                None,
+                bash_post::EDIT_VALUE_FLAGS,
+            )
+            .into_iter()
+            .next()
+            .or_else(|| {
+                bash_post::extract_flag_values_tokenized(
+                    seg,
+                    "",
+                    Some("-R"),
+                    bash_post::EDIT_VALUE_FLAGS,
+                )
+                .into_iter()
+                .next()
+            })
+            .unwrap_or_default();
+            let missing = self.evaluate_conditions(&pr, &repo_opt);
+            if !missing.is_empty() {
+                return self.deny_with_conditions(session, &pr, &missing);
+            }
+            edit_checked = true;
         }
-        let pr = pr_number_from_url(&cmd).or_else(|| pr_number_from_edit(&cmd))?;
-        let missing = self.evaluate_conditions(&pr, &repo_opt);
-        if !missing.is_empty() {
-            return self.deny_with_conditions(session, &pr, &missing);
+
+        if is_create || edit_checked {
+            self.allow(session, "ok");
         }
-        self.allow(session, "ok");
+        if let Some(context) = deploy_context {
+            return self.allow_context(session, "deploy_body_draft", &context);
+        }
         None
     }
 
@@ -967,10 +1002,6 @@ fn static_regex_ci(pattern: &str) -> Regex {
         .expect("static regex")
 }
 
-fn has_draft_flag(cmd: &str) -> bool {
-    static_regex(r"(?m)(^|[[:space:]])(--draft|-d)([[:space:]]|=|$)").is_match(cmd)
-}
-
 fn deploy_url_repo(url: &str) -> Option<String> {
     static_regex(r"^https://github\.com/([^/]+/[^/]+)/pull/[0-9]+$")
         .captures(url)
@@ -1241,15 +1272,33 @@ fn pr_number_from_url(cmd: &str) -> Option<String> {
 }
 
 fn pr_number_from_edit(cmd: &str) -> Option<String> {
-    let re = static_regex(
-        r".*pr[[:space:]]+edit[[:space:]]+(--repo[[:space:]]+[^[:space:]]+[[:space:]]+)?([0-9]+).*",
-    );
-    for line in cmd.split('\n') {
-        if let Some(caps) = re.captures(line) {
-            if let Some(m) = caps.get(2) {
-                return Some(m.as_str().to_string());
+    let tokens = bash_post::tokenize(cmd);
+    let edit_pos = tokens
+        .windows(2)
+        .position(|w| w[0] == "pr" && w[1] == "edit")?;
+    let mut i = edit_pos + 2;
+    let mut end_opts = false;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if !end_opts {
+            if tok == "--" {
+                end_opts = true;
+                i += 1;
+                continue;
+            }
+            if bash_post::EDIT_VALUE_FLAGS.contains(&tok) {
+                i += 2;
+                continue;
+            }
+            if tok.starts_with('-') {
+                i += 1;
+                continue;
             }
         }
+        if !tok.is_empty() && tok.chars().all(|c| c.is_ascii_digit()) {
+            return Some(tok.to_string());
+        }
+        i += 1;
     }
     None
 }
@@ -3015,5 +3064,122 @@ mod tests {
         assert_eq!(parse_timeout(Some("NaN")), default);
         assert_eq!(parse_timeout(Some("1e300")), default);
         assert_eq!(parse_timeout(Some("0.25")), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn at4_draft_flag_token_rules_and_compounds() {
+        let t = test_env();
+        let gh = FnGh(|_: &[String]| None);
+        for cmd in [
+            "gh pr create --draft=false",
+            "gh pr create --draft --draft=false",
+            "gh pr create --title \"fix -d bug\"",
+            "gh pr create --title \"--draft\"",
+            "echo --draft && gh pr create --title x",
+            "gh pr create --draft && gh pr create --title x",
+            "bash -c 'gh pr create --draft=false'",
+        ] {
+            let got = run(&t.env, &gh, &input("Bash", json!({"command": cmd})));
+            assert!(
+                got.as_deref()
+                    .map(|s| s.contains("--draft"))
+                    .unwrap_or(false),
+                "expected no_draft deny for {cmd}, got {got:?}"
+            );
+        }
+        assert_eq!(
+            run(
+                &t.env,
+                &gh,
+                &input("Bash", json!({"command": "bash -c 'gh pr create --draft'"})),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn at5_create_combines_reviewer_and_short_r() {
+        let t = test_env();
+        let gh = FnGh(|_: &[String]| None);
+        let got = run(
+            &t.env,
+            &gh,
+            &input(
+                "Bash",
+                json!({"command": "gh pr create --draft --reviewer copilot -r alice"}),
+            ),
+        );
+        assert!(got.unwrap().contains("人間の reviewer"));
+    }
+
+    #[test]
+    fn at6_edit_uses_short_r_fallback_for_repo_opt() {
+        let t = test_env();
+        let calls: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+        let gh = FnGh(|args: &[String]| {
+            calls.lock().unwrap().push(args.to_vec());
+            if args.first().map(String::as_str) == Some("pr") {
+                Some(
+                    json!({
+                        "headRefName": "feature/x",
+                        "headRefOid": "abcdef123456",
+                        "statusCheckRollup": [{"conclusion": "SUCCESS"}],
+                        "reviews": []
+                    })
+                    .to_string(),
+                )
+            } else {
+                None
+            }
+        });
+        let got = run(
+            &t.env,
+            &gh,
+            &input(
+                "Bash",
+                json!({"command": "gh pr edit 123 -R owner/repo --add-reviewer alice"}),
+            ),
+        );
+        assert!(got.unwrap().contains("PR #123"));
+        let recorded = calls.lock().unwrap();
+        assert!(
+            recorded.iter().any(|args| args
+                .windows(2)
+                .any(|w| w[0] == "--repo" && w[1] == "owner/repo")),
+            "expected --repo owner/repo in gh calls: {recorded:?}"
+        );
+        assert_eq!(
+            pr_number_from_edit("gh pr edit -R owner/repo 123 --add-reviewer alice"),
+            Some("123".to_string())
+        );
+    }
+
+    #[test]
+    fn at7_edit_denies_when_rollup_state_is_error() {
+        let t = test_env();
+        let gh = FnGh(|args: &[String]| {
+            if args.first().map(String::as_str) == Some("pr") {
+                Some(
+                    json!({
+                        "headRefName": "feature/x",
+                        "headRefOid": "abcdef123456",
+                        "statusCheckRollup": [{"state": "ERROR"}],
+                        "reviews": [{"author": {"login": "Copilot"}}]
+                    })
+                    .to_string(),
+                )
+            } else {
+                None
+            }
+        });
+        let got = run(
+            &t.env,
+            &gh,
+            &input(
+                "Bash",
+                json!({"command": "gh pr edit 123 -R owner/repo --add-reviewer alice"}),
+            ),
+        );
+        assert!(got.unwrap().contains("CI: 失敗している check がある"));
     }
 }
