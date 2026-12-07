@@ -25,6 +25,7 @@ jobs:
       bash_gates: ${{ steps.changed.outputs.bash_gates }}
       herdr_timeline: ${{ steps.changed.outputs.herdr_timeline }}
       inbox_core: ${{ steps.changed.outputs.inbox_core }}
+      pr_review_gate: ${{ steps.changed.outputs.pr_review_gate }}
       secret_scan: ${{ steps.changed.outputs.secret_scan }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -83,6 +84,11 @@ jobs:
     if: needs.paths.outputs.inbox_core == 'true'
     uses: ./.github/workflows/inbox-core.yml
 
+  pr-review-gate:
+    needs: paths
+    if: needs.paths.outputs.pr_review_gate == 'true'
+    uses: ./.github/workflows/pr-review-gate.yml
+
   secret-scan:
     needs: paths
     if: needs.paths.outputs.secret_scan == 'true'
@@ -91,7 +97,7 @@ jobs:
   # branch protection で必須にする唯一の check (PR)。main では全 suite の結果を集約する。
   # success と skipped は成功、それ以外 (failure / cancelled / 未知) は失敗として扱う
   gate:
-    needs: [paths, bash-gates, herdr-timeline, inbox-core, secret-scan]
+    needs: [paths, bash-gates, herdr-timeline, inbox-core, pr-review-gate, secret-scan]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -105,6 +111,7 @@ jobs:
           BASH_GATES: ${{ needs['bash-gates'].result }}
           HERDR_TIMELINE: ${{ needs['herdr-timeline'].result }}
           INBOX_CORE: ${{ needs['inbox-core'].result }}
+          PR_REVIEW_GATE: ${{ needs['pr-review-gate'].result }}
           SECRET_SCAN: ${{ needs['secret-scan'].result }}
         run: |
           bash .github/scripts/ci-gate/check-results.sh \
@@ -112,4 +119,5 @@ jobs:
             "bash-gates=$BASH_GATES" \
             "herdr-timeline=$HERDR_TIMELINE" \
             "inbox-core=$INBOX_CORE" \
+            "pr-review-gate=$PR_REVIEW_GATE" \
             "secret-scan=$SECRET_SCAN"

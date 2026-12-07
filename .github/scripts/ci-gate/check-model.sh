@@ -9,9 +9,9 @@
 #
 # 検査するコマンドと期待する結果 (ADR 0001 の「検証」節と同じ):
 #   check Correspondence        -> UNSAT (scope 内に反例が無い)
-#   check SixPositionsRejected  -> UNSAT (scope 内に反例が無い)
+#   check SevenPositionsRejected -> UNSAT (scope 内に反例が無い)
 #   run   showPass              -> SAT   (成功する入力が存在する)
-#   run   showSixPositions      -> SAT   (6 position の入力が存在する)
+#   run   showSevenPositions    -> SAT   (7 position の入力が存在する)
 # 出力から結果を 1 行に特定できない場合や、結果が期待と違う場合は失敗にする (fail-close)。
 set -uo pipefail
 
@@ -144,9 +144,9 @@ trap 'rm -rf "$work"' EXIT
 java -version >&2
 
 run_case check Correspondence UNSAT
-run_case check SixPositionsRejected UNSAT
+run_case check SevenPositionsRejected UNSAT
 run_case run showPass SAT
-run_case run showSixPositions SAT
+run_case run showSevenPositions SAT
 
 if [ "$failures" -ne 0 ]; then
   printf 'Alloy モデル検査: %d 件失敗\n' "$failures" >&2

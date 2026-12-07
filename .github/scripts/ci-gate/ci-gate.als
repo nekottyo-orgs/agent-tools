@@ -16,25 +16,25 @@
 //   - 空の引数列は Input.args.elems が空になる。check-results.sh の「引数が 0 個」と同じ。
 //   - 未知の job 名と result は、必須集合・既知集合への所属だけを見るため、種類ごとに 1 atom で足りる。
 //   - 引数の順序は成否に影響しない。seq を使うのは重複を区別するためだけ。
-//   - 実装との対応確認 (correspondence check) は ci-gate.test.sh の 4^5 の真理表と、
-//     必須 5 job に重複を足した 6 引数の例 (SixPositionsRejected)。
+//   - 実装との対応確認 (correspondence check) は ci-gate.test.sh の 4^6 の真理表と、
+//     必須 6 job に重複を足した 7 引数の例 (SevenPositionsRejected)。
 //
 // 検証: repo root から (Alloy 6.2.0 で確認)
 //   java -jar <alloy.jar> exec -f -c Correspondence -t text -o /tmp/ci-gate-alloy \
 //     .github/scripts/ci-gate/ci-gate.als
-//   java -jar <alloy.jar> exec -f -c SixPositionsRejected -t text -o /tmp/ci-gate-alloy \
+//   java -jar <alloy.jar> exec -f -c SevenPositionsRejected -t text -o /tmp/ci-gate-alloy \
 //     .github/scripts/ci-gate/ci-gate.als
-// check は scope 内の反例探索 (有限の全列挙ではない)。scope を 8 にしているのは、必須 5 job に
+// check は scope 内の反例探索 (有限の全列挙ではない)。scope を 8 にしているのは、必須 6 job に
 // 重複や未知の job を足した反例 (最大 7 引数) まで含めるため。
 
 module ciGate
 
-// check-results.sh の required_jobs と同じ並び・同じ 5 つ
+// check-results.sh の required_jobs と同じ並び・同じ 6 つ
 abstract sig Name {}
-one sig Paths, BashGates, HerdrTimeline, InboxCore, SecretScan, UnknownName extends Name {}
+one sig Paths, BashGates, HerdrTimeline, InboxCore, PrReviewGate, SecretScan, UnknownName extends Name {}
 
 fun Required : set Name {
-  Paths + BashGates + HerdrTimeline + InboxCore + SecretScan
+  Paths + BashGates + HerdrTimeline + InboxCore + PrReviewGate + SecretScan
 }
 
 abstract sig Result {}
@@ -83,24 +83,24 @@ assert Correspondence {
 
 check Correspondence for 8
 
-// 6 position の例: 必須 5 job がすべて success / skipped でも、6 個目は必須 job の重複か
+// 7 position の例: 必須 6 job がすべて success / skipped でも、7 個目は必須 job の重複か
 // 未知の job になり、check-results.sh は失敗する。elems を見るだけでは重複した位置が消えるため、
 // 位置を数える実装との対応をこの性質で固定する。
-pred sixPositions {
-  #Input.args = 6
+pred sevenPositions {
+  #Input.args = 7
   Required in Input.args.elems.name
   no (Input.args.elems.result - Passing)
 }
 
-assert SixPositionsRejected {
-  sixPositions implies (not scriptGate and not expected)
+assert SevenPositionsRejected {
+  sevenPositions implies (not scriptGate and not expected)
 }
 
-check SixPositionsRejected for 8
+check SevenPositionsRejected for 8
 
-// 6 position の入力が存在すること (check が空の集合で自明に通っていないことの確認)
-pred showSixPositions { sixPositions }
-run showSixPositions for 8
+// 7 position の入力が存在すること (check が空の集合で自明に通っていないことの確認)
+pred showSevenPositions { sevenPositions }
+run showSevenPositions for 8
 
 // 成功する入力が存在すること (check が空の scope で自明に通っていないことの確認)
 pred showPass { expected }

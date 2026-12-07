@@ -12,6 +12,8 @@ workflows:
         - 'actions/checkout@v7.0.1'
     '.github/workflows/inbox-core.yml':
         - 'actions/checkout@v7.0.1'
+    '.github/workflows/pr-review-gate.yml':
+        - 'actions/checkout@v7.0.1'
     '.github/workflows/labeler.yml': []
     '.github/workflows/release.yml':
         - 'actions/checkout@v7.0.1'
@@ -24,6 +26,10 @@ workflows:
         - 'actions/create-github-app-token@v3.3.0'
         - 'songmu/tagpr@v1.22.0'
     '.github/workflows/tagpr-inbox-core.yml':
+        - 'actions/checkout@v6.1.0'
+        - 'actions/create-github-app-token@v3.3.0'
+        - 'songmu/tagpr@v1.22.0'
+    '.github/workflows/tagpr-pr-review-gate.yml':
         - 'actions/checkout@v6.1.0'
         - 'actions/create-github-app-token@v3.3.0'
         - 'songmu/tagpr@v1.22.0'

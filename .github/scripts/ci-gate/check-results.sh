@@ -6,7 +6,7 @@
 # (呼び出し側で結果が抜けた、名前を typo した、といった fail-open を防ぐ)。
 set -uo pipefail
 
-required_jobs=(paths bash-gates herdr-timeline inbox-core secret-scan)
+required_jobs=(paths bash-gates herdr-timeline inbox-core pr-review-gate secret-scan)
 
 if [ "$#" -eq 0 ]; then
   echo "job の結果が 1 つも渡されていない" >&2
