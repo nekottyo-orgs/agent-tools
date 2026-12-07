@@ -910,7 +910,7 @@ mod tests {
                 "コードフェンス内のコメント記号は後の本文に影響しない",
                 format!("```markdown\n<!--\n```\n{}", valid()),
             ),
-            // issue #1067
+            // 事前確認: 状態語と括弧理由・区切り・同名節
             (
                 false,
                 "スラッシュ区切りで 1 つ目に括弧理由がない",
@@ -1262,19 +1262,19 @@ mod tests {
             (true, "R4-d3 ok: table code span \\| (", precheck_doc("| p95 | 未確認 (`a \\| (` の理由) |")),
             (false, "R4-d3: non-table code span |", precheck_doc("- p95: 未確認 (`foo | (`) / ログ: 対象外 / メモ )")),
             (true, "R4-d3 ok: non-table code span | (", precheck_doc("- p95: 未確認 (`foo | (` の理由)")),
-            // issue #1114
-            (true, "#1114: 結果: (HTTP 200)", precheck_doc("- 結果: (HTTP 200)")),
-            (true, "#1114: 変更前の値: (0.2%)", precheck_doc("- 変更前の値: (0.2%)")),
-            (true, "#1114: 結果: （HTTP 200）", precheck_doc("- 結果: （HTTP 200）")),
-            (true, "#1114: 変更前の値: （0.2%）", precheck_doc("- 変更前の値: （0.2%）")),
-            (true, "#1114: table cell paren values", precheck_doc("| p95 | 結果: (HTTP 200) | 変更前の値: (0.2%) |")),
-            (true, "#1114: 結果: (HTTP 200) を確認", precheck_doc("- 結果: (HTTP 200) を確認")),
-            (true, "#1114: 変更前の値: (0.2%) から推移", precheck_doc("- 変更前の値: (0.2%) から推移")),
-            (true, "#1114: 結果: HTTP (200)", precheck_doc("- 結果: HTTP (200)")),
-            (true, "#1114: 変更前の値: 0.2% (エラー率)", precheck_doc("- 変更前の値: 0.2% (エラー率)")),
-            (true, "#1114: normal values", precheck_doc("- 結果: HTTP 200\n- 変更前の値: 0.2%")),
-            (false, "#1114: 結果: ()", precheck_doc("- 結果: ()")),
-            (false, "#1114: 変更前の値: (未記入)", precheck_doc("- 変更前の値: (未記入)")),
+            // 結果・変更前の値の括弧付き値
+            (true, "label-paren: 結果: (HTTP 200)", precheck_doc("- 結果: (HTTP 200)")),
+            (true, "label-paren: 変更前の値: (0.2%)", precheck_doc("- 変更前の値: (0.2%)")),
+            (true, "label-paren: 結果: （HTTP 200）", precheck_doc("- 結果: （HTTP 200）")),
+            (true, "label-paren: 変更前の値: （0.2%）", precheck_doc("- 変更前の値: （0.2%）")),
+            (true, "label-paren: table cell paren values", precheck_doc("| p95 | 結果: (HTTP 200) | 変更前の値: (0.2%) |")),
+            (true, "label-paren: 結果: (HTTP 200) を確認", precheck_doc("- 結果: (HTTP 200) を確認")),
+            (true, "label-paren: 変更前の値: (0.2%) から推移", precheck_doc("- 変更前の値: (0.2%) から推移")),
+            (true, "label-paren: 結果: HTTP (200)", precheck_doc("- 結果: HTTP (200)")),
+            (true, "label-paren: 変更前の値: 0.2% (エラー率)", precheck_doc("- 変更前の値: 0.2% (エラー率)")),
+            (true, "label-paren: normal values", precheck_doc("- 結果: HTTP 200\n- 変更前の値: 0.2%")),
+            (false, "label-paren: 結果: ()", precheck_doc("- 結果: ()")),
+            (false, "label-paren: 変更前の値: (未記入)", precheck_doc("- 変更前の値: (未記入)")),
         ];
 
         for (want, name, body) in cases {

@@ -485,9 +485,12 @@ fn read_body_file(path_str: &str, eff_cwd: &str, home: &str) -> Result<(String, 
     // bash `[ ! -r "$path" ]` also fails if path exists? Wait: File::open succeeds iff readable.
     let _ = fs::metadata(path);
     match String::from_utf8(bytes) {
-        Ok(s) => Ok((s, false)),
+        // bash の $(cat "$path") と同じく末尾の連続する \n を除去する。
+        Ok(s) => Ok((s.trim_end_matches('\n').to_string(), false)),
         Err(e) => {
-            let lossy = String::from_utf8_lossy(e.as_bytes()).into_owned();
+            let lossy = String::from_utf8_lossy(e.as_bytes())
+                .trim_end_matches('\n')
+                .to_string();
             Ok((lossy, true))
         }
     }
@@ -548,15 +551,24 @@ pub fn extract_create_body(
             Err(reason) => return BashBodyResult::Unreadable { reason },
         }
     } else {
-        let mut value = extract_flag_value(seg, "--body");
+        // bash の value="$(gh_post_extract_flag_value ...)" と同じく末尾の連続する \n を除去する。
+        let mut value = extract_flag_value(seg, "--body")
+            .trim_end_matches('\n')
+            .to_string();
         if value.is_empty() {
-            value = extract_flag_value(seg, "-b");
+            value = extract_flag_value(seg, "-b")
+                .trim_end_matches('\n')
+                .to_string();
         }
         if value.is_empty() {
-            value = extract_flag_value(seg, "--notes");
+            value = extract_flag_value(seg, "--notes")
+                .trim_end_matches('\n')
+                .to_string();
         }
         if value.is_empty() {
-            value = extract_flag_value(seg, "-n");
+            value = extract_flag_value(seg, "-n")
+                .trim_end_matches('\n')
+                .to_string();
         }
         if !inline_readable(&value) {
             return BashBodyResult::Unreadable {
@@ -645,5 +657,62 @@ mod tests {
             expand_assigned_vars("$GH_REPO", "GH_REPO=$(echo a/b)", "/home/u", "/tmp"),
             "$GH_REPO"
         );
+    }
+
+    #[test]
+    fn extract_create_body_strips_trailing_newlines_like_command_substitution() {
+        let dir = std::env::temp_dir().join(format!("prg-bash-post-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let escaped = dir.join("escaped.md");
+        fs::write(&escaped, "line1\\nline2\\nline3\n\n").unwrap();
+        for flag in ["--body-file", "-F"] {
+            let cmd = format!("gh pr create -R acme/widget {flag} {}", escaped.display());
+            match extract_create_body(&cmd, "", "/tmp", "/home/u", "/tmp") {
+                BashBodyResult::Unreadable { reason } => {
+                    assert!(
+                        reason.contains("改行なしでリテラルの \\n が 2 か所以上"),
+                        "{reason}"
+                    );
+                }
+                other => panic!("expected Unreadable for {flag}, got {other:?}"),
+            }
+        }
+
+        let only_nl = dir.join("only-nl.md");
+        fs::write(&only_nl, "\n\n").unwrap();
+        let cmd_empty = format!(
+            "gh pr create -R acme/widget --body-file {}",
+            only_nl.display()
+        );
+        assert_eq!(
+            extract_create_body(&cmd_empty, "", "/tmp", "/home/u", "/tmp"),
+            BashBodyResult::NoProse
+        );
+
+        let inline_escaped = "gh pr create -R acme/widget --body 'line1\\nline2\\nline3\n\n'";
+        match extract_create_body(inline_escaped, "", "/tmp", "/home/u", "/tmp") {
+            BashBodyResult::Unreadable { reason } => {
+                assert!(
+                    reason.contains("改行なしでリテラルの \\n が 2 か所以上"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected Unreadable for inline trailing nl, got {other:?}"),
+        }
+
+        let inline_only_nl = "gh pr create -R acme/widget --body '\n'";
+        match extract_create_body(inline_only_nl, "", "/tmp", "/home/u", "/tmp") {
+            BashBodyResult::Unreadable { reason } => {
+                assert!(
+                    reason.contains("直書き本文を展開・解釈できない"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected Unreadable for inline only nl, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

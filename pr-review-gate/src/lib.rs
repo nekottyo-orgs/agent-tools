@@ -62,17 +62,20 @@ pub struct Env {
     pub excluded_issues: Vec<(String, u64)>,
 }
 
+fn parse_timeout(raw: Option<&str>) -> Duration {
+    raw.and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .and_then(|v| Duration::try_from_secs_f64(v).ok())
+        .unwrap_or_else(|| Duration::from_secs(5))
+}
+
 impl Env {
     pub fn from_env() -> Self {
         let home = env::var("HOME").unwrap_or_default();
         let tmpdir = env::var("TMPDIR").unwrap_or_default();
         let get = |name: &str| -> Option<String> { env::var(name).ok().filter(|v| !v.is_empty()) };
         let gh_program = get("PR_REVIEW_REQUEST_GATE_GH").unwrap_or_else(|| "gh".to_string());
-        let gh_timeout = get("PR_REVIEW_REQUEST_GATE_TIMEOUT")
-            .and_then(|v| v.parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(Duration::from_secs_f64)
-            .unwrap_or_else(|| Duration::from_secs(5));
+        let gh_timeout = parse_timeout(get("PR_REVIEW_REQUEST_GATE_TIMEOUT").as_deref());
         let gh_host = get("GH_HOST").unwrap_or_else(|| "github.com".to_string());
         let kanban_root = get("PR_REVIEW_REQUEST_GATE_KANBAN_ROOT")
             .unwrap_or_else(|| format!("{home}/.agents/kanban"));
@@ -124,7 +127,7 @@ pub struct Gate<'a> {
 }
 
 impl<'a> Gate<'a> {
-    /// deny するなら理由文を返す。allow なら `None`。
+    /// deny するなら理由文を返す。additionalContext 付きの allow なら `CONTEXT_MARKER` 付きの JSON 文字列を返し、通常の allow なら `None` を返す。
     pub fn handle(&self, raw: &str) -> Option<String> {
         let input: Value = serde_json::from_str(raw).ok()?;
         let tool = input.get("tool_name")?.as_str()?;
@@ -2375,6 +2378,75 @@ mod tests {
         .unwrap();
         assert!(got_draft.starts_with(CONTEXT_MARKER), "{got_draft}");
         assert!(!got_draft.contains("draft を解除する前に"), "{got_draft}");
+
+        // trailing newline in --body-file / -F / inline --body with escaped \n -> unreadable / escaped warning
+        let escaped_file = t._dir.join("escaped-trailing-nl.md");
+        std::fs::write(&escaped_file, "line1\\nline2\\nline3\n").unwrap();
+        for flag in ["--body-file", "-F"] {
+            let cmd = format!(
+                "gh pr create -R acme/widget {flag} {}",
+                escaped_file.display()
+            );
+            let events = run_logged(&t.env, &gh, &input("Bash", json!({"command": cmd})));
+            assert_eq!(
+                events,
+                vec![(
+                    "deny".to_string(),
+                    "deploy_body_unreadable".to_string(),
+                    "session-1".to_string()
+                )],
+                "case: {cmd}"
+            );
+            let got = run(&t.env, &gh, &input("Bash", json!({"command": cmd}))).unwrap();
+            assert!(
+                got.contains("JSON 文字列用のエスケープが残っている"),
+                "{cmd}: {got}"
+            );
+
+            let draft_cmd = format!(
+                "gh pr create -R acme/widget --draft {flag} {}",
+                escaped_file.display()
+            );
+            let got_draft =
+                run(&t.env, &gh, &input("Bash", json!({"command": draft_cmd}))).unwrap();
+            assert!(
+                got_draft.starts_with(CONTEXT_MARKER),
+                "{draft_cmd}: {got_draft}"
+            );
+            assert!(
+                got_draft.contains("JSON 文字列用のエスケープが残っている"),
+                "{draft_cmd}: {got_draft}"
+            );
+            assert!(
+                !got_draft.contains("draft を解除する前に"),
+                "{draft_cmd}: {got_draft}"
+            );
+        }
+
+        let inline_trailing = "gh pr create -R acme/widget --body 'line1\\nline2\\nline3\n'";
+        let events_inline = run_logged(
+            &t.env,
+            &gh,
+            &input("Bash", json!({"command": inline_trailing})),
+        );
+        assert_eq!(
+            events_inline,
+            vec![(
+                "deny".to_string(),
+                "deploy_body_unreadable".to_string(),
+                "session-1".to_string()
+            )]
+        );
+        let got_inline = run(
+            &t.env,
+            &gh,
+            &input("Bash", json!({"command": inline_trailing})),
+        )
+        .unwrap();
+        assert!(
+            got_inline.contains("JSON 文字列用のエスケープが残っている"),
+            "{got_inline}"
+        );
     }
 
     #[test]
@@ -2904,5 +2976,18 @@ mod tests {
         .unwrap();
         assert!(got.contains("--wait o/r 1"), "{got}");
         assert!(!got.contains("$repo $num"), "{got}");
+    }
+
+    #[test]
+    fn parse_timeout_handles_overflow_and_invalid_values() {
+        let default = Duration::from_secs(5);
+        assert_eq!(parse_timeout(None), default);
+        assert_eq!(parse_timeout(Some("not-a-number")), default);
+        assert_eq!(parse_timeout(Some("0")), default);
+        assert_eq!(parse_timeout(Some("-1")), default);
+        assert_eq!(parse_timeout(Some("inf")), default);
+        assert_eq!(parse_timeout(Some("NaN")), default);
+        assert_eq!(parse_timeout(Some("1e300")), default);
+        assert_eq!(parse_timeout(Some("0.25")), Duration::from_millis(250));
     }
 }
