@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.1.4](https://github.com/nekottyo-orgs/agent-tools/compare/secret-scan/v0.1.3...secret-scan/v0.1.4) - 2026-12-07
+
+### Changes
+- fix(secret-scan): 行内 pragma が鍵系 class と custom-terms を抑止しないようにする by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/108
+- fix(secret-scan): fail-close repo matching and policy validation (SS-3, SS-12) by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/109
+- fix(secret-scan): fail-close on binary diffs (SS-4) and harden out-of-hunk +++ handling (SS-5) by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/107
+
 ## [v0.1.3](https://github.com/nekottyo-orgs/agent-tools/compare/secret-scan/v0.1.2...secret-scan/v0.1.3) - 2026-12-07
 
 ### Changes
