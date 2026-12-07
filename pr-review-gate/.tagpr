@@ -1,0 +1,14 @@
+# pr-review-gate の release 設定。tool ごとに tagpr の設定を分ける (config: pr-review-gate/.tagpr)。
+# tag は `pr-review-gate/v<version>` になる (tagPrefix は / 区切りになる仕様)。
+# パスは tagpr の作業 dir (repo root) 起点で書く。
+[tagpr]
+    releaseBranch = main
+    tagPrefix = pr-review-gate
+    vPrefix = true
+    versionFile = pr-review-gate/Cargo.toml
+    # release PR の CI は --locked で build するので、version を上げたら Cargo.lock も追従させる。lock は workspace の root にある
+    postVersionCommand = cargo update --workspace --manifest-path pr-review-gate/Cargo.toml
+    changelogFile = pr-review-gate/CHANGELOG.md
+    releaseYAMLPath = pr-review-gate/.github/release.yml
+    # immutable releases は公開後に asset を足せない。draft で作らせ、release.yml が asset を載せてから公開する
+    release = draft
