@@ -1727,3 +1727,201 @@ fn differential_round3_must_should_and_escaped_command_regressions() {
         assert_differential(&env, label, cmd, false);
     }
 }
+
+#[test]
+fn differential_round4_must_and_should_regressions() {
+    let green_other = serde_json::json!({
+        "headRefName": "feature/ok",
+        "headRefOid": "1111111111111111111111111111111111111111",
+        "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "reviews": [{"author": {"login": "Copilot"}}]
+    })
+    .to_string();
+    let unmet_owner_repo = serde_json::json!({
+        "url": "https://github.com/owner/repo/pull/123",
+        "author": {"login": "me"},
+        "headRefName": "feature/target",
+        "headRefOid": "2222222222222222222222222222222222222222",
+        "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "reviews": []
+    })
+    .to_string();
+
+    let cfg = StubConfig {
+        repo_view_nwo: "other/greenrepo".to_string(),
+        pr_view_by_repo: vec![
+            ("other/greenrepo".to_string(), green_other),
+            ("owner/repo".to_string(), unmet_owner_repo),
+        ],
+        ..Default::default()
+    };
+    let env = TestEnv::new(cfg);
+
+    let must_deny_cases = [
+        // Delta round 3 MUST-1: `#` inside `${...}` and extglob `@(#)`
+        (
+            "R4 MUST-1 param brace space # create",
+            "echo ${FOO:- #} && gh pr create --title x",
+        ),
+        (
+            "R4 MUST-1 param brace space # merge",
+            "echo ${FOO:- #} && gh pr merge 1 -R owner/repo --squash",
+        ),
+        (
+            "R4 MUST-1 param brace space # ready",
+            "echo ${FOO:- #} && gh pr ready 1 -R owner/repo",
+        ),
+        (
+            "R4 MUST-1 param brace space # edit",
+            "echo ${FOO:- #} && gh pr edit 123 -R owner/repo --add-reviewer alice",
+        ),
+        (
+            "R4 MUST-1 param brace space # api",
+            "echo ${FOO:- #} && gh api -X PUT repos/owner/repo/pulls/1/merge",
+        ),
+        (
+            "R4 MUST-1 param brace a # create",
+            "echo ${FOO:-a #} && gh pr create --title x",
+        ),
+        (
+            "R4 MUST-1 param brace subst # merge",
+            "echo ${FOO/a/ #} && gh pr merge 1 -R owner/repo --squash",
+        ),
+        (
+            "R4 MUST-1 param brace ;# create",
+            "echo ${FOO:-;#} && gh pr create --title x",
+        ),
+        (
+            "R4 MUST-1 param brace (# create",
+            "echo ${FOO:-(#} && gh pr create --title x",
+        ),
+        (
+            "R4 MUST-1 param brace ># create",
+            "echo ${FOO:->#} && gh pr create --title x",
+        ),
+        (
+            "R4 MUST-1 multiline param brace # merge",
+            "echo ${EMPTY:-a\n#b} && gh pr merge 1 -R owner/repo --squash",
+        ),
+        (
+            "R4 MUST-1 param brace backtick create",
+            "echo ${FOO:- #`gh pr create --title x`} --draft",
+        ),
+        (
+            "R4 MUST-1 param brace # bash -c merge",
+            "echo ${FOO:- #} && bash -c 'gh pr merge 1 -R owner/repo --squash'",
+        ),
+        (
+            "R4 MUST-1 param brace # command create",
+            "echo ${FOO:- #} && command gh pr create --title x",
+        ),
+        (
+            "R4 MUST-1 extglob @(#) create",
+            "shopt -s extglob\necho @(#) && gh pr create --title x",
+        ),
+        (
+            "R4 MUST-1 nested $(...) comment inside param brace --reviewer",
+            "echo ${EMPTY:-$(echo hi # `\n)} && gh pr create --draft --title `date` --reviewer alice",
+        ),
+        // Delta round 3 MUST-2: line continuation `\` before `#`
+        (
+            "R4 MUST-2 line cont # create",
+            "echo foo\\\n#bar && gh pr create --title x",
+        ),
+        (
+            "R4 MUST-2 line cont # merge",
+            "echo foo\\\n#bar && gh pr merge 1 -R owner/repo --squash",
+        ),
+        (
+            "R4 MUST-2 line cont # ready",
+            "echo foo\\\n#bar; gh pr ready 1 -R owner/repo",
+        ),
+        (
+            "R4 MUST-2 line cont # edit",
+            "echo foo\\\n#bar; gh pr edit 123 -R owner/repo --add-reviewer alice",
+        ),
+        (
+            "R4 MUST-2 line cont # api",
+            "echo foo\\\n#bar; gh api -X PUT repos/owner/repo/pulls/1/merge",
+        ),
+        (
+            "R4 MUST-2 dq line cont # create",
+            "echo \"a\"\\\n#bar && gh pr create --title x",
+        ),
+        (
+            "R4 MUST-2 sq line cont # merge",
+            "echo 'a'\\\n#bar && gh pr merge 1 -R owner/repo --squash",
+        ),
+        (
+            "R4 MUST-2 odd backslashes line cont # create",
+            "echo foo\\\\\\\n#bar && gh pr create --title x",
+        ),
+        (
+            "R4 MUST-2 line cont # backtick create",
+            "echo foo\\\n#`gh pr create --title x` --draft",
+        ),
+        // Delta round 3 SHOULD-1 positive: second quote on same line still checked
+        (
+            "R4 SHOULD-1 multiline close then quoted gh",
+            "echo \"see\n\" && \"gh\" pr create --title x",
+        ),
+    ];
+
+    for (label, cmd) in must_deny_cases {
+        assert_differential(&env, label, cmd, true);
+    }
+
+    let must_allow_cases = [
+        // Delta round 3 SHOULD-1: multiline quote closing fragment must not expand
+        (
+            "R4 SHOULD-1 multiline dq gh",
+            "echo \"see\ngh\" pr create --title x",
+        ),
+        (
+            "R4 SHOULD-1 multiline dq gh --draft",
+            "echo \"see\ngh\" pr create --draft --title x",
+        ),
+        (
+            "R4 SHOULD-1 multiline dq empty close gh",
+            "echo \"see\n\"gh pr create --title x",
+        ),
+        (
+            "R4 SHOULD-1 multiline dq empty close gh --draft",
+            "echo \"see\n\"gh pr create --draft --title x",
+        ),
+        (
+            "R4 SHOULD-1 multiline dq FOO=1",
+            "echo \"see\nFOO=1\" gh pr create --title x",
+        ),
+        (
+            "R4 SHOULD-1 multiline dq merge",
+            "echo \"see\ngh\" pr merge 1 -R owner/repo",
+        ),
+        (
+            "R4 SHOULD-1 multiline sq gh",
+            "echo 'see\ngh' pr create --title x",
+        ),
+        (
+            "R4 SHOULD-1 draft then multiline dq merge",
+            "gh pr create --draft --title ok && echo \"see\ngh\" pr merge",
+        ),
+        // Delta round 3 MUST-1 positive: `#` inside `$(...)` inside `${...}` is comment
+        (
+            "R4 MUST-1 nested $(...) comment inside param brace --draft",
+            "echo ${EMPTY:-$(echo hi # `\n)} && gh pr create --title `date` --draft",
+        ),
+        // Delta round 3 MUST-2 positive: trailing `\` after space or `;` keeps `#` as comment
+        (
+            "R4 MUST-2 line cont after space keeps comment",
+            "echo \\\n# gh pr create --title x",
+        ),
+        (
+            "R4 MUST-2 line cont after semicolon keeps comment",
+            "echo foo;\\\n# gh pr create --title x",
+        ),
+    ];
+
+    for (label, cmd) in must_allow_cases {
+        assert_differential(&env, label, cmd, false);
+    }
+}
