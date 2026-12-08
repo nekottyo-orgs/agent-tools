@@ -447,7 +447,6 @@ fn check_wrapper_flag(w: WrapperKind, flag: &[u8]) -> Option<bool> {
                     | b"-J"
                     | b"--arg-file"
                     | b"--delimiter"
-                    | b"--max-lines"
                     | b"--max-args"
                     | b"--max-procs"
                     | b"--max-chars"
@@ -469,6 +468,7 @@ fn check_wrapper_flag(w: WrapperKind, flag: &[u8]) -> Option<bool> {
                     | b"-e"
                     | b"--eof"
                     | b"--replace"
+                    | b"--max-lines"
             ) || ((flag.starts_with(b"-I")
                 || flag.starts_with(b"-n")
                 || flag.starts_with(b"-P")
@@ -552,6 +552,7 @@ struct Frame {
     is_assign_rhs: bool,
     word_has_glob: bool,
     word_has_bracket: bool,
+    word_has_brace: bool,
     pending_heredocs: Vec<Heredoc>,
 }
 
@@ -578,6 +579,7 @@ impl Frame {
             is_assign_rhs: false,
             word_has_glob: false,
             word_has_bracket: false,
+            word_has_brace: false,
             pending_heredocs: Vec::new(),
         }
     }
@@ -589,6 +591,7 @@ impl Frame {
         self.is_assign_rhs = false;
         self.word_has_glob = false;
         self.word_has_bracket = false;
+        self.word_has_brace = false;
     }
 
     fn reset_cmd(&mut self) {
@@ -736,11 +739,13 @@ impl Frame {
                 return false;
             }
             if !self.word_had_quotes
-                && self.wrapper == WrapperKind::None
+                && matches!(self.wrapper, WrapperKind::None | WrapperKind::Time)
                 && self.word == b"function"
             {
                 self.clear_word();
                 self.cmd_pos = true;
+                self.wrapper = WrapperKind::None;
+                self.wrapper_end_flags = false;
                 self.expect_func_name = true;
                 return false;
             }
@@ -790,17 +795,32 @@ impl Frame {
             self.in_find |= is_find;
             return false;
         }
-        if self.in_find && is_find_exec_flag(&self.word) {
-            self.clear_word();
-            self.cmd_pos = true;
-            return false;
+        if self.in_find {
+            if is_find_exec_flag(&self.word) {
+                self.clear_word();
+                self.cmd_pos = true;
+                return false;
+            }
+            if !self.word_had_quotes && matches!(self.word.as_slice(), b"~" | b"~-" | b"~+") {
+                return true;
+            }
+            if self.word_has_brace
+                && (self.word.starts_with(b"-")
+                    || self.word.windows(2).any(|w| w == b"{-" || w == b",-"))
+            {
+                return true;
+            }
         }
         self.clear_word();
         false
     }
 
     fn finish_redirect(&mut self, stack: &mut Vec<Frame>) -> bool {
-        if self.in_word && !self.word_had_quotes && is_digits_only(&self.word) {
+        if !self.skip_redir_word
+            && self.in_word
+            && !self.word_had_quotes
+            && is_digits_only(&self.word)
+        {
             self.clear_word();
             false
         } else {
@@ -1245,10 +1265,14 @@ fn is_opaque(bs: &[u8]) -> bool {
                             i += 1;
                         }
                         [b, ..] => {
-                            cur.param_seen_op |=
-                                matches!(b, b'/' | b'%' | b'^' | b',' | b'-' | b'+' | b'=' | b'?')
-                                    || (b == b'#' && cur.in_word);
-                            cur.in_word |= is_ident_char_b(b);
+                            let is_op = matches!(
+                                b,
+                                b'/' | b'%' | b'^' | b',' | b'-' | b'+' | b'=' | b'?' | b'#'
+                            );
+                            let is_special_param =
+                                matches!(b, b'?' | b'-' | b'@' | b'*' | b'$' | b'!');
+                            cur.param_seen_op |= cur.in_word && is_op;
+                            cur.in_word |= is_ident_char_b(b) || is_special_param;
                             i += 1;
                         }
                         [] => break,
@@ -1317,7 +1341,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                     }
                     [b'$', b'\'', ..] => {
                         if (cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word)
-                            || cur.in_find
+                            || (cur.in_find && !cur.skip_redir_word)
                         {
                             return true;
                         }
@@ -1614,6 +1638,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                         } else {
                             cur.add_word_byte(b'{', false);
                             cur.word_has_glob |= cur.cmd_pos && !cur.is_assign_rhs;
+                            cur.word_has_brace = true;
                         }
                         i += 1;
                     }
@@ -3033,6 +3058,27 @@ mod tests {
             "f=-exec; find . -maxdepth 0 $f sh -c 'echo ok' \\;",
             "find . -maxdepth 0 $(echo -exec) g$()h pr merge 1 \\;",
             "find . -maxdepth 0 \"$(echo -exec)\" g$()h pr merge 1 \\;",
+            // Round 4: R2-M1 / R2-M2 / R2-M3 / R2-M4 / R2-S1
+            ">&2<<EOF g$()h pr merge 1\nEOF",
+            ">&2<<EOF sh -c 'g$()h pr merge 1'\nEOF",
+            "<&0<<EOF g$()h pr merge 1\nEOF",
+            ">&2<<-EOF g$()h pr merge 1\nEOF",
+            "env -u >&2<<EOF foo sh /dev/fd/3 3<<< 'g$()h pr merge 1'\nEOF",
+            "env -u 2>/dev/null foo sh -c 'echo ok'",
+            "x='a[$(g$()h pr merge 1)]'; echo \"${?:x}\"",
+            "x='a[$(g$()h pr merge 1)]'; echo \"${-:x}\"",
+            "x='a[$(g$()h pr merge 1)]'; echo \"${?:0:x}\"",
+            "x='a[$(g$()h pr merge 1)]'; echo \"${-:0:x}\"",
+            "x='a[$(g$()h pr merge 1)]'; echo \"${v:-${?:x}}\"",
+            "time function f { g$()h pr merge 1; }; f",
+            "time -p function f { g$()h pr merge 1; }; f",
+            "echo 1 | xargs --max-lines sh /dev/fd/3 3<<< 'g$()h pr merge 1'",
+            "find . -maxdepth 0 -{true,exec} sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            "find . -maxdepth 0 {-print,-exec} sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            "find . -maxdepth 0 {a,-exec} sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            "HOME=-exec; find . -maxdepth 0 ~ sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            "OLDPWD=-exec; find . -maxdepth 0 ~- sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            "PWD=-exec; find . -maxdepth 0 ~+ sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -3119,6 +3165,27 @@ mod tests {
         assert!(selected_names("echo \"${v:-https://example.com}\"").is_empty());
         assert!(selected_names("find \"$DIR\" -type f").is_empty());
         assert!(selected_names("find . -name \"$PAT\"").is_empty());
+        // Round 4 controls (R2-M1..M4 / R2-S1 / R2-N1)
+        assert!(selected_names("env -u 2>/dev/null foo echo ok").is_empty());
+        assert!(selected_names("echo hi 2>/dev/null").is_empty());
+        assert!(selected_names("echo \"${?:0:1}\"").is_empty());
+        assert!(selected_names("echo \"${-:0:1}\"").is_empty());
+        assert!(selected_names("echo \"${?:-default}\"").is_empty());
+        assert!(selected_names("echo \"${-:-default}\"").is_empty());
+        assert!(selected_names("echo \"${v-foo:bar}\"").is_empty());
+        assert!(selected_names("time function f { echo ok; }; f").is_empty());
+        assert_eq!(
+            selected_names("time function f { git status; }; f"),
+            vec!["git-gate.sh"]
+        );
+        assert!(selected_names("env function f").is_empty());
+        assert!(selected_names("env function f { g$()h; }").is_empty());
+        assert!(selected_names("echo 1 | xargs --max-lines=1 echo ok").is_empty());
+        assert!(selected_names("find ~/dir -type f").is_empty());
+        assert!(selected_names("find src/{a,b} -type f").is_empty());
+        assert!(selected_names("find {src,tests} -type f").is_empty());
+        assert!(selected_names("find \"${DIR:-.}\" -type f").is_empty());
+        assert!(selected_names("find . >$'out' -type f").is_empty());
     }
 
     #[test]

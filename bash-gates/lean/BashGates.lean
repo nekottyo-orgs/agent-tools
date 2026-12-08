@@ -204,13 +204,13 @@ private def checkWrapperFlag (w : WrapperKind) (flag : Bytes) : Option Bool :=
        flag == asciiBytes "-I" || flag == asciiBytes "-L" ||
        flag == asciiBytes "-n" || flag == asciiBytes "-P" || flag == asciiBytes "-s" ||
        flag == asciiBytes "-J" || flag == asciiBytes "--arg-file" || flag == asciiBytes "--delimiter" ||
-       flag == asciiBytes "--max-lines" ||
        flag == asciiBytes "--max-args" || flag == asciiBytes "--max-procs" || flag == asciiBytes "--max-chars" then some true
     else if flag == asciiBytes "-0" || flag == asciiBytes "--null" || flag == asciiBytes "-p" ||
             flag == asciiBytes "--interactive" || flag == asciiBytes "-r" || flag == asciiBytes "--no-run-if-empty" ||
             flag == asciiBytes "-t" || flag == asciiBytes "--verbose" || flag == asciiBytes "-x" ||
             flag == asciiBytes "--exit" || flag == asciiBytes "--show-limits" ||
             flag == asciiBytes "-e" || flag == asciiBytes "--eof" || flag == asciiBytes "--replace" ||
+            flag == asciiBytes "--max-lines" ||
             ((startsWithB flag (asciiBytes "-I") || startsWithB flag (asciiBytes "-n") ||
               startsWithB flag (asciiBytes "-P") || startsWithB flag (asciiBytes "-L") ||
               startsWithB flag (asciiBytes "-s") || startsWithB flag (asciiBytes "-d") ||
@@ -266,6 +266,7 @@ structure Frame where
   isAssignRhs : Bool
   wordHasGlob : Bool
   wordHasBracket : Bool
+  wordHasBrace : Bool
   pendingHeredocs : List Heredoc
 deriving Repr, DecidableEq
 
@@ -277,12 +278,12 @@ private def Frame.fresh (d : Delim) : Frame :=
     wrapper := .none, wrapperEndFlags := false, usedXargs := false, inFind := false,
     paramSeenOp := false, paramArith := false, skipRedirWord := false, skipWrapperArg := false,
     expectFuncName := false, inWord := false, word := [], wordHadQuotes := false, isAssignRhs := false,
-    wordHasGlob := false, wordHasBracket := false, pendingHeredocs := [] }
+    wordHasGlob := false, wordHasBracket := false, wordHasBrace := false, pendingHeredocs := [] }
 
 private def Frame.clearWord (f : Frame) : Frame :=
   { f with
     inWord := false, word := [], wordHadQuotes := false,
-    isAssignRhs := false, wordHasGlob := false, wordHasBracket := false }
+    isAssignRhs := false, wordHasGlob := false, wordHasBracket := false, wordHasBrace := false }
 
 private def Frame.resetCmd (f : Frame) : Frame :=
   let c := f.clearWord
@@ -367,8 +368,8 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
     else if !f.wordHadQuotes && f.word == asciiBytes "case" then
       let parent := { f.clearWord with cmdPos := false, wrapper := .none, wrapperEndFlags := false }
       (false, Frame.fresh .caseWord, parent :: stack)
-    else if !f.wordHadQuotes && f.wrapper == .none && f.word == asciiBytes "function" then
-      (false, { f.clearWord with cmdPos := true, expectFuncName := true }, stack)
+    else if !f.wordHadQuotes && (f.wrapper == .none || f.wrapper == .time) && f.word == asciiBytes "function" then
+      (false, { f.clearWord with cmdPos := true, wrapper := .none, wrapperEndFlags := false, expectFuncName := true }, stack)
     else if !f.wordHadQuotes && cmdKeywords.contains f.word then
       (false, f.clearWord, stack)
     else
@@ -393,13 +394,21 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
         else
           (false, { c with cmdPos := false, wrapper := .none, wrapperEndFlags := false,
                            inFind := f.inFind || base == findCmdBytes }, stack)
-  else if f.inFind && isFindExecFlag f.word then
-    (false, { f.clearWord with cmdPos := true }, stack)
+  else if f.inFind then
+    if isFindExecFlag f.word then
+      (false, { f.clearWord with cmdPos := true }, stack)
+    else if !f.wordHadQuotes && (f.word == asciiBytes "~" || f.word == asciiBytes "~-" || f.word == asciiBytes "~+") then
+      (true, f, stack)
+    else if f.wordHasBrace &&
+        (startsWithB f.word (asciiBytes "-") || containsB f.word (asciiBytes "{-") || containsB f.word (asciiBytes ",-")) then
+      (true, f, stack)
+    else
+      (false, f.clearWord, stack)
   else
     (false, f.clearWord, stack)
 
 private def finishRedirect (f : Frame) (stack : List Frame) : Bool × Frame × List Frame :=
-  if f.inWord && !f.wordHadQuotes && isDigitsOnly f.word then
+  if !f.skipRedirWord && f.inWord && !f.wordHadQuotes && isDigitsOnly f.word then
     (false, f.clearWord, stack)
   else
     finishWord f stack
@@ -640,9 +649,11 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
       .inr ({ cur with paramSeenOp := true, paramArith := isSubstr }, stack, rest)
     else .inr (cur, stack, rest)
   | b :: rest =>
-    let seenOp := cur.paramSeenOp || b == 47 || b == 37 || b == 94 ||
-                  b == 44 || b == 45 || b == 43 || b == 61 || b == 63 || (b == 35 && cur.inWord)
-    let inW := cur.inWord || isIdentCharB b
+    let isOp := b == 47 || b == 37 || b == 94 || b == 44 || b == 45 ||
+                b == 43 || b == 61 || b == 63 || b == 35
+    let isSpecialParam := b == 63 || b == 45 || b == 64 || b == 42 || b == 36 || b == 33
+    let seenOp := cur.paramSeenOp || (cur.inWord && isOp)
+    let inW := cur.inWord || isIdentCharB b || isSpecialParam
     .inr ({ cur with paramSeenOp := seenOp, inWord := inW }, stack, rest)
 
 private def stepOpenParen (cur : Frame) (stack : List Frame) (rest : Bytes) : StepRes :=
@@ -685,7 +696,7 @@ private def stepNone (cur : Frame) (stack : List Frame) : Bytes → StepRes
     if (cur.cmdPos && !cur.isAssignRhs && !cur.skipRedirWord) || (cur.inFind && !cur.skipRedirWord) then .inl true
     else .inr (Frame.fresh (.paramSub false), cur :: stack, rest)
   | 36 :: 39 :: rest =>
-    if (cur.cmdPos && !cur.isAssignRhs && !cur.skipRedirWord) || cur.inFind then .inl true
+    if (cur.cmdPos && !cur.isAssignRhs && !cur.skipRedirWord) || (cur.inFind && !cur.skipRedirWord) then .inl true
     else .inr ({ cur with quote := .ansiC, inWord := true, wordHadQuotes := true }, stack, rest)
   | 36 :: 34 :: rest =>
     if (cur.cmdPos && !cur.isAssignRhs && !cur.skipRedirWord) || (cur.inFind && !cur.skipRedirWord) then .inl true
@@ -841,7 +852,7 @@ private def stepNone (cur : Frame) (stack : List Frame) : Bytes → StepRes
       .inr (cur.resetCmd, stack, rest)
     else
       let cur' := cur.addWordByte 123 false
-      .inr ({ cur' with wordHasGlob := cur'.wordHasGlob || (cur'.cmdPos && !cur'.isAssignRhs) }, stack, rest)
+      .inr ({ cur' with wordHasGlob := cur'.wordHasGlob || (cur'.cmdPos && !cur'.isAssignRhs), wordHasBrace := true }, stack, rest)
   | 125 :: rest =>
     if !cur.inWord && cur.cmdPos then .inr (cur.resetCmd, stack, rest)
     else .inr (cur.addWordByte 125 false, stack, rest)

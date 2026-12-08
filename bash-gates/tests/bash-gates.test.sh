@@ -273,7 +273,25 @@ for c in \
   "function f { g\$()h pr merge 1; }; f" \
   'v=abcdef; x='\''a[$(g$()h pr merge 1)]'\''; echo "${v:x}"' \
   'f=-exec; find . -maxdepth 0 $f g$()h pr merge 1 \;' \
-  'find . -maxdepth 0 $(echo -exec) g$()h pr merge 1 \;'
+  'find . -maxdepth 0 $(echo -exec) g$()h pr merge 1 \;' \
+  $'>&2<<EOF g$()h pr merge 1\nEOF' \
+  $'<&0<<EOF g$()h pr merge 1\nEOF' \
+  $'>&2<<-EOF g$()h pr merge 1\nEOF' \
+  $'env -u >&2<<EOF foo sh /dev/fd/3 3<<< \'g$()h pr merge 1\'\nEOF' \
+  "env -u 2>/dev/null foo sh -c 'echo ok'" \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${?:x}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${-:x}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${?:0:x}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${-:0:x}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${v:-${?:x}}"' \
+  'time function f { g$()h pr merge 1; }; f' \
+  'time -p function f { g$()h pr merge 1; }; f' \
+  "echo 1 | xargs --max-lines sh /dev/fd/3 3<<< 'g\$()h pr merge 1'" \
+  'find . -maxdepth 0 -{true,exec} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'find . -maxdepth 0 {-print,-exec} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'find . -maxdepth 0 {a,-exec} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'HOME=-exec; find . -maxdepth 0 ~ sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'OLDPWD=-exec; find . -maxdepth 0 ~- sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\'''
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -303,7 +321,21 @@ for c in \
   'v=abcdef; echo "${v:1:2}"' \
   'echo "${v:-default}"' \
   'find "$DIR" -type f' \
-  'find . -name "$PAT"'
+  'find . -name "$PAT"' \
+  'env -u 2>/dev/null foo echo ok' \
+  'echo hi 2>/dev/null' \
+  'echo "${?:0:1}"' \
+  'echo "${-:0:1}"' \
+  'echo "${?:-default}"' \
+  'echo "${-:-default}"' \
+  'echo "${v-foo:bar}"' \
+  'time function f { echo ok; }; f' \
+  'env function f' \
+  'echo 1 | xargs --max-lines=1 echo ok' \
+  'find ~/dir -type f' \
+  'find src/{a,b} -type f' \
+  'find "${DIR:-.}" -type f' \
+  "find . >\$'out' -type f"
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"
@@ -319,6 +351,8 @@ reset; run '>"$DEST" git status' >/dev/null
 assert_eq "a b c" "$(ran)" "4c. 前置リダイレクト付き git status は git のみ起動"
 reset; run 'function f { git status; }; f' >/dev/null
 assert_eq "a b c" "$(ran)" "4c. function 定義内 git status は git のみ起動"
+reset; run 'time function f { git status; }; f' >/dev/null
+assert_eq "a b c" "$(ran)" "4c. time function 定義内 git status は git のみ起動"
 
 # 5. manifest が読めなければ deny、exit 0
 reset
