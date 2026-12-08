@@ -7,6 +7,7 @@
   比べたいのは関数だけになるようバイト列で渡す。
   - `h <s> <w> <hasWord>`
   - `o <raw> <isOpaque>`
+  - `q <raw> <stripQuotes>`
   - `s <raw> <strip>`
   - `t <語の数> <語…> <部分文字列の数> <部分文字列…> <raw> <triggered e [raw]> <select [e] (some raw) が e を選ぶか>`
   - `m <子の数> <子…> <結果>`。子は `-` か `o <name> <decision> <reason> <ctx> <sys>`、
@@ -77,6 +78,8 @@ def splitQuoted (w : String) : List String :=
 def hLine (s w : Bytes) : String := s!"h {hex s} {hex w} {bit (hasWord s w)}"
 
 def oLine (r : Bytes) : String := s!"o {hex r} {bit (isOpaque r)}"
+
+def qLine (r : Bytes) : String := s!"q {hex r} {hex (stripQuotes r)}"
 
 def sLine (r : Bytes) : String := s!"s {hex r} {hex (strip r)}"
 
@@ -259,10 +262,16 @@ def vectors : List String := Id.run do
     "bash +O extglob -c 'g$()h pr merge 1'",
     "bash -lo errexit -c 'g$()h pr merge 1'",
     "readarray -t -c 1 -C 'g$()h pr merge 1 #' <<< x",
-    "echo \"`echo \\\"'\\\"`\"; g$()h pr merge 1; echo '`\"'"
+    "echo \"`echo \\\"'\\\"`\"; g$()h pr merge 1; echo '`\"'",
+    -- stripped 照合の退行防止 (引用符・バックスラッシュのみ除去 vs 行継続正規化)
+    "printf 'prefix\\\ng'it",
+    "printf 'prefix\\\r\ng'it",
+    "printf 'prefix\\\ng'ot",
+    "printf 'prefixgit'"
   ]
   for c in bgCmds do
     out := out.push (oLine (bytesOf c))
+    out := out.push (qLine (bytesOf c))
     out := out.push (sLine (bytesOf c))
     for e in [entry "post-check" ["gh"] [], entry "commit-check" ["git"] [], entry "path-guard" [] ["SUB_SKIP"]] do
       out := out.push (tLine e c)
@@ -283,6 +292,7 @@ def vectors : List String := Id.run do
       w := w ++ alphabet[(rng / 65536) % alphabet.length]!
     out := out.push (hLine (bytesOf s) (bytesOf w))
     out := out.push (oLine (bytesOf s))
+    out := out.push (qLine (bytesOf s))
     out := out.push (sLine (bytesOf s))
     rng := lcg rng
     out := out.push (tLine entries[(rng / 65536) % entries.length]! s)

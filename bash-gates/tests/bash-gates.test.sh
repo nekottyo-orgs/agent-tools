@@ -186,11 +186,13 @@ for c in 'ls -la' 'cat github.com/x' 'ls /home/x/.gh/worktrees/foo' 'echo $HOME'
 done
 
 # 2. words の境界
-for c in 'git status' 'cd x && git commit' 'g""it add -A' '\git add -A' '/usr/bin/git log'; do
+for c in 'git status' 'cd x && git commit' 'g""it add -A' '\git add -A' '/usr/bin/git log' $'printf \'prefix\\\ng\'it' $'printf \'prefix\\\r\ng\'it'; do
   reset; run "$c" >/dev/null
   assert_eq "a b c" "$(ran)" "2. [$c] は git の子を起動する"
 done
-for c in 'git-lfs ls-files' 'legit run'; do
+reset; run $'echo g\\\nh' >/dev/null
+assert_eq "gh1" "$(ran)" "2. [echo g\\nh] は gh の子を起動する"
+for c in 'git-lfs ls-files' 'legit run' $'printf \'prefix\\\ng\'ot' "printf 'prefixgit'"; do
   reset; run "$c" >/dev/null
   assert_eq "" "$(ran)" "2. [$c] は起動しない"
 done

@@ -6,8 +6,8 @@
 //     コマンド (実測 52%) は子を 1 本も起動せずに返す
 //   - きっかけ語は manifest (hooks-registration.json) の dispatched から実行時に読む。gate を足したときに
 //     ここを直し忘れる経路を作らないため。読む費用は起動費用に比べて小さい
-//   - 照合は「生の command」と「行継続 (\ + CR? + LF) と \ " ' を消した command」の両方に掛け、どちらかに当たれば起動する。
-//     gate ごとに quote の外し方が違うので、片方だけだと上位集合にならない
+//   - 照合は「生の command」「\ " ' を消した command (改行保持)」「行継続 (\ + CR? + LF) と \ " ' を消した command」の 3 つに掛け、
+//     いずれかに当たれば起動する。gate ごとに quote や行継続の扱いが違うため、1 つだけだと上位集合にならない
 //   - 迷ったら全員起動: 入力 JSON が壊れている、command が文字列でない、コマンド位置が静的に断定できない展開・行継続・グロブ・不透明コマンドを含む
 //   - 親自身が子を起動できないとき (manifest が読めない・子が 0 本・一時領域を作れない・子を起動できない・panic) は
 //     deny。素通りにすると fail-close の gate (secret の検査など) まで黙って止まる
@@ -140,6 +140,13 @@ fn triggered(e: &Entry, texts: &[&str]) -> bool {
         e.words.iter().any(|w| has_word(t.as_bytes(), w.as_bytes()))
             || e.substrings.iter().any(|s| t.contains(s.as_str()))
     })
+}
+
+/// `\` `"` `'` のみを除去する (改行は保持する)。
+fn strip_quotes(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\\' | '"' | '\''))
+        .collect()
 }
 
 /// 行継続 (`\` + CR? + LF) と `\` `"` `'` を除去した正規化文字列を返す (`\\` はエスケープされた `\` なので行継続にしない)。
@@ -1596,8 +1603,13 @@ fn select(entries: Vec<Entry>, input: &[u8]) -> Vec<Entry> {
     if is_opaque(raw.as_bytes()) {
         return entries;
     }
-    let stripped = strip_command(&raw);
-    let texts = [raw.as_str(), stripped.as_str()];
+    let stripped_quotes = strip_quotes(&raw);
+    let stripped_cont = strip_command(&raw);
+    let texts = [
+        raw.as_str(),
+        stripped_quotes.as_str(),
+        stripped_cont.as_str(),
+    ];
     entries
         .into_iter()
         .filter(|e| triggered(e, &texts))
@@ -2162,6 +2174,10 @@ mod tests {
             "o" => {
                 let raw = bytes(next());
                 is_opaque(&raw) == (next() == "1")
+            }
+            "q" => {
+                let raw = text(next());
+                strip_quotes(&raw).into_bytes() == bytes(next())
             }
             "s" => {
                 let raw = text(next());
@@ -2994,5 +3010,19 @@ mod tests {
         assert_eq!(strip_command("g\\\r\nh pr merge 1"), "gh pr merge 1");
         assert_eq!(strip_command("g\\\\\nh"), "g\nh");
         assert_eq!(selected_names("echo g\\\nh"), vec!["gh-gate.sh"]);
+        assert_eq!(selected_names("echo g\\\r\nh"), vec!["gh-gate.sh"]);
+        assert_eq!(selected_names("g\"it\" status"), vec!["git-gate.sh"]);
+        assert_eq!(strip_quotes("printf 'prefix\\\ng'it"), "printf prefix\ngit");
+        assert_eq!(strip_command("printf 'prefix\\\ng'it"), "printf prefixgit");
+        assert_eq!(
+            selected_names("printf 'prefix\\\ng'it"),
+            vec!["git-gate.sh"]
+        );
+        assert_eq!(
+            selected_names("printf 'prefix\\\r\ng'it"),
+            vec!["git-gate.sh"]
+        );
+        assert!(selected_names("printf 'prefix\\\ng'ot").is_empty());
+        assert!(selected_names("printf 'prefixgit'").is_empty());
     }
 }

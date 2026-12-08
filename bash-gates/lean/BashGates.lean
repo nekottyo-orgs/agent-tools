@@ -44,6 +44,10 @@ deriving Repr, DecidableEq
 def triggered (e : Entry) (texts : List Bytes) : Bool :=
   texts.any fun t => e.words.any (hasWord t) || e.substrings.any (containsB t)
 
+/-- `\` `"` `'` を消す (改行は保持する) -/
+def stripQuotes (t : Bytes) : Bytes :=
+  t.filter fun b => !(b == 92 || b == 34 || b == 39)
+
 /-- 行継続 (`\` + CR? + LF) と `\` `"` `'` を消す (`\\` はエスケープされた `\` なので行継続にしない) -/
 def strip : Bytes → Bytes
   | [] => []
@@ -860,7 +864,7 @@ def select (es : List Entry) : Option Bytes → List Entry
   | none => es
   | some raw =>
     if isOpaque raw then es
-    else es.filter fun e => triggered e [raw, strip raw]
+    else es.filter fun e => triggered e [raw, stripQuotes raw, strip raw]
 
 structure Outcome where
   name : String
@@ -899,6 +903,12 @@ def merge (os : List (Option Outcome)) : Option Out :=
   else some ⟨none, none, ctx, sys⟩
 
 /-! ## 性質 -/
+
+/-- S-stripQuotes: stripQuotes 後のバイト列は `\` `"` `'` を一切含まない -/
+theorem stripQuotes_no_quotes_or_escape (bs : Bytes) :
+    92 ∉ stripQuotes bs ∧ 34 ∉ stripQuotes bs ∧ 39 ∉ stripQuotes bs := by
+  unfold stripQuotes
+  simp [List.mem_filter]
 
 /-- S-strip: strip 後のバイト列は `\` `"` `'` を一切含まない -/
 theorem strip_no_quotes_or_escape (bs : Bytes) :
@@ -1151,12 +1161,13 @@ theorem select_opaque (es : List Entry) (raw : Bytes) (h : isOpaque raw = true) 
     select es (some raw) = es := by
   simp [select, h]
 
-/-- T3: コマンド位置が静的に透明なとき、生の command と正規化後の command のどちらかで
-    当たる entry は必ず起動し、どちらでも当たらない entry は起動しない -/
+/-- T3: コマンド位置が静的に透明なとき、生の command、`\` `"` `'` 除去後の command、
+    行継続正規化後の command のどれかで当たる entry は必ず起動し、どれでも当たらない entry は起動しない -/
 theorem mem_select (es : List Entry) (raw : Bytes) (e : Entry) (h : isOpaque raw = false) :
-    e ∈ select es (some raw) ↔ e ∈ es ∧ (triggered e [raw] = true ∨ triggered e [strip raw] = true) := by
+    e ∈ select es (some raw) ↔
+      e ∈ es ∧ (triggered e [raw] = true ∨ triggered e [stripQuotes raw] = true ∨ triggered e [strip raw] = true) := by
   simp only [select, h, Bool.false_eq_true, ite_false, List.mem_filter, triggered,
-    List.any_cons, List.any_nil, Bool.or_false, Bool.or_eq_true]
+    List.any_cons, List.any_nil, Bool.or_false, Bool.or_eq_true, or_assoc]
 
 /-- os の中に decision が d の子がいるかどうかが、merge の分岐条件 (filter の非空) と一致する -/
 theorem pick_isEmpty (os : List (Option Outcome)) (d : String) :
@@ -1309,6 +1320,7 @@ theorem merge_none (os : List (Option Outcome)) :
 end BashGates
 
 -- 証明が sorry や native_decide に頼っていないことの確認 (propext / Classical.choice / Quot.sound だけが出る)
+#print axioms BashGates.stripQuotes_no_quotes_or_escape
 #print axioms BashGates.strip_no_quotes_or_escape
 #print axioms BashGates.isOpaque_empty
 #print axioms BashGates.isOpaque_trailing_bs

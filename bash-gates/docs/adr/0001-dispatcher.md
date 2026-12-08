@@ -22,8 +22,8 @@ Bash の PreToolUse gate 群を 1 つのプロセス `bash-gates` で受ける�
 
 - きっかけ語は、manifest の `dispatched` から実行時に読む。対象は、dispatcher 経由と指定された子だけ。gate を足したときに code を直し忘れる経路を作らないため。読む費用は起動の費用に比べて小さい
 - 子ごとのきっかけ語は 2 種類。`words` はコマンド語として現れたときに当たる (前後が `[A-Za-z0-9_.-]` 以外か、行頭・行末)。`substrings` は部分文字列として含まれれば当たる
-- 照合は、生の command と、そこから `\` `"` `'` を消した command の両方に掛ける。どちらかに当たれば起動する。gate ごとに quote の外し方が違うので、片方だけでは子の照合の上位集合にならない
-- 1 本も当たらなければ、子を起動せずに stdout を空で返す
+- 照合は、生の command、そこから `\` `"` `'` を消した command (改行は保持)、および行継続 (`\` + CR? + LF) と `\` `"` `'` を消した command に掛ける。いずれかに当たれば起動する。gate ごとに quote や行継続の外し方が違うので、1 つだけでは子の照合の上位集合にならない
+- コマンド位置が静的に透明 (transparent) な command で 1 本も当たらなければ、子を起動せずに stdout を空で返す。例外として、コマンド位置が不透明 (opaque: コマンド位置に静的断定できない展開・行継続・グロブ・不透明コマンド・未閉 quote 等を含む) な command では、fail-closed として trigger が当たらなくても対象となる全ての子 (eligible child) を選択して起動する
 
 ### 子の結果をまとめる
 
@@ -38,6 +38,7 @@ Bash の PreToolUse gate 群を 1 つのプロセス `bash-gates` で受ける�
 | --- | --- |
 | 入力 JSON が壊れている | 全員を起動する |
 | command が文字列でない | 全員を起動する |
+| コマンド位置が不透明 (opaque) な command | 全員を起動する |
 | manifest が読めない | deny |
 | dispatcher 経由の子が 0 本 | deny |
 | 一時領域を作れない | deny |
