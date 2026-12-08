@@ -42,6 +42,32 @@ const BINARY_CLASS: &str = "binary";
 const BINARY_FILE_RULE: &str = "binary-file";
 const GIT_BINARY_PATCH_RULE: &str = "git-binary-patch";
 
+fn is_generic_credential(cls: &str, id: &str) -> bool {
+    cls == "credential" && id == "generic"
+}
+
+fn spans_overlap((a, b): (usize, usize), (x, y): (usize, usize)) -> bool {
+    a < y && x < b
+}
+
+/// 個別の credential 系ルール (gh-token, gcp-oauth-sec, db-credential 等) が同じ箇所 (重なる span) を
+/// 既に検出している場合、`credential/generic` の重複検出だけを抑止する。
+/// 個別ルールが失敗 (span=None) した箇所や別位置の秘密は抑止しない (fail-closed)。
+fn deduplicate_generic_hits(hits: &mut Vec<(&secret_rules::Rule, String, Option<(usize, usize)>)>) {
+    let specific_spans: Vec<(usize, usize)> = hits
+        .iter()
+        .filter(|(r, _, _)| MASKED_CLASSES.contains(&r.class) && !is_generic_credential(r.class, r.id))
+        .filter_map(|(_, _, s)| *s)
+        .collect();
+    if specific_spans.is_empty() {
+        return;
+    }
+    hits.retain(|(r, _, span)| {
+        !is_generic_credential(r.class, r.id)
+            || !span.is_some_and(|s| specific_spans.iter().any(|&sp| spans_overlap(s, sp)))
+    });
+}
+
 /// 行内 pragma によって finding を抑止するか判定する。
 /// 迷う場合 (protected class や未知の class) は抑止しない側 (false) に倒す。
 fn is_pragma_suppressed(has_pragma: bool, cls: &str) -> bool {
@@ -1197,6 +1223,7 @@ pub fn run(args: Vec<String>) -> i32 {
                 }
             }
         }
+        deduplicate_generic_hits(&mut hits);
         // 例: DB の接続文字列の password をメールの形として拾った検出は、password の一部も報告に出さない。
         // 秘密の範囲は credential の一致全体にする。値だけの位置を一致の中から探すと、
         // 同じ文字列が user 名などに先に現れたとき別の場所を指すため
@@ -1211,7 +1238,7 @@ pub fn run(args: Vec<String>) -> i32 {
             }
             // credential 系の検出は mask が先頭 6 文字に絞るので、重なりでは数えない。別 class の検出だけが対象
             let overlaps = !MASKED_CLASSES.contains(&r.class)
-                && span.is_some_and(|(a, b)| secret_spans.iter().any(|&(x, y)| a < y && x < b));
+                && span.is_some_and(|s| secret_spans.iter().any(|&sp| spans_overlap(s, sp)));
             findings.push(json!({
                 "file": path,
                 "line": lineno,
@@ -1615,5 +1642,54 @@ mod tests {
                 r.class
             );
         }
+    }
+
+    #[test]
+    fn deduplicate_generic_hits_は重なる個別_credential_のみ抑止し_fail_closed_を保つ() {
+        let rules = secret_rules::build(&Entropy::from_policy(None).unwrap());
+        let find_rule = |cls: &str, id: &str| -> &secret_rules::Rule {
+            rules.iter().find(|r| r.class == cls && r.id == id).expect("rule exists")
+        };
+        let generic = find_rule("credential", "generic");
+        let gh = find_rule("credential", "gh-token");
+        let ipv4 = find_rule("net-ipv4", "ipv4");
+        let terms = secret_rules::custom_terms(&["acme".to_string()]);
+        let term = &terms[0];
+
+        // 1. 重なる個別 credential があれば generic を抑止し、別位置の generic は残す
+        let mut hits = vec![
+            (gh, "ghp_xxx".into(), Some((20, 60))),
+            (generic, "secret1".into(), Some((0, 18))),
+            (generic, "ghp_xxx".into(), Some((14, 60))),
+        ];
+        deduplicate_generic_hits(&mut hits);
+        let got: Vec<(&str, &str)> = hits.iter().map(|(r, v, _)| (r.id, v.as_str())).collect();
+        assert_eq!(got, vec![("gh-token", "ghp_xxx"), ("generic", "secret1")]);
+
+        // 2. generic 側が探索上限失敗 (span=None) のときは抑止しない (fail-closed)
+        let mut generic_err = vec![
+            (gh, "ghp_xxx".into(), Some((10, 50))),
+            (generic, "…".into(), None),
+        ];
+        deduplicate_generic_hits(&mut generic_err);
+        assert_eq!(generic_err.len(), 2);
+
+        // 3. 個別側が探索上限失敗 (span=None) のときは generic を抑止しない (fail-closed)
+        let mut specific_err = vec![
+            (gh, "…".into(), None),
+            (generic, "secret1".into(), Some((0, 25))),
+        ];
+        deduplicate_generic_hits(&mut specific_err);
+        assert_eq!(specific_err.len(), 2);
+
+        // 4. 識別子系 (net-ipv4) や custom-terms が重なっても generic を抑止しない
+        let ip = concat!("8.8.", "8.8");
+        let mut non_secret_overlap = vec![
+            (ipv4, ip.into(), Some((10, 17))),
+            (term, "acme".into(), Some((18, 22))),
+            (generic, format!("{ip}_acme_secret"), Some((0, 30))),
+        ];
+        deduplicate_generic_hits(&mut non_secret_overlap);
+        assert_eq!(non_secret_overlap.len(), 3);
     }
 }
