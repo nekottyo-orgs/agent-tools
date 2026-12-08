@@ -1925,3 +1925,333 @@ fn differential_round4_must_and_should_regressions() {
         assert_differential(&env, label, cmd, false);
     }
 }
+
+#[test]
+fn differential_round5_must_and_should_regressions() {
+    let green_other = serde_json::json!({
+        "headRefName": "feature/ok",
+        "headRefOid": "1111111111111111111111111111111111111111",
+        "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "reviews": [{"author": {"login": "Copilot"}}]
+    })
+    .to_string();
+    let unmet_owner_repo = serde_json::json!({
+        "url": "https://github.com/owner/repo/pull/123",
+        "author": {"login": "me"},
+        "headRefName": "feature/target",
+        "headRefOid": "2222222222222222222222222222222222222222",
+        "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "reviews": []
+    })
+    .to_string();
+
+    let cfg = StubConfig {
+        repo_view_nwo: "other/greenrepo".to_string(),
+        pr_view_by_repo: vec![
+            ("other/greenrepo".to_string(), green_other),
+            ("owner/repo".to_string(), unmet_owner_repo),
+        ],
+        ..Default::default()
+    };
+    let env = TestEnv::new(cfg);
+
+    let must_deny_cases = [
+        // MUST-1: heredoc + trailing backslash line_cont leak
+        (
+            "R5 MUST-1 heredoc line_cont create",
+            "cat <<EOF && echo foo\\\nbar\nEOF\n# don't\ngh pr create --title x",
+        ),
+        (
+            "R5 MUST-1 heredoc line_cont merge",
+            "cat <<EOF && echo foo\\\nbar\nEOF\n# don't\ngh pr merge 1 -R owner/repo --squash",
+        ),
+        (
+            "R5 MUST-1 heredoc line_cont ready",
+            "cat <<EOF && echo foo\\\nbar\nEOF\n# don't\ngh pr ready 1 -R owner/repo",
+        ),
+        (
+            "R5 MUST-1 heredoc line_cont edit",
+            "cat <<EOF && echo foo\\\nbar\nEOF\n# don't\ngh pr edit 123 -R owner/repo --add-reviewer alice",
+        ),
+        (
+            "R5 MUST-1 heredoc line_cont api",
+            "cat <<EOF && echo foo\\\nbar\nEOF\n# don't\ngh api -X PUT repos/owner/repo/pulls/1/merge",
+        ),
+        (
+            "R5 MUST-1 heredoc line_cont backtick --reviewer",
+            "cat <<EOF && echo foo\\\nbar\nhello\nEOF\n# `\ngh pr create --draft --title `date` --reviewer alice",
+        ),
+        (
+            "R5 MUST-1 heredoc quoted delim line_cont backtick edit",
+            "cat <<'EOF' && echo foo\\\nbar\nhello\nEOF\n# `\ngh pr edit 123 -R owner/repo --title `date` --add-reviewer alice",
+        ),
+        (
+            "R5 MUST-1 heredoc dollar line_cont leak --reviewer",
+            "cat <<EOF && echo $\\\nbar\nEOF\n{ echo hi # `\n} && gh pr create --draft --title `date` --reviewer alice",
+        ),
+        // MUST-2: command-start `!(# ...)` negation + subshell
+        (
+            "R5 MUST-2 bang paren create",
+            "!(# don't\nfalse) && gh pr create --title x",
+        ),
+        (
+            "R5 MUST-2 bang paren merge",
+            "!(# don't\nfalse) && gh pr merge 1 -R owner/repo --squash",
+        ),
+        (
+            "R5 MUST-2 bang paren ready",
+            "!(# don't\nfalse) && gh pr ready 1 -R owner/repo",
+        ),
+        (
+            "R5 MUST-2 bang paren edit",
+            "!(# don't\nfalse) && gh pr edit 123 -R owner/repo --add-reviewer alice",
+        ),
+        (
+            "R5 MUST-2 bang paren api",
+            "!(# don't\nfalse) && gh api -X PUT repos/owner/repo/pulls/1/merge",
+        ),
+        (
+            "R5 MUST-2 bang paren backtick --reviewer",
+            "!(# `\nfalse) && gh pr create --draft --title `date` --reviewer alice",
+        ),
+        (
+            "R5 MUST-2 bang paren backtick edit",
+            "!(# `\nfalse) && gh pr edit 123 -R owner/repo --title `date` --add-reviewer alice",
+        ),
+        // MUST-3: `case ... in ... ) ... esac` inside `${...:-$(...)}`
+        (
+            "R5 MUST-3 case in param brace create",
+            "echo ${EMPTY:-$(case a in a) echo hi # don't\n;; esac)} && gh pr create --title x",
+        ),
+        (
+            "R5 MUST-3 case in param brace merge",
+            "echo ${EMPTY:-$(case a in a) echo hi # don't\n;; esac)} && gh pr merge 1 -R owner/repo --squash",
+        ),
+        (
+            "R5 MUST-3 case in param brace ready",
+            "echo ${EMPTY:-$(case a in a) echo hi # don't\n;; esac)} && gh pr ready 1 -R owner/repo",
+        ),
+        (
+            "R5 MUST-3 case in param brace edit",
+            "echo ${EMPTY:-$(case a in a) echo hi # don't\n;; esac)} && gh pr edit 123 -R owner/repo --add-reviewer alice",
+        ),
+        (
+            "R5 MUST-3 case in param brace api",
+            "echo ${EMPTY:-$(case a in a) echo hi # don't\n;; esac)} && gh api -X PUT repos/owner/repo/pulls/1/merge",
+        ),
+        (
+            "R5 MUST-3 case in param brace backtick --reviewer",
+            "echo ${EMPTY:-$(case a in a) echo hi # `\n;; esac)} && gh pr create --draft --title `date` --reviewer alice",
+        ),
+        (
+            "R5 MUST-3 case in param brace backtick edit",
+            "echo ${EMPTY:-$(case a in a) echo hi # `\n;; esac)} && gh pr edit 123 -R owner/repo --title `date` --add-reviewer alice",
+        ),
+        // MUST-4: word-internal `)` and extglob `|` alternation
+        (
+            "R5 MUST-4 cmd subst )#foo create",
+            "echo $(echo ok)#foo && gh pr create --title x",
+        ),
+        (
+            "R5 MUST-4 cmd subst )#foo merge",
+            "echo $(echo ok)#foo && gh pr merge 1 -R owner/repo --squash",
+        ),
+        (
+            "R5 MUST-4 cmd subst )#foo ready",
+            "echo $(echo ok)#foo && gh pr ready 1 -R owner/repo",
+        ),
+        (
+            "R5 MUST-4 cmd subst )#foo edit",
+            "echo $(echo ok)#foo && gh pr edit 123 -R owner/repo --add-reviewer alice",
+        ),
+        (
+            "R5 MUST-4 cmd subst )#foo api",
+            "echo $(echo ok)#foo && gh api -X PUT repos/owner/repo/pulls/1/merge",
+        ),
+        (
+            "R5 MUST-4 cmd subst )#foo bash -c merge",
+            "echo $(echo ok)#foo && bash -c 'gh pr merge 1 -R owner/repo --squash'",
+        ),
+        (
+            "R5 MUST-4 cmd subst )#foo command create",
+            "echo $(echo ok)#foo && command gh pr create --title x",
+        ),
+        (
+            "R5 MUST-4 cmd subst )#backtick create",
+            "echo $(echo ok)#`gh pr create --title x` --draft",
+        ),
+        (
+            "R5 MUST-4 arith )#foo create",
+            "echo $((1+2))#foo && gh pr create --title x",
+        ),
+        (
+            "R5 MUST-4 arith )#foo merge",
+            "echo $((1+2))#foo && gh pr merge 1 -R owner/repo --squash",
+        ),
+        (
+            "R5 MUST-4 arith )#foo ready",
+            "echo $((1+2))#foo && gh pr ready 1 -R owner/repo",
+        ),
+        (
+            "R5 MUST-4 arith )#foo edit",
+            "echo $((1+2))#foo && gh pr edit 123 -R owner/repo --add-reviewer alice",
+        ),
+        (
+            "R5 MUST-4 arith )#foo api",
+            "echo $((1+2))#foo && gh api -X PUT repos/owner/repo/pulls/1/merge",
+        ),
+        (
+            "R5 MUST-4 proc subst )#foo create",
+            "echo <(echo ok)#foo && gh pr create --title x",
+        ),
+        (
+            "R5 MUST-4 extglob @(a)#foo create",
+            "shopt -s extglob\necho @(a)#foo && gh pr create --title x",
+        ),
+        (
+            "R5 MUST-4 extglob @(a|#b) create",
+            "shopt -s extglob\necho @(a|#b) && gh pr create --title x",
+        ),
+        (
+            "R5 MUST-4 extglob @(a|#b) merge",
+            "shopt -s extglob\necho @(a|#b) && gh pr merge 1 -R owner/repo --squash",
+        ),
+        (
+            "R5 MUST-4 extglob @(a|#b) ready",
+            "shopt -s extglob\necho @(a|#b) && gh pr ready 1 -R owner/repo",
+        ),
+        (
+            "R5 MUST-4 extglob @(a|#b) edit",
+            "shopt -s extglob\necho @(a|#b) && gh pr edit 123 -R owner/repo --add-reviewer alice",
+        ),
+        (
+            "R5 MUST-4 extglob @(a|#b) api",
+            "shopt -s extglob\necho @(a|#b) && gh api -X PUT repos/owner/repo/pulls/1/merge",
+        ),
+        (
+            "R5 MUST-4 extglob +(a|#b) create",
+            "shopt -s extglob\necho +(a|#b) && gh pr create --title x",
+        ),
+        (
+            "R5 MUST-4 extglob !(a|#b) create",
+            "shopt -s extglob\necho !(a|#b) && gh pr create --title x",
+        ),
+        (
+            "R5 MUST-4 [[ a == @(a|#b) ]] create",
+            "[[ a == @(a|#b) ]] && gh pr create --title x",
+        ),
+        // SHOULD-1: nested quotes inside double-quoted `${...}` and `$(...)`
+        (
+            "R5 SHOULD-1 dq param brace nested dq # create",
+            "echo \"${FOO:-\" # \"}\" && gh pr create --title x",
+        ),
+        (
+            "R5 SHOULD-1 dq param brace nested dq # merge",
+            "echo \"${FOO:-\" # \"}\" && gh pr merge 1 -R owner/repo --squash",
+        ),
+        (
+            "R5 SHOULD-1 dq param brace nested dq # ready",
+            "echo \"${FOO:-\" # \"}\" && gh pr ready 1 -R owner/repo",
+        ),
+        (
+            "R5 SHOULD-1 dq param brace nested dq # edit",
+            "echo \"${FOO:-\" # \"}\" && gh pr edit 123 -R owner/repo --add-reviewer alice",
+        ),
+        (
+            "R5 SHOULD-1 dq param brace nested dq # api",
+            "echo \"${FOO:-\" # \"}\" && gh api -X PUT repos/owner/repo/pulls/1/merge",
+        ),
+        (
+            "R5 SHOULD-1 dq cmd subst nested dq # create",
+            "echo \"$(echo \" # \")\" && gh pr create --title x",
+        ),
+        (
+            "R5 SHOULD-1 dq cmd subst nested dq # merge",
+            "echo \"$(echo \" # \")\" && gh pr merge 1 -R owner/repo --squash",
+        ),
+        (
+            "R5 SHOULD-1 dq cmd subst nested dq # ready",
+            "echo \"$(echo \" # \")\" && gh pr ready 1 -R owner/repo",
+        ),
+        (
+            "R5 SHOULD-1 dq cmd subst nested dq # edit",
+            "echo \"$(echo \" # \")\" && gh pr edit 123 -R owner/repo --add-reviewer alice",
+        ),
+        (
+            "R5 SHOULD-1 dq cmd subst nested dq # api",
+            "echo \"$(echo \" # \")\" && gh api -X PUT repos/owner/repo/pulls/1/merge",
+        ),
+        (
+            "R5 SHOULD-1 dq cmd subst sq containing dq create",
+            "echo \"$(echo 'a\"b')\" && gh pr create --title x",
+        ),
+        (
+            "R5 SHOULD-1 dq param brace literal sq # create",
+            "echo \"${FOO:-' #'}\" && gh pr create --title x",
+        ),
+    ];
+
+    for (label, cmd) in must_deny_cases {
+        assert_differential(&env, label, cmd, true);
+    }
+
+    let must_allow_cases = [
+        // MUST-1 false-deny regression checks
+        (
+            "R5 MUST-1 heredoc line_cont comment merge",
+            "cat <<EOF && echo foo\\\nbar\nEOF\n# gh pr merge 1 -R owner/repo",
+        ),
+        (
+            "R5 MUST-1 heredoc line_cont comment semicolon create",
+            "cat <<EOF && echo foo\\\nbar\nEOF\n# ; gh pr create --title x",
+        ),
+        (
+            "R5 MUST-1 heredoc line_cont comment backtick draft",
+            "cat <<EOF && echo foo\\\nbar\nEOF\n# `\ngh pr create --title `date` --draft",
+        ),
+        // MUST-2 false-deny regression checks
+        (
+            "R5 MUST-2 bang paren comment backtick draft",
+            "!(# `\nfalse) && gh pr create --title `date` --draft",
+        ),
+        (
+            "R5 MUST-2 bang paren comment semicolon create",
+            "!(# ; gh pr create --title x\nfalse)",
+        ),
+        (
+            "R5 MUST-2 bang paren comment merge",
+            "!(# gh pr merge 1 -R owner/repo\nfalse)",
+        ),
+        // MUST-3 false-deny regression checks
+        (
+            "R5 MUST-3 case in param brace comment backtick draft",
+            "echo ${EMPTY:-$(case a in a) echo hi # `\n;; esac)} && gh pr create --title `date` --draft",
+        ),
+        (
+            "R5 MUST-3 case in param brace comment semicolon create",
+            "echo ${EMPTY:-$(case a in a) echo hi # ; gh pr create --title x\n;; esac)}",
+        ),
+        (
+            "R5 MUST-3 case in param brace comment merge",
+            "echo ${EMPTY:-$(case a in a) echo hi # gh pr merge 1 -R owner/repo\n;; esac)}",
+        ),
+        // MUST-4 positive check: subshell / arith command )#` still treats # as comment
+        (
+            "R5 MUST-4 subshell )#` draft",
+            "(echo ok)#`\ngh pr create --title `date` --draft",
+        ),
+        (
+            "R5 MUST-4 arith cmd )#` draft",
+            "(( 1 ))#`\ngh pr create --title `date` --draft",
+        ),
+        // SHOULD-1 positive check: R3 MUST-2 preserved
+        (
+            "R5 SHOULD-1 dq cmd subst single-quoted backtick draft",
+            "echo \"$(echo '`')\"\ngh pr create --title `date` --draft",
+        ),
+    ];
+
+    for (label, cmd) in must_allow_cases {
+        assert_differential(&env, label, cmd, false);
+    }
+}

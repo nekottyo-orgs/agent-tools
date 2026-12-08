@@ -103,192 +103,846 @@ fn is_safe_unquoted_word(s: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SliceFrame {
-    Paren,
-    ParamBrace,
+enum CasePhase {
+    Header { seen_word: bool },
+    Pattern { allow_esac: bool },
+    Body,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SliceFrame {
+    SubshellParen,
+    WordParen,
+    ExtglobParen,
+    ParamBrace,
+    Case(CasePhase),
+}
+
+#[derive(Debug, Clone, Copy)]
 struct LineContState {
     at_word_start: bool,
+    at_cmd_start: bool,
     prev: Option<char>,
+    bang_at_cmd_start: bool,
+    word_buf: [u8; 8],
+    word_len: u8,
+    word_cmd_start: bool,
 }
 
-#[derive(Debug, Clone, Default)]
-struct LexState {
-    inq: Option<char>,
+#[derive(Debug, Clone)]
+struct UnquotedState {
     in_bt: bool,
     frame_stack: Vec<SliceFrame>,
     line_cont: Option<LineContState>,
+    at_word_start: bool,
+    at_cmd_start: bool,
+    prev: Option<char>,
+    bang_at_cmd_start: bool,
+    word_buf: [u8; 8],
+    word_len: u8,
+    word_cmd_start: bool,
+    extglob_enabled: bool,
 }
 
-fn advance_unquoted_char(
-    c: char,
-    in_bt: bool,
-    frame_stack: &mut Vec<SliceFrame>,
-    at_word_start: &mut bool,
-    prev: &mut Option<char>,
-) {
-    match c {
-        '(' => {
-            if !in_bt {
-                if frame_stack.last() == Some(&SliceFrame::ParamBrace) {
-                    if *prev == Some('$') {
-                        frame_stack.push(SliceFrame::Paren);
-                    }
+impl Default for UnquotedState {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl UnquotedState {
+    fn new(extglob_enabled: bool) -> Self {
+        Self {
+            in_bt: false,
+            frame_stack: Vec::new(),
+            line_cont: None,
+            at_word_start: true,
+            at_cmd_start: true,
+            prev: None,
+            bang_at_cmd_start: false,
+            word_buf: [0; 8],
+            word_len: 0,
+            word_cmd_start: false,
+            extglob_enabled,
+        }
+    }
+
+    fn suppress_hash_comment(&self) -> bool {
+        matches!(
+            self.frame_stack.last(),
+            Some(SliceFrame::ParamBrace | SliceFrame::ExtglobParen)
+        )
+    }
+
+    fn in_non_cmd_frame(&self) -> bool {
+        matches!(
+            self.frame_stack.last(),
+            Some(
+                SliceFrame::ParamBrace
+                    | SliceFrame::ExtglobParen
+                    | SliceFrame::Case(CasePhase::Header { .. } | CasePhase::Pattern { .. })
+            )
+        )
+    }
+
+    fn taint_word(&mut self) {
+        if self.word_len == 0 {
+            self.word_cmd_start = self.at_cmd_start;
+        }
+        self.word_len = u8::MAX;
+    }
+
+    fn begin_line(&mut self) {
+        if let Some(cont) = self.line_cont.take() {
+            self.at_word_start = cont.at_word_start;
+            self.at_cmd_start = cont.at_cmd_start;
+            self.prev = cont.prev;
+            self.bang_at_cmd_start = cont.bang_at_cmd_start;
+            self.word_buf = cont.word_buf;
+            self.word_len = cont.word_len;
+            self.word_cmd_start = cont.word_cmd_start;
+        } else {
+            self.at_word_start = true;
+            self.at_cmd_start = !self.in_non_cmd_frame();
+            self.prev = None;
+            self.bang_at_cmd_start = false;
+            self.word_len = 0;
+            self.word_cmd_start = false;
+        }
+    }
+
+    fn save_line_cont(&mut self) {
+        self.line_cont = Some(LineContState {
+            at_word_start: self.at_word_start,
+            at_cmd_start: self.at_cmd_start,
+            prev: self.prev,
+            bang_at_cmd_start: self.bang_at_cmd_start,
+            word_buf: self.word_buf,
+            word_len: self.word_len,
+            word_cmd_start: self.word_cmd_start,
+        });
+        self.at_word_start = false;
+        self.at_cmd_start = false;
+        self.prev = None;
+        self.bang_at_cmd_start = false;
+    }
+
+    fn after_escape(&mut self) {
+        self.taint_word();
+        self.at_word_start = false;
+        self.at_cmd_start = false;
+        self.prev = None;
+        self.bang_at_cmd_start = false;
+    }
+
+    fn after_quote_open(&mut self, q: char) {
+        self.taint_word();
+        self.at_word_start = false;
+        self.at_cmd_start = false;
+        self.prev = Some(q);
+        self.bang_at_cmd_start = false;
+    }
+
+    fn after_quote_close(&mut self, q: char) {
+        self.taint_word();
+        self.at_word_start = false;
+        self.at_cmd_start = false;
+        self.prev = Some(q);
+        self.bang_at_cmd_start = false;
+    }
+
+    fn toggle_backtick(&mut self) {
+        self.taint_word();
+        self.in_bt = !self.in_bt;
+        self.at_word_start = false;
+        self.at_cmd_start = false;
+        self.prev = Some('`');
+        self.bang_at_cmd_start = false;
+    }
+
+    fn finish_word(&mut self) {
+        if self.word_len == 0 {
+            return;
+        }
+        let was_cmd_start = self.word_cmd_start;
+        let word_bytes = if self.word_len != u8::MAX {
+            Some(&self.word_buf[..self.word_len as usize])
+        } else {
+            None
+        };
+        let word = word_bytes.and_then(|b| std::str::from_utf8(b).ok());
+        self.word_len = 0;
+        self.word_cmd_start = false;
+
+        if self.in_bt {
+            return;
+        }
+
+        match self.frame_stack.last_mut() {
+            Some(SliceFrame::ParamBrace | SliceFrame::ExtglobParen) => return,
+            Some(SliceFrame::Case(CasePhase::Header { seen_word })) => {
+                if *seen_word && word == Some("in") {
+                    *self.frame_stack.last_mut().unwrap() =
+                        SliceFrame::Case(CasePhase::Pattern { allow_esac: true });
+                    self.at_cmd_start = false;
                 } else {
-                    frame_stack.push(SliceFrame::Paren);
+                    *seen_word = true;
+                }
+                return;
+            }
+            Some(SliceFrame::Case(CasePhase::Pattern { allow_esac })) => {
+                if *allow_esac && word == Some("esac") {
+                    self.frame_stack.pop();
+                    self.at_cmd_start = false;
+                } else {
+                    *allow_esac = false;
+                }
+                return;
+            }
+            Some(SliceFrame::Case(CasePhase::Body)) if was_cmd_start && word == Some("esac") => {
+                self.frame_stack.pop();
+                self.at_cmd_start = false;
+                return;
+            }
+            _ => {}
+        }
+
+        if was_cmd_start {
+            if word == Some("case") {
+                self.frame_stack
+                    .push(SliceFrame::Case(CasePhase::Header { seen_word: false }));
+                self.at_cmd_start = false;
+            } else if matches!(
+                word,
+                Some("if" | "elif" | "while" | "until" | "then" | "else" | "do" | "{")
+            ) {
+                self.at_cmd_start = true;
+            }
+        }
+    }
+
+    fn advance_char(&mut self, c: char) {
+        match c {
+            '!' => {
+                if self.word_len == 0 {
+                    let is_cmd_bang =
+                        self.at_cmd_start && self.prev != Some('!') && !self.in_non_cmd_frame();
+                    self.bang_at_cmd_start = is_cmd_bang;
+                    self.at_word_start = false;
+                    self.at_cmd_start = is_cmd_bang;
+                    if let Some(SliceFrame::Case(CasePhase::Pattern { allow_esac })) =
+                        self.frame_stack.last_mut()
+                    {
+                        *allow_esac = false;
+                    }
+                    self.prev = Some('!');
+                } else {
+                    self.taint_word();
+                    self.at_word_start = false;
+                    self.at_cmd_start = false;
+                    self.bang_at_cmd_start = false;
+                    self.prev = Some('!');
                 }
             }
-            // extglob `@(#)` 等では `(` の直後を語頭とみなさない
-            *at_word_start = !matches!(*prev, Some('@' | '+' | '*' | '?' | '!'));
-            *prev = Some(c);
-        }
-        ')' => {
-            if !in_bt && frame_stack.last() == Some(&SliceFrame::Paren) {
-                frame_stack.pop();
+            '(' => {
+                self.finish_word();
+                let is_negation_subshell =
+                    self.prev == Some('!') && self.bang_at_cmd_start && !self.extglob_enabled;
+                let is_extglob_prefix = matches!(self.prev, Some('@' | '+' | '*' | '?'))
+                    || (self.prev == Some('!') && !is_negation_subshell);
+                if !self.in_bt {
+                    match self.frame_stack.last() {
+                        Some(SliceFrame::ParamBrace) => {
+                            if self.prev == Some('$') {
+                                self.frame_stack.push(SliceFrame::WordParen);
+                                self.at_word_start = true;
+                                self.at_cmd_start = true;
+                            } else {
+                                self.at_word_start = false;
+                                self.at_cmd_start = false;
+                            }
+                        }
+                        Some(SliceFrame::ExtglobParen) => {
+                            let frame = if is_extglob_prefix {
+                                SliceFrame::ExtglobParen
+                            } else if matches!(self.prev, Some('$' | '<' | '>')) {
+                                SliceFrame::WordParen
+                            } else {
+                                SliceFrame::SubshellParen
+                            };
+                            self.frame_stack.push(frame);
+                            self.at_word_start = false;
+                            self.at_cmd_start = false;
+                        }
+                        _ => {
+                            if matches!(self.prev, Some('$' | '<' | '>')) {
+                                self.frame_stack.push(SliceFrame::WordParen);
+                                self.at_word_start = true;
+                                self.at_cmd_start = true;
+                            } else if is_extglob_prefix {
+                                self.frame_stack.push(SliceFrame::ExtglobParen);
+                                self.at_word_start = false;
+                                self.at_cmd_start = false;
+                            } else if matches!(
+                                self.frame_stack.last(),
+                                Some(SliceFrame::Case(CasePhase::Pattern { .. }))
+                            ) {
+                                // `case x in (pat) ...` の先頭 `(` は単一の `)` で閉じるため frame を積まない
+                                if let Some(SliceFrame::Case(CasePhase::Pattern { allow_esac })) =
+                                    self.frame_stack.last_mut()
+                                {
+                                    *allow_esac = false;
+                                }
+                                self.at_word_start = true;
+                                self.at_cmd_start = false;
+                            } else {
+                                self.frame_stack.push(SliceFrame::SubshellParen);
+                                self.at_word_start = true;
+                                self.at_cmd_start = true;
+                            }
+                        }
+                    }
+                } else {
+                    self.at_word_start = !is_extglob_prefix;
+                    self.at_cmd_start = self.at_word_start;
+                }
+                self.prev = Some('(');
+                self.bang_at_cmd_start = false;
             }
-            *at_word_start = true;
-            *prev = Some(c);
-        }
-        '{' => {
-            if !in_bt && *prev == Some('$') {
-                frame_stack.push(SliceFrame::ParamBrace);
+            ')' => {
+                self.finish_word();
+                if !self.in_bt {
+                    match self.frame_stack.last_mut() {
+                        Some(SliceFrame::WordParen | SliceFrame::ExtglobParen) => {
+                            self.frame_stack.pop();
+                            self.at_word_start = false;
+                            self.at_cmd_start = false;
+                        }
+                        Some(SliceFrame::SubshellParen) => {
+                            self.frame_stack.pop();
+                            self.at_word_start = true;
+                            self.at_cmd_start = false;
+                        }
+                        Some(SliceFrame::Case(phase @ CasePhase::Pattern { .. })) => {
+                            *phase = CasePhase::Body;
+                            self.at_word_start = true;
+                            self.at_cmd_start = true;
+                        }
+                        Some(SliceFrame::ParamBrace) => {
+                            self.at_word_start = false;
+                            self.at_cmd_start = false;
+                        }
+                        Some(SliceFrame::Case(CasePhase::Header { .. } | CasePhase::Body))
+                        | None => {
+                            self.at_word_start = true;
+                            self.at_cmd_start = false;
+                        }
+                    }
+                } else {
+                    self.at_word_start = true;
+                    self.at_cmd_start = false;
+                }
+                self.prev = Some(')');
+                self.bang_at_cmd_start = false;
             }
-            *at_word_start = false;
-            *prev = Some(c);
-        }
-        '}' => {
-            if !in_bt && frame_stack.last() == Some(&SliceFrame::ParamBrace) {
-                frame_stack.pop();
+            '{' => {
+                if !self.in_bt && self.prev == Some('$') {
+                    self.taint_word();
+                    self.frame_stack.push(SliceFrame::ParamBrace);
+                    self.at_word_start = false;
+                    self.at_cmd_start = false;
+                } else if self.word_len == 0 && self.at_cmd_start && !self.in_non_cmd_frame() {
+                    self.word_cmd_start = true;
+                    self.word_buf[0] = b'{';
+                    self.word_len = 1;
+                    self.at_word_start = false;
+                    self.at_cmd_start = false;
+                } else {
+                    self.taint_word();
+                    self.at_word_start = false;
+                    self.at_cmd_start = false;
+                }
+                self.prev = Some('{');
+                self.bang_at_cmd_start = false;
             }
-            *at_word_start = false;
-            *prev = Some(c);
-        }
-        '$' => {
-            *at_word_start = false;
-            // `$$` は PID 展開のため後続の `{` / `(` を展開開始とみなさない
-            if !in_bt && *prev == Some('$') {
-                *prev = None;
-            } else {
-                *prev = Some('$');
+            '}' => {
+                if !self.in_bt && self.frame_stack.last() == Some(&SliceFrame::ParamBrace) {
+                    self.frame_stack.pop();
+                }
+                self.taint_word();
+                self.at_word_start = false;
+                self.at_cmd_start = false;
+                self.prev = Some('}');
+                self.bang_at_cmd_start = false;
             }
-        }
-        _ => {
-            *at_word_start = is_word_start_sep(c);
-            *prev = Some(c);
+            '$' => {
+                self.taint_word();
+                self.at_word_start = false;
+                self.at_cmd_start = false;
+                self.bang_at_cmd_start = false;
+                // `$$` は PID 展開のため後続の `{` / `(` を展開開始とみなさない
+                if !self.in_bt && self.prev == Some('$') {
+                    self.prev = None;
+                } else {
+                    self.prev = Some('$');
+                }
+            }
+            ' ' | '\t' => {
+                self.finish_word();
+                self.at_word_start = true;
+                self.prev = Some(c);
+                self.bang_at_cmd_start = false;
+            }
+            ';' => {
+                self.finish_word();
+                self.at_word_start = true;
+                self.bang_at_cmd_start = false;
+                if !self.in_bt
+                    && self.prev == Some(';')
+                    && self.frame_stack.last() == Some(&SliceFrame::Case(CasePhase::Body))
+                {
+                    *self.frame_stack.last_mut().unwrap() =
+                        SliceFrame::Case(CasePhase::Pattern { allow_esac: true });
+                    self.at_cmd_start = false;
+                } else {
+                    self.at_cmd_start = !self.in_non_cmd_frame();
+                }
+                self.prev = Some(';');
+            }
+            '&' => {
+                self.finish_word();
+                self.at_word_start = true;
+                self.bang_at_cmd_start = false;
+                if !self.in_bt
+                    && self.prev == Some(';')
+                    && self.frame_stack.last() == Some(&SliceFrame::Case(CasePhase::Body))
+                {
+                    *self.frame_stack.last_mut().unwrap() =
+                        SliceFrame::Case(CasePhase::Pattern { allow_esac: true });
+                    self.at_cmd_start = false;
+                } else if matches!(self.prev, Some('<' | '>')) {
+                    self.at_cmd_start = false;
+                } else {
+                    self.at_cmd_start = !self.in_non_cmd_frame();
+                }
+                self.prev = Some('&');
+            }
+            '|' => {
+                self.finish_word();
+                self.at_word_start = true;
+                self.bang_at_cmd_start = false;
+                if self.prev == Some('>') {
+                    self.at_cmd_start = false;
+                } else {
+                    self.at_cmd_start = !self.in_non_cmd_frame();
+                }
+                self.prev = Some('|');
+            }
+            '<' | '>' => {
+                self.finish_word();
+                self.at_word_start = true;
+                self.at_cmd_start = false;
+                self.bang_at_cmd_start = false;
+                if let Some(SliceFrame::Case(CasePhase::Pattern { allow_esac })) =
+                    self.frame_stack.last_mut()
+                {
+                    *allow_esac = false;
+                }
+                self.prev = Some(c);
+            }
+            _ => {
+                if self.word_len == 0 {
+                    self.word_cmd_start = self.at_cmd_start;
+                    if c.is_ascii_alphabetic() {
+                        self.word_buf[0] = c as u8;
+                        self.word_len = 1;
+                    } else {
+                        self.word_len = u8::MAX;
+                    }
+                } else if self.word_len != u8::MAX {
+                    if (self.word_len as usize) < self.word_buf.len()
+                        && (c.is_ascii_alphanumeric() || c == '_')
+                        && self.word_buf[0] != b'{'
+                    {
+                        self.word_buf[self.word_len as usize] = c as u8;
+                        self.word_len += 1;
+                    } else {
+                        self.word_len = u8::MAX;
+                    }
+                }
+                self.at_word_start = false;
+                self.at_cmd_start = false;
+                self.bang_at_cmd_start = false;
+                self.prev = Some(c);
+            }
         }
     }
 }
 
-/// 1 パスの文字走査でクォート区間を `__Q__` に置換する。
-/// 複数行にまたがるクォート状態・バッククォート状態・`${...}` / `(...)` スタック・行継続を引き継ぐ。
-/// 未クォート・非バッククォートかつ `${...}` 外の語頭 `#` 以降はコメントとして無視する。
-fn mask_line(raw_line: &str, state: &mut LexState) -> Option<MaskedLine> {
+#[derive(Debug, Clone)]
+enum QuoteFrame {
+    Single,
+    Double { prev_dollar: bool },
+    DqParamBrace { prev_dollar: bool },
+    DqCmdSubst(Box<UnquotedState>),
+}
+
+#[derive(Debug, Clone, Default)]
+struct LexState {
+    quote_stack: Vec<QuoteFrame>,
+    unquoted: UnquotedState,
+}
+
+fn push_escaped_or_char(
+    masked: &mut String,
+    byte_map: &mut Vec<usize>,
+    escaped_chars: &mut Vec<(usize, char)>,
+    idx: usize,
+    c: char,
+    next: Option<(usize, char)>,
+) {
+    if let Some((next_idx, next_c)) = next {
+        if matches!(
+            next_c,
+            '"' | '\'' | ';' | '&' | '|' | '(' | ')' | '{' | '}' | '`' | '$' | '<'
+        ) {
+            let e_masked_start = masked.len();
+            push_str_mapped(masked, byte_map, "__E__", idx);
+            escaped_chars.push((e_masked_start, next_c));
+        } else {
+            push_char_mapped(masked, byte_map, c, idx);
+            push_char_mapped(masked, byte_map, next_c, next_idx);
+        }
+    } else {
+        push_char_mapped(masked, byte_map, c, idx);
+    }
+}
+
+enum QuoteStepOutcome {
+    Continue,
+    ClosedOutermost,
+    CommentInCmdSubst,
+}
+
+fn step_quote_stack<I>(
+    c: char,
+    it: &mut I,
+    state: &mut LexState,
+    mut quote_buf: Option<&mut String>,
+    multiline_newlines: bool,
+) -> QuoteStepOutcome
+where
+    I: Iterator<Item = (usize, char)>,
+{
+    enum StackStep {
+        None,
+        Push(QuoteFrame),
+        Pop,
+        BreakComment,
+    }
+
+    let push_buf = |buf: &mut Option<&mut String>, ch: char| {
+        if let Some(b) = buf.as_mut() {
+            b.push(ch);
+        }
+    };
+
+    let extglob_enabled = state.unquoted.extglob_enabled;
+    let step = match state.quote_stack.last_mut().unwrap() {
+        QuoteFrame::Single => {
+            if c == '\'' {
+                StackStep::Pop
+            } else {
+                push_buf(&mut quote_buf, c);
+                StackStep::None
+            }
+        }
+        QuoteFrame::Double { prev_dollar } | QuoteFrame::DqParamBrace { prev_dollar }
+            if c == '\\' =>
+        {
+            *prev_dollar = false;
+            push_buf(&mut quote_buf, c);
+            if let Some((_, next_c)) = it.next() {
+                push_buf(&mut quote_buf, next_c);
+            }
+            StackStep::None
+        }
+        QuoteFrame::Double { prev_dollar } => {
+            if c == '"' {
+                *prev_dollar = false;
+                StackStep::Pop
+            } else if c == '$' {
+                push_buf(&mut quote_buf, c);
+                *prev_dollar = !*prev_dollar;
+                StackStep::None
+            } else if *prev_dollar && c == '{' {
+                *prev_dollar = false;
+                push_buf(&mut quote_buf, c);
+                StackStep::Push(QuoteFrame::DqParamBrace { prev_dollar: false })
+            } else if *prev_dollar && c == '(' {
+                *prev_dollar = false;
+                push_buf(&mut quote_buf, c);
+                StackStep::Push(QuoteFrame::DqCmdSubst(Box::new(UnquotedState::new(
+                    extglob_enabled,
+                ))))
+            } else {
+                *prev_dollar = false;
+                push_buf(&mut quote_buf, c);
+                StackStep::None
+            }
+        }
+        QuoteFrame::DqParamBrace { prev_dollar } => {
+            if c == '}' {
+                *prev_dollar = false;
+                push_buf(&mut quote_buf, c);
+                StackStep::Pop
+            } else if c == '"' {
+                *prev_dollar = false;
+                push_buf(&mut quote_buf, c);
+                StackStep::Push(QuoteFrame::Double { prev_dollar: false })
+            } else if c == '$' {
+                push_buf(&mut quote_buf, c);
+                *prev_dollar = !*prev_dollar;
+                StackStep::None
+            } else if *prev_dollar && c == '{' {
+                *prev_dollar = false;
+                push_buf(&mut quote_buf, c);
+                StackStep::Push(QuoteFrame::DqParamBrace { prev_dollar: false })
+            } else if *prev_dollar && c == '(' {
+                *prev_dollar = false;
+                push_buf(&mut quote_buf, c);
+                StackStep::Push(QuoteFrame::DqCmdSubst(Box::new(UnquotedState::new(
+                    extglob_enabled,
+                ))))
+            } else {
+                *prev_dollar = false;
+                push_buf(&mut quote_buf, c);
+                StackStep::None
+            }
+        }
+        QuoteFrame::DqCmdSubst(sub) => {
+            if multiline_newlines && c == '\n' {
+                if sub.line_cont.is_none() {
+                    sub.finish_word();
+                }
+                sub.begin_line();
+                StackStep::None
+            } else if c == '#' && !sub.in_bt && sub.at_word_start && !sub.suppress_hash_comment() {
+                if multiline_newlines {
+                    for (_, nc) in it.by_ref() {
+                        if nc == '\n' {
+                            sub.begin_line();
+                            break;
+                        }
+                    }
+                    StackStep::None
+                } else {
+                    push_buf(&mut quote_buf, c);
+                    if let Some(b) = quote_buf.as_mut() {
+                        for (_, rest_c) in it.by_ref() {
+                            b.push(rest_c);
+                        }
+                    }
+                    StackStep::BreakComment
+                }
+            } else if c == ')' && !sub.in_bt {
+                sub.finish_word();
+                push_buf(&mut quote_buf, c);
+                if sub.frame_stack.is_empty() {
+                    StackStep::Pop
+                } else {
+                    sub.advance_char(c);
+                    StackStep::None
+                }
+            } else if c == '\\' {
+                push_buf(&mut quote_buf, c);
+                if let Some((_, next_c)) = it.next() {
+                    push_buf(&mut quote_buf, next_c);
+                    if multiline_newlines && next_c == '\n' {
+                        sub.save_line_cont();
+                        sub.begin_line();
+                    } else {
+                        sub.after_escape();
+                    }
+                } else {
+                    sub.save_line_cont();
+                }
+                StackStep::None
+            } else if c == '\'' {
+                push_buf(&mut quote_buf, c);
+                sub.after_quote_open('\'');
+                StackStep::Push(QuoteFrame::Single)
+            } else if c == '"' {
+                push_buf(&mut quote_buf, c);
+                sub.after_quote_open('"');
+                StackStep::Push(QuoteFrame::Double { prev_dollar: false })
+            } else if c == '`' {
+                push_buf(&mut quote_buf, c);
+                sub.toggle_backtick();
+                StackStep::None
+            } else {
+                push_buf(&mut quote_buf, c);
+                sub.advance_char(c);
+                StackStep::None
+            }
+        }
+    };
+
+    match step {
+        StackStep::None => QuoteStepOutcome::Continue,
+        StackStep::Push(frame) => {
+            state.quote_stack.push(frame);
+            QuoteStepOutcome::Continue
+        }
+        StackStep::Pop => {
+            let popped = state.quote_stack.pop();
+            if state.quote_stack.is_empty() {
+                state.unquoted.after_quote_close(c);
+                QuoteStepOutcome::ClosedOutermost
+            } else {
+                if matches!(popped, Some(QuoteFrame::Single | QuoteFrame::Double { .. })) {
+                    push_buf(&mut quote_buf, c);
+                }
+                if let Some(QuoteFrame::DqCmdSubst(sub)) = state.quote_stack.last_mut() {
+                    let closed_char = match popped {
+                        Some(QuoteFrame::Single) => '\'',
+                        Some(QuoteFrame::Double { .. }) => '"',
+                        Some(QuoteFrame::DqParamBrace { .. }) => '}',
+                        Some(QuoteFrame::DqCmdSubst(_)) => ')',
+                        None => c,
+                    };
+                    sub.after_quote_close(closed_char);
+                }
+                QuoteStepOutcome::Continue
+            }
+        }
+        StackStep::BreakComment => QuoteStepOutcome::CommentInCmdSubst,
+    }
+}
+
+/// 1 パスの文字走査でクォート区間を `__Q__` に置換する (`build_mask = false` 時は状態遷移のみ行う)。
+/// 複数行にまたがるクォート状態・二重引用符内 `${...}` / `$(...)` 入れ子・バッククォート状態・
+/// `frame_stack` (`case` / `extglob` / `(...)` / `${...}`)・行継続を引き継ぐ。
+fn lex_line(raw_line: &str, state: &mut LexState, build_mask: bool) -> Option<MaskedLine> {
     let mut it = raw_line.char_indices();
-    let mut masked = String::with_capacity(raw_line.len());
-    let mut byte_map = Vec::with_capacity(raw_line.len());
+    let cap = if build_mask { raw_line.len() } else { 0 };
+    let mut masked = String::with_capacity(cap);
+    let mut byte_map = Vec::with_capacity(cap);
     let mut closed_quotes = Vec::new();
     let mut escaped_chars = Vec::new();
     let mut quote_inner = String::new();
     let mut quote_orig_start = 0usize;
-    let started_in_quote = state.inq.is_some();
+    let started_in_quote = !state.quote_stack.is_empty();
     let mut first_close_after: Option<usize> = None;
     let mut active_len = raw_line.len();
-    let (mut at_word_start, mut prev) = match state.line_cont.take() {
-        Some(cont) => (cont.at_word_start, cont.prev),
-        None => (true, None),
-    };
 
+    if state.quote_stack.is_empty() {
+        state.unquoted.begin_line();
+    } else if let Some(QuoteFrame::DqCmdSubst(sub)) = state.quote_stack.last_mut() {
+        sub.begin_line();
+    }
+
+    let mut broke_on_comment = false;
     while let Some((idx, c)) = it.next() {
-        if let Some(q) = state.inq {
-            if q == '"' && c == '\\' {
-                if let Some((_, next_c)) = it.next() {
-                    quote_inner.push(c);
-                    quote_inner.push(next_c);
-                } else {
-                    quote_inner.push(c);
-                }
-                continue;
-            }
-            if c == q {
-                let is_multiline_close = started_in_quote && first_close_after.is_none();
-                let q_masked_start = masked.len();
-                push_str_mapped(&mut masked, &mut byte_map, "__Q__", quote_orig_start);
-                if is_multiline_close {
-                    // 複数行クォートの閉じ行断片は単一行クォート語として展開しない
-                    quote_inner.clear();
-                    first_close_after = Some(idx + c.len_utf8());
-                } else {
-                    closed_quotes.push((q_masked_start, std::mem::take(&mut quote_inner)));
-                }
-                state.inq = None;
-                at_word_start = false;
-                prev = Some(c);
+        if !state.quote_stack.is_empty() {
+            let buf = if build_mask {
+                Some(&mut quote_inner)
             } else {
-                quote_inner.push(c);
+                None
+            };
+            match step_quote_stack(c, &mut it, state, buf, false) {
+                QuoteStepOutcome::Continue => {}
+                QuoteStepOutcome::ClosedOutermost => {
+                    let is_multiline_close = started_in_quote && first_close_after.is_none();
+                    if build_mask {
+                        let q_masked_start = masked.len();
+                        push_str_mapped(&mut masked, &mut byte_map, "__Q__", quote_orig_start);
+                        if is_multiline_close {
+                            // 複数行クォートの閉じ行断片は単一行クォート語として展開しない
+                            quote_inner.clear();
+                            first_close_after = Some(idx + c.len_utf8());
+                        } else {
+                            closed_quotes.push((q_masked_start, std::mem::take(&mut quote_inner)));
+                        }
+                    } else if is_multiline_close {
+                        first_close_after = Some(idx + c.len_utf8());
+                    }
+                }
+                QuoteStepOutcome::CommentInCmdSubst => {
+                    broke_on_comment = true;
+                    break;
+                }
             }
             continue;
         }
 
         match c {
-            '#' if !state.in_bt
-                && at_word_start
-                && state.frame_stack.last() != Some(&SliceFrame::ParamBrace) =>
+            '#' if !state.unquoted.in_bt
+                && state.unquoted.at_word_start
+                && !state.unquoted.suppress_hash_comment() =>
             {
                 active_len = idx;
+                broke_on_comment = true;
                 break;
             }
             '\\' => {
-                if let Some((next_idx, next_c)) = it.next() {
-                    if matches!(
-                        next_c,
-                        '"' | '\'' | ';' | '&' | '|' | '(' | ')' | '{' | '}' | '`' | '$' | '<'
-                    ) {
-                        let e_masked_start = masked.len();
-                        push_str_mapped(&mut masked, &mut byte_map, "__E__", idx);
-                        escaped_chars.push((e_masked_start, next_c));
-                    } else {
-                        push_char_mapped(&mut masked, &mut byte_map, c, idx);
-                        push_char_mapped(&mut masked, &mut byte_map, next_c, next_idx);
-                    }
-                } else {
-                    push_char_mapped(&mut masked, &mut byte_map, c, idx);
-                    state.line_cont = Some(LineContState {
-                        at_word_start,
-                        prev,
-                    });
+                let next = it.next();
+                if build_mask {
+                    push_escaped_or_char(
+                        &mut masked,
+                        &mut byte_map,
+                        &mut escaped_chars,
+                        idx,
+                        c,
+                        next,
+                    );
                 }
-                at_word_start = false;
-                prev = None;
+                if next.is_some() {
+                    state.unquoted.after_escape();
+                } else {
+                    state.unquoted.save_line_cont();
+                }
             }
             '"' | '\'' => {
-                state.inq = Some(c);
+                state.unquoted.after_quote_open(c);
                 quote_orig_start = idx;
                 quote_inner.clear();
-                at_word_start = false;
-                prev = Some(c);
+                state.quote_stack.push(if c == '\'' {
+                    QuoteFrame::Single
+                } else {
+                    QuoteFrame::Double { prev_dollar: false }
+                });
             }
             '`' => {
-                state.in_bt = !state.in_bt;
-                push_char_mapped(&mut masked, &mut byte_map, c, idx);
-                at_word_start = false;
-                prev = Some(c);
+                state.unquoted.toggle_backtick();
+                if build_mask {
+                    push_char_mapped(&mut masked, &mut byte_map, c, idx);
+                }
             }
             _ => {
-                push_char_mapped(&mut masked, &mut byte_map, c, idx);
-                advance_unquoted_char(
-                    c,
-                    state.in_bt,
-                    &mut state.frame_stack,
-                    &mut at_word_start,
-                    &mut prev,
-                );
+                if build_mask {
+                    push_char_mapped(&mut masked, &mut byte_map, c, idx);
+                }
+                state.unquoted.advance_char(c);
             }
         }
     }
 
-    if state.inq.is_some() {
+    if !broke_on_comment {
+        if state.quote_stack.is_empty() && state.unquoted.line_cont.is_none() {
+            state.unquoted.finish_word();
+        } else if let Some(QuoteFrame::DqCmdSubst(sub)) = state.quote_stack.last_mut() {
+            if sub.line_cont.is_none() {
+                sub.finish_word();
+            }
+        }
+    }
+
+    if !build_mask {
+        return None;
+    }
+
+    if !state.quote_stack.is_empty() {
         if started_in_quote && masked.is_empty() {
             return None;
         }
@@ -309,6 +963,42 @@ fn mask_line(raw_line: &str, state: &mut LexState) -> Option<MaskedLine> {
         unquoted_tail_start,
         active_len,
     })
+}
+
+fn mask_line(raw_line: &str, state: &mut LexState) -> Option<MaskedLine> {
+    lex_line(raw_line, state, true)
+}
+
+fn update_extglob_from_line(raw_line: &str, ml: &MaskedLine, state: &mut LexState) {
+    if ml.unquoted_tail_start >= ml.active_len {
+        return;
+    }
+    let active_tail = &raw_line[ml.unquoted_tail_start..ml.active_len];
+    for seg in split_unquoted_separators(active_tail) {
+        let trimmed = trim(seg);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tokens = crate::bash_post::tokenize(trimmed);
+        let cmd_tokens = if tokens.first().map(String::as_str) == Some("builtin") {
+            tokens.get(1..).unwrap_or(&[])
+        } else {
+            tokens.as_slice()
+        };
+        if cmd_tokens.first().map(String::as_str) == Some("shopt")
+            && cmd_tokens.iter().any(|t| t == "extglob")
+        {
+            for tok in &cmd_tokens[1..] {
+                if tok.starts_with('-') && !tok.starts_with("--") {
+                    if tok[1..].contains('s') {
+                        state.unquoted.extglob_enabled = true;
+                    } else if tok[1..].contains('u') {
+                        state.unquoted.extglob_enabled = false;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// 1 パス走査で単一行内のクォート区間を `__Q__` へマスクする。
@@ -541,69 +1231,7 @@ fn normalize_masked_for_exec(ml: &MaskedLine) -> (String, Vec<usize>) {
 }
 
 fn scan_quote_and_backtick(s: &str, state: &mut LexState) {
-    let mut it = s.chars();
-    let (mut at_word_start, mut prev) = match state.line_cont.take() {
-        Some(cont) => (cont.at_word_start, cont.prev),
-        None => (true, None),
-    };
-    while let Some(c) = it.next() {
-        match state.inq {
-            Some('\'') => {
-                if c == '\'' {
-                    state.inq = None;
-                    at_word_start = false;
-                    prev = Some(c);
-                }
-            }
-            Some('"') => {
-                if c == '\\' {
-                    let _ = it.next();
-                } else if c == '"' {
-                    state.inq = None;
-                    at_word_start = false;
-                    prev = Some(c);
-                }
-            }
-            Some(_) => {}
-            None => match c {
-                '#' if !state.in_bt
-                    && at_word_start
-                    && state.frame_stack.last() != Some(&SliceFrame::ParamBrace) =>
-                {
-                    break;
-                }
-                '\\' => {
-                    if it.next().is_none() {
-                        state.line_cont = Some(LineContState {
-                            at_word_start,
-                            prev,
-                        });
-                    }
-                    at_word_start = false;
-                    prev = None;
-                }
-                '\'' | '"' => {
-                    state.inq = Some(c);
-                    at_word_start = false;
-                    prev = Some(c);
-                }
-                '`' => {
-                    state.in_bt = !state.in_bt;
-                    at_word_start = false;
-                    prev = Some(c);
-                }
-                _ => {
-                    advance_unquoted_char(
-                        c,
-                        state.in_bt,
-                        &mut state.frame_stack,
-                        &mut at_word_start,
-                        &mut prev,
-                    );
-                }
-            },
-        }
-    }
+    let _ = lex_line(s, state, false);
 }
 
 fn is_inside_backtick_at(s: &str, pos: usize) -> bool {
@@ -616,21 +1244,24 @@ fn is_inside_backtick_at(s: &str, pos: usize) -> bool {
         if indoc {
             if is_complete_line && trim(raw_line) == delim {
                 indoc = false;
+                state.unquoted.line_cont = None;
             }
             continue;
         }
         if is_complete_line {
             if let Some(ml) = mask_line(raw_line, &mut state) {
+                update_extglob_from_line(raw_line, &ml, &mut state);
                 if let Some(d) = detect_heredoc(&ml) {
                     delim = d;
                     indoc = true;
+                    state.unquoted.line_cont = None;
                 }
             }
         } else {
             scan_quote_and_backtick(raw_line, &mut state);
         }
     }
-    state.in_bt
+    state.unquoted.in_bt
 }
 
 /// `start` 位置からクォート外の `;`, `&`, `|` , `\n` および外側の `)`, `` ` `` まで単純コマンドを切り出す。
@@ -643,79 +1274,70 @@ pub fn slice_simple_command(s: &str, start: usize) -> &str {
 fn slice_simple_command_with_backtick(s: &str, start: usize, started_in_backtick: bool) -> &str {
     let tail = &s[start..];
     let mut it = tail.char_indices().peekable();
-    let mut q: Option<char> = None;
-    let mut prev: Option<char> = None;
-    let mut stack: Vec<SliceFrame> = Vec::new();
-    let mut in_inline_backtick = false;
+    let mut state = LexState::default();
 
     while let Some((idx, c)) = it.next() {
-        if let Some(quote) = q {
-            if quote == '"' && c == '\\' {
-                if let Some((_, next_c)) = it.next() {
-                    prev = Some(next_c);
-                } else {
-                    prev = Some(c);
-                }
-                continue;
-            } else if c == quote {
-                q = None;
-            }
-            prev = Some(c);
+        if !state.quote_stack.is_empty() {
+            let _ = step_quote_stack(c, &mut it, &mut state, None, true);
             continue;
         }
+
         match c {
             '\\' => {
-                let _ = it.next();
-                prev = None;
-                continue;
-            }
-            '"' | '\'' => q = Some(c),
-            '`' => {
-                if started_in_backtick && stack.is_empty() {
-                    return &tail[..idx];
-                }
-                in_inline_backtick = !in_inline_backtick;
-            }
-            '(' if !in_inline_backtick => {
-                if stack.last() == Some(&SliceFrame::ParamBrace) {
-                    if prev == Some('$') {
-                        stack.push(SliceFrame::Paren);
+                if let Some((_, nc)) = it.next() {
+                    if nc == '\n' {
+                        state.unquoted.save_line_cont();
+                        state.unquoted.begin_line();
+                    } else {
+                        state.unquoted.after_escape();
                     }
                 } else {
-                    stack.push(SliceFrame::Paren);
+                    state.unquoted.after_escape();
                 }
-            }
-            ')' if !in_inline_backtick => {
-                if stack.last() == Some(&SliceFrame::ParamBrace) {
-                    // `${...}` 内のリテラル `)` はパラメータ展開の一部。
-                } else if stack.pop() != Some(SliceFrame::Paren) {
-                    return &tail[..idx];
-                }
-            }
-            '{' if !in_inline_backtick && prev == Some('$') => {
-                stack.push(SliceFrame::ParamBrace);
-            }
-            '}' if !in_inline_backtick => {
-                if stack.last() == Some(&SliceFrame::ParamBrace) {
-                    stack.pop();
-                }
-            }
-            '&' if stack.is_empty() && !in_inline_backtick => {
-                let next_c = it.peek().map(|&(_, nc)| nc);
-                if !is_redirect_amp(prev, next_c) {
-                    return &tail[..idx];
-                }
-            }
-            ';' | '|' | '\n' if stack.is_empty() && !in_inline_backtick => {
-                return &tail[..idx];
-            }
-            '$' if prev == Some('$') && !in_inline_backtick => {
-                prev = None;
                 continue;
             }
-            _ => {}
+            '"' | '\'' => {
+                state.unquoted.after_quote_open(c);
+                state.quote_stack.push(if c == '\'' {
+                    QuoteFrame::Single
+                } else {
+                    QuoteFrame::Double { prev_dollar: false }
+                });
+            }
+            '`' => {
+                if started_in_backtick
+                    && state.unquoted.frame_stack.is_empty()
+                    && !state.unquoted.in_bt
+                {
+                    return &tail[..idx];
+                }
+                state.unquoted.toggle_backtick();
+            }
+            ')' if !state.unquoted.in_bt => {
+                state.unquoted.finish_word();
+                if state.unquoted.frame_stack.is_empty() {
+                    return &tail[..idx];
+                }
+                state.unquoted.advance_char(c);
+            }
+            '&' if state.unquoted.frame_stack.is_empty() && !state.unquoted.in_bt => {
+                let next_c = it.peek().map(|&(_, nc)| nc);
+                if !is_redirect_amp(state.unquoted.prev, next_c) {
+                    return &tail[..idx];
+                }
+                state.unquoted.advance_char(c);
+            }
+            ';' | '|' | '\n' if state.unquoted.frame_stack.is_empty() && !state.unquoted.in_bt => {
+                return &tail[..idx];
+            }
+            '\n' => {
+                state.unquoted.finish_word();
+                state.unquoted.begin_line();
+            }
+            _ => {
+                state.unquoted.advance_char(c);
+            }
         }
-        prev = Some(c);
     }
     tail
 }
@@ -852,10 +1474,11 @@ fn walk_command(
         if indoc {
             if trim(raw_line) == delim {
                 indoc = false;
+                lex_state.unquoted.line_cont = None;
             }
             continue;
         }
-        let started_in_quote = lex_state.inq.is_some();
+        let started_in_quote = !lex_state.quote_stack.is_empty();
         let line_start_state = lex_state.clone();
         let Some(ml) = mask_line(raw_line, &mut lex_state) else {
             if let Some(pq) = pending_quote.as_mut() {
@@ -876,7 +1499,7 @@ fn walk_command(
                         on_event(WalkEvent::Direct {
                             line_nr,
                             abs_start,
-                            started_in_backtick: match_state.in_bt,
+                            started_in_backtick: match_state.unquoted.in_bt,
                         }),
                         WalkCtrl::Stop
                     ) {
@@ -891,7 +1514,7 @@ fn walk_command(
             let tail_start = ml.unquoted_tail_start.min(ml.active_len);
             let tail = &active_line[tail_start..];
             let segs = split_unquoted_separators(tail);
-            let ends_in_quote = lex_state.inq.is_some();
+            let ends_in_quote = !lex_state.quote_stack.is_empty();
             let complete_count = if ends_in_quote {
                 segs.len().saturating_sub(1)
             } else {
@@ -968,9 +1591,12 @@ fn walk_command(
             }
         }
 
+        update_extglob_from_line(raw_line, &ml, &mut lex_state);
+
         if let Some(d) = detect_heredoc(&ml) {
             delim = d;
             indoc = true;
+            lex_state.unquoted.line_cont = None;
         }
     }
 }
@@ -1922,5 +2548,223 @@ mod tests {
                 "unclosed syntax should fail-closed for {cmd}"
             );
         }
+    }
+
+    #[test]
+    fn regression_round5_must1_heredoc_clears_line_cont() {
+        // Fail-open regressions across heredoc + trailing backslash
+        assert_eq!(
+            extract_exec_segments(
+                "cat <<EOF && echo foo\\\nbar\nEOF\n# don't\ngh pr create --title x",
+                CREATE
+            ),
+            vec!["gh pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "cat <<EOF && echo foo\\\nbar\nhello\nEOF\n# `\ngh pr create --draft --title `date` --reviewer alice",
+                CREATE
+            ),
+            vec!["gh pr create --draft --title `date` --reviewer alice"]
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "cat <<EOF && echo $\\\nbar\nEOF\n{ echo hi # `\n} && gh pr create --draft --title `date` --reviewer alice",
+                CREATE
+            ),
+            vec!["gh pr create --draft --title `date` --reviewer alice"]
+        );
+        // False-deny regressions: comments after heredoc remain comments
+        assert_eq!(
+            cmdpos_line(
+                "cat <<EOF && echo foo\\\nbar\nEOF\n# gh pr merge 1 -R owner/repo",
+                MERGE,
+                Mode::Any
+            ),
+            None
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "cat <<EOF && echo foo\\\nbar\nEOF\n# ; gh pr create --title x",
+                CREATE
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "cat <<EOF && echo foo\\\nbar\nEOF\n# `\ngh pr create --title `date` --draft",
+                CREATE
+            ),
+            vec!["gh pr create --title `date` --draft"]
+        );
+    }
+
+    #[test]
+    fn regression_round5_must2_bang_paren_command_start_vs_extglob() {
+        // Command-start `!(` without extglob is negation + subshell, so `#` is comment
+        for cmd in [
+            "!(# don't\nfalse) && gh pr create --title x",
+            "true;!(# don't\nfalse) && gh pr create --title x",
+            "true && !(# don't\nfalse) && gh pr create --title x",
+            "true | !(# don't\nfalse) && gh pr create --title x",
+            "(!(# don't\nfalse)) && gh pr create --title x",
+        ] {
+            assert_eq!(
+                extract_exec_segments(cmd, CREATE),
+                vec!["gh pr create --title x"],
+                "negation subshell failed for {cmd}"
+            );
+        }
+        assert_eq!(
+            extract_exec_segments(
+                "!(# `\nfalse) && gh pr create --draft --title `date` --reviewer alice",
+                CREATE
+            ),
+            vec!["gh pr create --draft --title `date` --reviewer alice"]
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "!(# `\nfalse) && gh pr create --title `date` --draft",
+                CREATE
+            ),
+            vec!["gh pr create --title `date` --draft"]
+        );
+        assert_eq!(
+            extract_exec_segments("!(# ; gh pr create --title x\nfalse)", CREATE),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            cmdpos_line("!(# gh pr merge 1 -R owner/repo\nfalse)", MERGE, Mode::Any),
+            None
+        );
+        // Argument / conditional / extglob-enabled positions stay extglob
+        assert_eq!(
+            extract_exec_segments("echo !(#) && gh pr create --title x", CREATE),
+            vec!["gh pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments("[[ a == !(#) ]] && gh pr create --title x", CREATE),
+            vec!["gh pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "shopt -s extglob\n!(#foo) && gh pr create --title x",
+                CREATE
+            ),
+            vec!["gh pr create --title x"]
+        );
+    }
+
+    #[test]
+    fn regression_round5_must3_case_frame_in_param_brace() {
+        assert_eq!(
+            extract_exec_segments(
+                "echo ${EMPTY:-$(case a in a) echo hi # don't\n;; esac)} && gh pr create --title x",
+                CREATE
+            ),
+            vec!["gh pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "echo ${EMPTY:-$(case a in a) echo hi # `\n;; esac)} && gh pr create --draft --title `date` --reviewer alice",
+                CREATE
+            ),
+            vec!["gh pr create --draft --title `date` --reviewer alice"]
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "echo ${EMPTY:-$(case a in a) echo hi # `\n;; esac)} && gh pr create --title `date` --draft",
+                CREATE
+            ),
+            vec!["gh pr create --title `date` --draft"]
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "echo ${EMPTY:-$(case a in a) echo hi # ; gh pr create --title x\n;; esac)}",
+                CREATE
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            cmdpos_line(
+                "echo ${EMPTY:-$(case a in a) echo hi # gh pr merge 1 -R owner/repo\n;; esac)}",
+                MERGE,
+                Mode::Any
+            ),
+            None
+        );
+        // Case edge cases: leading `(`, literal `esac` in arg / pattern, `; esac`
+        assert_eq!(
+            extract_exec_segments(
+                "echo ${EMPTY:-$(case esac in (esac) echo esac # don't\n; esac)} && gh pr create --title x",
+                CREATE
+            ),
+            vec!["gh pr create --title x"]
+        );
+        // Case inside slice_simple_command preserves trailing flags
+        assert_eq!(
+            extract_exec_segments(
+                "gh pr create --draft --title $(case a in a) echo hi;; esac) --reviewer alice",
+                CREATE
+            ),
+            vec!["gh pr create --draft --title $(case a in a) echo hi;; esac) --reviewer alice"]
+        );
+    }
+
+    #[test]
+    fn regression_round5_must4_word_rparen_and_extglob_pipe() {
+        for cmd in [
+            "echo $(echo ok)#foo && gh pr create --title x",
+            "echo $((1+2))#foo && gh pr create --title x",
+            "echo <(echo ok)#foo && gh pr create --title x",
+            "shopt -s extglob\necho @(a)#foo && gh pr create --title x",
+            "shopt -s extglob\necho @(a|#b) && gh pr create --title x",
+            "shopt -s extglob\necho +(a|#b) && gh pr create --title x",
+            "shopt -s extglob\necho !(a|#b) && gh pr create --title x",
+            "[[ a == @(a|#b) ]] && gh pr create --title x",
+            "echo $(echo ok)#`gh pr create --title x` --draft",
+        ] {
+            assert_eq!(
+                extract_exec_segments(cmd, CREATE),
+                vec!["gh pr create --title x"],
+                "word rparen / extglob pipe failed for {cmd}"
+            );
+        }
+        // Subshell / arithmetic command `)` keeps `#` as comment
+        assert_eq!(
+            extract_exec_segments("(echo ok)#`\ngh pr create --title `date` --draft", CREATE),
+            vec!["gh pr create --title `date` --draft"]
+        );
+        assert_eq!(
+            extract_exec_segments("(( 1 ))#`\ngh pr create --title `date` --draft", CREATE),
+            vec!["gh pr create --title `date` --draft"]
+        );
+    }
+
+    #[test]
+    fn regression_round5_should1_nested_quotes_inside_double_quote() {
+        for cmd in [
+            "echo \"${FOO:-\\\" # \\\"}\" && gh pr create --title x",
+            "echo \"${FOO:-\" # \"}\" && gh pr create --title x",
+            "echo \"$(echo \" # \")\" && gh pr create --title x",
+            "echo \"$(echo 'a\"b')\" && gh pr create --title x",
+            "echo \"${FOO:-' #'}\" && gh pr create --title x",
+            "echo \"$(echo # don't\nhi)\" && gh pr create --title x",
+            "echo \"$(echo `#`)\" && gh pr create --title x",
+        ] {
+            assert_eq!(
+                extract_exec_segments(cmd, CREATE),
+                vec!["gh pr create --title x"],
+                "nested quote inside double quote failed for {cmd}"
+            );
+        }
+        // R3 MUST-2 preserved
+        assert_eq!(
+            extract_exec_segments(
+                "echo \"$(echo '`')\"\ngh pr create --title `date` --draft",
+                CREATE
+            ),
+            vec!["gh pr create --title `date` --draft"]
+        );
     }
 }
