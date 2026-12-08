@@ -106,6 +106,10 @@ fn watcher_process<'a>(mut fields: impl Iterator<Item = &'a str>, script: &str) 
 }
 
 fn pid_running(ps: &str, pidfile: &Path, script: &str) -> bool {
+    // FIFO などは read が返らず --json 全体が止まるので、通常ファイルだけ読む
+    if !std::fs::metadata(pidfile).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
     let Ok(s) = std::fs::read_to_string(pidfile) else {
         return false;
     };
@@ -144,7 +148,7 @@ fn any_running(ps: &str, script: &str) -> bool {
     })
 }
 
-/// 直下と、直下のディレクトリの 1 段下のエントリの mtime の最大 (epoch 秒)。lock ディレクトリ (*.lock) は除く。
+/// 直下と、直下のディレクトリの 1 段下のエントリの mtime の最大 (epoch 秒)。lock ディレクトリ (*.lock と resident-locks) は除く。
 /// watch-pane-turns は直下が advance-notice/ などのディレクトリで、直下の mtime は中身の書き込みを映さないため 2 階層まで見る
 fn last_activity(dir: &str) -> Option<i64> {
     fn mtime(e: &std::fs::DirEntry) -> Option<i64> {
@@ -157,7 +161,10 @@ fn last_activity(dir: &str) -> Option<i64> {
             .ok()?;
         Some(d.as_secs() as i64)
     }
-    let not_lock = |e: &std::fs::DirEntry| !e.file_name().to_string_lossy().ends_with(".lock");
+    let not_lock = |e: &std::fs::DirEntry| {
+        let name = e.file_name();
+        name != "resident-locks" && !name.to_string_lossy().ends_with(".lock")
+    };
     let mut best = None;
     for e in std::fs::read_dir(dir).ok()?.flatten().filter(not_lock) {
         best = best.max(mtime(&e));
@@ -189,6 +196,18 @@ mod tests {
         std::fs::write(&f, "").unwrap();
         assert!(!pid_running("/nonexistent-ps", &f, "x.sh"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pidfile_が_fifo_なら読まずに_false() {
+        let f = std::env::temp_dir().join(format!("ht-w-fifo-{}", std::process::id()));
+        assert!(Command::new("mkfifo").arg(&f).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = f.clone();
+        std::thread::spawn(move || tx.send(pid_running("/nonexistent-ps", &p, "x.sh")));
+        let r = rx.recv_timeout(std::time::Duration::from_secs(5));
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(r, Ok(false));
     }
 
     #[test]

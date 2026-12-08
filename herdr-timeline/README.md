@@ -97,7 +97,7 @@ run のディレクトリに既定値は無い。取り込み側が `--runs-dir`
   - `ps` は引数を空白つなぎで返す。たとえば `bash /a b/watch-pane-turns.sh` は、空白を含む 1 つのスクリプトパスと、`/a` に `b/watch-pane-turns.sh` を渡した起動を区別できない。判定は空白を含まない実行パスを前提とする
   - lock を持つ 3 本は PID ファイルの PID を `ps` で照合する。`watch-other-pr-reviews` は `<state_dir>/resident.lock/pid`、`watch-merged-prs` は `<state_dir>/merged-resident.lock/pid`。`watch-my-pr-reviews` は lock root 直下の `*/pid` のいずれかが生きていれば true。lock root は `WATCH_PR_REVIEWS_LOCK_DIR` (空でなければ)、無ければ `~/.agents/state/watch-pr-reviews/resident-locks` で、`WATCH_PR_REVIEWS_STATE_DIR` には追随しない。PID ファイルが無い・空・数字でない場合や `ps` が失敗した場合は false。`watch-pane-turns` は lock が無いため、`ps` のプロセス一覧で照合する (herdr-timeline 自身の行は除く)。`ps` は `HERDR_TIMELINE_PS_BIN` で差し替えられる
   - `pane`: label が `name` と完全一致する pane の `pane_id` (複数なら先頭、無ければ null)
-  - `state_dir`: 各 watcher の env (`WATCH_PANE_TURNS_STATE_DIR` / `WATCH_PR_REVIEWS_STATE_DIR` / `WATCH_REVIEW_REQUESTS_STATE_DIR`) か、既定の `~/.agents/state/…` を展開した値。`last_activity` はその直下のエントリと、直下のディレクトリの 1 段下のエントリ (lock ディレクトリを除く、2 階層まで) の mtime の最大 (epoch 秒)。空の env は既定扱い。無い・空なら null
+  - `state_dir`: 各 watcher の env (`WATCH_PANE_TURNS_STATE_DIR` / `WATCH_PR_REVIEWS_STATE_DIR` / `WATCH_REVIEW_REQUESTS_STATE_DIR`) か、既定の `~/.agents/state/…` を展開した値。`last_activity` はその直下のエントリと、直下のディレクトリの 1 段下のエントリ (lock ディレクトリ `*.lock` と `resident-locks` を除く、2 階層まで) の mtime の最大 (epoch 秒)。空の env は既定扱い。無い・空なら null
 
 | 項目 | 型 | 意味 |
 | --- | --- | --- |

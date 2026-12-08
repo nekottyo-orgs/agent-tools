@@ -1879,6 +1879,7 @@ fn watchers_last_activity_is_newest_entry_mtime_ignoring_lock_dir() {
     };
     t("st/pr/a.json", 1_000_000);
     // lock ディレクトリ配下の更新は無視される (直下の mtime だけを見る)
+    fx.write("st/pr/resident-locks/aaa/pid", "1");
     let w = watchers_of(&fx, &env);
     assert_eq!(w[1]["last_activity"], 1_000_000);
     assert!(w[0]["last_activity"].is_null());
