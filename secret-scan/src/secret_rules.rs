@@ -259,7 +259,7 @@ fn is_ssh_url_rest(rest: &str) -> bool {
 
 fn check_email(local: &str, domain: &str, before: &str, rest: &str) -> bool {
     let domain_lower = domain.to_lowercase();
-    let scheme_ctx = split_url_scheme_before(before);
+    let scheme_ctx = url_authority_after(before);
     if let Some((scheme, after)) = scheme_ctx {
         if after.is_empty()
             && (scheme.eq_ignore_ascii_case("ssh") || scheme.eq_ignore_ascii_case("git+ssh"))
@@ -273,7 +273,7 @@ fn check_email(local: &str, domain: &str, before: &str, rest: &str) -> bool {
     {
         return false;
     }
-    let has_userinfo_prefix = url_authority_after(before).is_some_and(|(_, after)| !after.is_empty());
+    let has_userinfo_prefix = scheme_ctx.is_some_and(|(_, after)| !after.is_empty());
     if !has_userinfo_prefix && local.to_lowercase() == "git" && VCS_SSH_HOSTS.contains(&domain_lower.as_str()) {
         return false;
     }
@@ -660,6 +660,22 @@ mod tests {
         assert!(!check_email("git", "github.com", "https://docs.corp.io?remote=", ":owner/repo"));
         assert!(!check_email("git", "github.com", "https://docs.corp.io#remote=", ":owner/repo"));
         assert!(!check_email("git", "github.com", "https://docs.corp.io/remote/", ":owner/repo"));
+        assert!(!check_email("git", "git.example-corp.io", "https://docs.corp.io/?remote=", ":owner/repo"));
+        assert!(!check_email("git", "git.example-corp.io", "https://docs.corp.io/?src=", ":owner/repo"));
+        assert!(!check_email("git", "git.example-corp.io", "https://docs.corp.io/remote/", ":owner/repo"));
+        assert!(!check_email("git", "git.example-corp.io", "https://docs.corp.io/#remote=", ":owner/repo"));
+        assert!(!check_email("deploy", "host.example-corp.io", "https://docs.corp.io/?remote=", ":/srv/app/conf"));
+        assert!(!check_email("git", "git.example-corp.io", "HTTPS://docs.corp.io/?remote=", ":owner/repo"));
+        assert!(!check_email("git", "corp.example-prod.io", "SSH://", ":2222/owner/repo"));
+        assert!(!check_email("git", "corp.example-prod.io", "Git+SSH://", ":2222/owner/repo"));
+        assert!(!check_email("git", "corp.example-prod.io", "ssh://", "/owner/repo"));
+        assert!(!check_email("git", "git.example-corp.io", "https://a.io/?u=https://docs.corp.io/?remote=", ":owner/repo"));
+        assert!(!check_email("git", "corp.example-prod.io", "https://docs.corp.io/?u=ssh://", ":2222/owner/repo"));
+        assert!(check_email("s3cr3t", "corp.example-prod.io", "https://alice:", ":/api/v1"));
+        assert!(check_email("s3cr3t", "corp.example-prod.io", "ssh://a.io/?u=https://alice:", ":/api/v1"));
+        assert!(check_email("alice", "corp.io", "https://example.com/?next=", ""));
+        assert!(check_email("alice", "corp.io", "https://docs.corp.io/?u=mailto:", ":owner/repo"));
+        assert!(check_email("alice+ops", "corp.io", "https://docs.corp.io/?u=", ":owner/repo"));
         assert!(!check_email("git", "github.com", "https://", ":443/org/repo.git"));
         assert!(check_email("secretpass", "github.com", "https://alice:", ":443/org/repo.git"));
         assert!(check_email("git", "github.com", "https://alice:", ":443/org/repo.git"));

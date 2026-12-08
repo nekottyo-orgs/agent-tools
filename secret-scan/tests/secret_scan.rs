@@ -415,6 +415,21 @@ mod email {
             c("スラッシュなしクエリ内の git@github.com も VCS 除外を維持する", "https://docs.corp.io?remote=git@github.com:owner/repo", "none"),
             c("フラグメント内の git@github.com も VCS 除外を維持する", "https://docs.corp.io/#remote=git@github.com:owner/repo", "none"),
             c("パス内の git@github.com も VCS 除外を維持する", "https://docs.corp.io/path/git@github.com:owner/repo", "none"),
+            c("クエリ内の独自ホスト scp 記法 (remote=)", "https://docs.corp.io/?remote=git@git.example-corp.io:owner/repo", "none"),
+            c("クエリ内の独自ホスト scp 記法 (src=)", "https://docs.corp.io/?src=git@git.example-corp.io:owner/repo", "none"),
+            c("スラッシュなしクエリ内の独自ホスト scp 記法", "https://docs.corp.io?remote=git@git.example-corp.io:owner/repo", "none"),
+            c("パス越しの独自ホスト scp 記法", "https://docs.corp.io/remote/git@git.example-corp.io:owner/repo", "none"),
+            c("フラグメント越しの独自ホスト scp 記法", "https://docs.corp.io/#remote=git@git.example-corp.io:owner/repo", "none"),
+            c("クエリ内の独自ホスト scp 絶対パス", "https://docs.corp.io/?remote=deploy@host.example-corp.io:/srv/app/conf", "none"),
+            c("パス越しの独自ホスト scp 絶対パス", "https://docs.corp.io/remote/deploy@host.example-corp.io:/srv/app/conf", "none"),
+            c("フラグメント越しの独自ホスト scp 絶対パス", "https://docs.corp.io/#remote=deploy@host.example-corp.io:/srv/app/conf", "none"),
+            c("大文字 scheme 配下の独自ホスト scp 記法", "HTTPS://docs.corp.io/?remote=git@git.example-corp.io:owner/repo", "none"),
+            c("1 行に複数 scheme を含む独自ホスト scp 記法", "https://a.io/?u=https://docs.corp.io/?remote=git@git.example-corp.io:owner/repo", "none"),
+            c("git+ssh:// URL (ポート付き・.git なし)", "git clone git+ssh://git@git.example-corp.io:2222/owner/repo", "none"),
+            c("大文字 SSH:// URL (ポート付き・.git なし)", "git clone SSH://git@git.example-corp.io:2222/owner/repo", "none"),
+            c("クエリ内の実メールアドレス (?next=)", format!("https://example.com/?next={}", cat(&["alice", "@", "corp.io"])), "email"),
+            c("クエリ内 mailto: の後ろの :a/b はメールとして検出する", format!("https://docs.corp.io/?u=mailto:{prod_mail}:a/b"), "email"),
+            c("クエリ内 + サブアドレス付きメールの :a/b は検出する", cat(&["https://docs.corp.io/?u=alice+ops", "@", "corp.example-prod.io:a/b"]), "email"),
             c("認証なし https://git@github.com は VCS 除外を維持する", "https://git@github.com:443/org/repo.git", "none"),
             c("SSH URL の git@github.com", "git clone git@github.com:example/repo.git ./repo", "none"),
             c("SSH URL (独自ホスト owner/repo)", "git clone git@git.example-corp.io:owner/repo", "none"),
@@ -850,7 +865,7 @@ fn diff_cases_rust_only() -> Vec<DiffCase> {
         // git は非 ASCII の path を `"b/docs/\346..."` の形で出す。戻した path で除外を照合し、報告にも戻した名前を使う
         ("quote された path も戻して除外を効かせる", "example/docs", "+++ \"b/docs/\\346\\227\\245.md\"\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![]),
         ("quote された path は戻した名前で報告する", r, "+++ \"b/\\346\\227\\245.md\"\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("日.md", 1)]),
-        // /dev/null の判定は quote を戻す前、かつ tab 以降のタイムスタンプを除去した文字列で行う
+        // /dev/null の判定は、quote や tab を戻す前の文字列で行う。git は /dev/null をそのまま出すので、これらは別名の file
         ("quote した /dev/null は別名の file として走査する", r, "+++ \"/dev/null\"\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("/dev/null", 1)]),
         ("tab の後ろに文字がある /dev/null は別名の file として走査する", r, "+++ /dev/null\tx\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("/dev/null", 1)]),
         // SS-5: 従来の実装は hunk 後の +++ で path を切り替えるが、Rust 実装は最初の path を保つ
@@ -1153,6 +1168,7 @@ fn url_userinfo_password_email_value_is_masked() {
     let pw_prefix: String = pw.chars().take(6).collect();
     let cases = [
         ("HTTPS 認証付き URL (独自ホスト)", cat(&["git clone https://alice:", &pw, "@", "corp.example-prod.io:8080/org/repo.git"]), format!("{pw_prefix}…@corp.example-prod.io"), Some(pw.clone())),
+        ("HTTPS 認証付き URL (空ポート :/api/v1)", cat(&["https://alice:", &pw, "@", "corp.example-prod.io:/api/v1"]), format!("{pw_prefix}…@corp.example-prod.io"), Some(pw.clone())),
         ("HTTPS 認証付き URL (github.com)", cat(&["https://alice:", &pw, "@", "github.com:443/org/repo.git"]), format!("{pw_prefix}…@github.com"), Some(pw.clone())),
         ("HTTPS 認証付き URL (6 文字以下は … のみ)", cat(&["https://alice:", &short_pw, "@", "corp.example-prod.io:8080/org/repo.git"]), "…@corp.example-prod.io".to_string(), Some(short_pw.clone())),
         ("HTTPS 認証付き URL (空ユーザ :pw@host)", cat(&["https://:", &pw, "@", "corp.example-prod.io:8080/org/repo.git"]), format!("{pw_prefix}…@corp.example-prod.io"), Some(pw.clone())),
