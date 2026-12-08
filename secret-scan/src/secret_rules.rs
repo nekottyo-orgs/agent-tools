@@ -49,12 +49,13 @@ const RESERVED_DOMAINS: [&str; 3] = ["example.com", "example.net", "example.org"
 const VCS_SSH_HOSTS: [&str; 6] =
     ["github.com", "gitlab.com", "bitbucket.org", "ssh.dev.azure.com", "git.sr.ht", "codeberg.org"];
 
-// 値が「秘密の名前」そのものの語や構文的なプレースホルダなら、長さに関わらず除外する
+// 値が「秘密の名前」そのものの語や構文的なプレースホルダなら、長さに関わらず除外する。
+// `$` 始まりは変数展開 (`$VAR`, `${VAR}`) のみを除外し、`$Xy9!...` のような実パスワードは除外しない
 fn exact_placeholder_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         re(concat!(
-            r"(?i:^\$|^\{\{|^<|^x{4,}$|^\*{3,}$|^\.\.\.|^test$|",
+            r"(?i:^\$(?:\{[^}]+\}|[A-Za-z_][A-Za-z0-9_]*)$|^\{\{|^<|^x{4,}$|^\*{3,}$|^\.\.\.|^test$|",
             r"^(?:pass(?:wd|word)?|pwd|secret|token|credent[i<X>]al|adm[i<X>]n|root|user(?:name)?)$)"
         ))
     })
@@ -78,15 +79,19 @@ fn partial_placeholder_re() -> &'static Regex {
 // 40 文字以上の長い値には部分一致のプレースホルダ除外を掛けない
 const PARTIAL_PLACEHOLDER_MAX_LEN: usize = 40;
 
-// 明確なリテラルエスケープ列 (\n, \r, \t, \", \') のみを除外する。
-// 実パスワードに含まれる単体のバックスラッシュ (例: \m) では除外しない
+// 明確なリテラルエスケープ列 (\n, \r, \t) が複数回現れる値のみを除外する。
+// 実パスワードに含まれる単体のバックスラッシュ (例: \m や単発の \n) や 40 文字以上の値は除外しない
 fn has_escape_literal(value: &str) -> bool {
     let b = value.as_bytes();
     let mut i = 0;
+    let mut count = 0usize;
     while i + 1 < b.len() {
         if b[i] == b'\\' {
-            if matches!(b[i + 1], b'n' | b'r' | b't' | b'"' | b'\'') {
-                return true;
+            if matches!(b[i + 1], b'n' | b'r' | b't') {
+                count += 1;
+                if count >= 2 {
+                    return true;
+                }
             }
             i += 2;
         } else {
@@ -105,9 +110,8 @@ fn is_env_name(v: &str) -> bool {
 fn is_weak_value(value: &str) -> bool {
     exact_placeholder_re().is_match(value).unwrap_or(false)
         || (value.chars().count() < PARTIAL_PLACEHOLDER_MAX_LEN
-            && partial_placeholder_re().is_match(value).unwrap_or(false))
+            && (partial_placeholder_re().is_match(value).unwrap_or(false) || has_escape_literal(value)))
         || is_env_name(value)
-        || has_escape_literal(value)
 }
 
 // --- IP の is_global ---
@@ -362,9 +366,182 @@ fn assigned(group_no: usize, threshold: f64) -> Check {
     Box::new(move |c, _| assigned_value(group(c, group_no), threshold))
 }
 
-fn assigned_first(groups: &'static [usize], threshold: f64) -> Check {
+// 秘密の値そのものではなく設定・メタデータ・ハッシュ等を指すキー接尾辞
+const NON_SECRET_KEY_SUFFIXES: &[&str] = &[
+    "file",
+    "files",
+    "path",
+    "paths",
+    "dir",
+    "dirs",
+    "directory",
+    "url",
+    "urls",
+    "uri",
+    "uris",
+    "endpoint",
+    "endpoints",
+    "name",
+    "names",
+    "ref",
+    "refs",
+    "header",
+    "headers",
+    "hash",
+    "hashes",
+    "hashed",
+    "digest",
+    "checksum",
+    "sha1",
+    "sha256",
+    "sha512",
+    "md5",
+    "type",
+    "types",
+    "policy",
+    "policies",
+    "method",
+    "methods",
+    "scan",
+    "rules",
+    "rule",
+    "check",
+    "checks",
+    "pattern",
+    "patterns",
+    "format",
+    "mode",
+    "strategy",
+    "ttl",
+    "timeout",
+    "length",
+    "limit",
+];
+
+fn split_key_words(key: &str) -> Vec<String> {
+    let chars: Vec<char> = key.chars().collect();
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == '_' || ch == '-' {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if !cur.is_empty() && ch.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+            if prev.is_ascii_lowercase() || (prev.is_ascii_uppercase() && next_is_lower) {
+                words.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.push(ch.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+fn is_non_secret_key(key: &str) -> bool {
+    let words = split_key_words(key);
+    words.last().is_some_and(|w| NON_SECRET_KEY_SUFFIXES.contains(&w.as_str()))
+        || words.windows(2).any(|w| w == ["design", "token"] || w == ["design", "tokens"])
+}
+
+fn is_lower_word_seg(seg: &str) -> bool {
+    let mut b = seg.bytes();
+    b.next().is_some_and(|c| c.is_ascii_lowercase() || c == b'_') && b.all(|c| c.is_ascii_lowercase() || c == b'_')
+}
+
+fn is_camel_word_seg(seg: &str) -> bool {
+    let mut b = seg.bytes();
+    b.next().is_some_and(|c| c.is_ascii_lowercase()) && b.all(|c| c.is_ascii_alphabetic())
+}
+
+fn is_path_like_value(value: &str) -> bool {
+    if value.starts_with('/') {
+        let mut segs = value[1..].split('/');
+        let mut count = 0usize;
+        let mut lower_segs = 0usize;
+        for seg in &mut segs {
+            if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+                return false;
+            }
+            count += 1;
+            let mut bs = seg.bytes();
+            if bs.next().is_some_and(|c| c.is_ascii_lowercase() || c == b'.')
+                && bs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
+            {
+                lower_segs += 1;
+            } else if count == 1 && seg == "Users" {
+                lower_segs += 1;
+            }
+        }
+        return count >= 2 && lower_segs >= 2;
+    }
+    // 相対リソースパス (例: projects/my-proj/secrets/db-pass, secret-scan/src/secret_rules.rs)
+    let mut count = 0usize;
+    let mut has_pure_word = false;
+    for seg in value.split('/') {
+        if seg.is_empty()
+            || !seg.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return false;
+        }
+        count += 1;
+        if seg.bytes().all(|b| b.is_ascii_lowercase() || matches!(b, b'.' | b'_' | b'-')) && seg.bytes().any(|b| b.is_ascii_lowercase()) {
+            has_pure_word = true;
+        }
+    }
+    count >= 3 && has_pure_word
+}
+
+fn is_non_secret_generic_value(value: &str, is_unquoted: bool) -> bool {
+    if is_path_like_value(value) {
+        return true;
+    }
+    if !is_unquoted {
+        return false;
+    }
+    // 非クォートのドット区切り属性参照 (例: process.env.OPENAI_API_KEY, config.database.admin_pw)
+    if value.contains('.') {
+        let mut segs = value.split('.');
+        let Some(first) = segs.next() else { return false };
+        if is_lower_word_seg(first) {
+            let mut count = 1usize;
+            let mut all_ident = true;
+            for seg in segs {
+                count += 1;
+                if !(is_env_name(seg) || is_lower_word_seg(seg) || is_camel_word_seg(seg)) {
+                    all_ident = false;
+                    break;
+                }
+            }
+            if count >= 2 && all_ident {
+                return true;
+            }
+        }
+    }
+    // 非クォートの全小文字 snake_case 識別子 (例: current_auth_token)
+    value.contains('_')
+        && !value.starts_with('_')
+        && !value.ends_with('_')
+        && value.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
+fn generic_check(threshold: f64) -> Check {
     Box::new(move |c, _| {
-        let value = groups.iter().find_map(|&i| c.get(i)).map_or("", |m| m.as_str());
+        let key = group(c, 1);
+        if is_non_secret_key(key) {
+            return None;
+        }
+        let is_unquoted = c.get(5).is_some();
+        let value = [2, 3, 4, 5].iter().find_map(|&i| c.get(i)).map_or("", |m| m.as_str());
+        if is_non_secret_generic_value(value, is_unquoted) {
+            return None;
+        }
         assigned_value(value, threshold)
     })
 }
@@ -528,14 +705,19 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
             "credential",
             "generic",
             concat!(
-                r"(?i)(?<![A-Za-z0-9_<X>-])[A-Za-z0-9_<X>-]*(?:password|passwd|pass|secret|token|",
-                r"ap[i<X>][_-]?key|access[_-]?key|cl[i<X>]ent[_-]?secret|auth[_-]?token)[A-Za-z0-9_<X>-]*",
-                r#"["']?[<S>]*[:=][<S>]*"#,
+                r"(?i)(?<![A-Za-z0-9_<X>-])(?=[A-Za-z<X>])",
+                r#"(?=[A-Za-z0-9_<X>-]{4,96}["']?[<S>]*(?::=(?!=)|[:=](?!=)))"#,
+                r"((?:[A-Za-z0-9_<X>-]{0,47}(?:password|passwd|secret|token|ap[i<X>][_-]?key|access[_-]?key)|",
+                r"(?:[A-Za-z0-9_<X>-]{0,46}(?:[_-]|(?<=(?-i:[a-z]))(?=(?-i:[A-Z]))))?pass)",
+                r"(?:(?![A-Za-z0-9_<X>-])|(?=[0-9_-])|(?<=(?-i:[a-z]))(?=(?-i:[A-Z])))",
+                r"(?>[A-Za-z0-9_<X>-]{0,32}))",
+                r#"["']?[<S>]*(?::=(?!=)|[:=](?!=))[<S>]*"#,
                 r#"(?:"([A-Za-z0-9+/=_.\-!@#$%^&*~?\\<X>]{16,})"|"#,
                 r#"'([A-Za-z0-9+/=_.\-!@#$%^&*~?\\<X>]{16,})'|"#,
-                r#"([A-Za-z0-9+/=_.\-!@#$%^&*~?\\<X>]{16,})(?=[<S>"']|$))"#
+                r#"`([A-Za-z0-9+/=_.\-!@#$%^&*~?\\<X>]{16,})`|"#,
+                r#"([A-Za-z0-9+/=_.\-!@#$%^&*~?\\<X>]{16,})(?=[<S>"'`|]|$))"#
             ),
-            assigned_first(&[1, 2, 3], ent("generic", 3.0)),
+            generic_check(ent("generic", 3.0)),
         ),
         // --- cloud-credential: GCP ---
         rule(
@@ -743,29 +925,63 @@ mod tests {
 
     #[test]
     fn is_weak_value_はバックスラッシュ単体やランダム文字列途中のプレースホルダ語を除外しない() {
-        // 単体バックスラッシュ (\m 等) は実パスワードとして残し、明確なエスケープ列 (\n, \t, \") だけ除外する
+        // 単体バックスラッシュ (\m 等) や単発の \n / \r / \t は実パスワードとして残し、
+        // 複数のリテラルエスケープ列 (\n, \r, \t) を含む 40 文字未満の値だけを除外する
         assert!(!is_weak_value(r"Xy9!kL\m2pQ7rS4t"));
-        assert!(!is_weak_value(r"Xy9!kL\\n2pQ7rS4t"));
+        assert!(!is_weak_value(r"Xy9!kL\n2pQ7rS4t"));
+        assert!(!is_weak_value(r"Xy9!kL\r2pQ7rS4t"));
+        assert!(!is_weak_value(r"Xy9!kL\t2pQ7rS4t"));
+        assert!(!is_weak_value(r"Xy9!kL\n2pQ7rS4tU6vW8xY0zA2bC4dE6fG8hI0jK2lM4nO6pQ8"));
+        assert!(!is_weak_value(r"Xy9!kL\n2pQ7rS4t\t8uV0wX2yZ4aB6cD8eF0gH2iJ4kL6mN8oP0"));
+        assert!(!is_weak_value(r"Xy9!kL\\n2pQ7rS4t\\n"));
         assert!(is_weak_value(r"foo\nbar\nbaz\nqux"));
+        assert!(is_weak_value(r"foo\rbar\rbaz\rqux"));
         assert!(is_weak_value(r"foo\tbar\tbaz\tqux"));
-        assert!(is_weak_value(r#"foo\"bar\"baz\""#));
 
-        // my_ + ランダム文字列は除外しない一方、my_password 等のプレースホルダ構成は除外する
+        // `$` 始まりは変数展開 ($VAR, ${VAR}) のみを除外し、$ 始まり実パスワードは除外しない
+        assert!(is_weak_value("$DB_PASSWORD"));
+        assert!(is_weak_value("${SOME_VERY_LONG_ENV_VARIABLE_NAME_FOR_PROD}"));
+        assert!(is_weak_value("<replace-with-very-long-placeholder-secret-value>"));
+        assert!(!is_weak_value("$Xy9!kL2mP4qR6sT8"));
+        assert!(!is_weak_value("$9xK2mP4qR6sT8uV0"));
+
+        // my_ + ランダム文字列は除外しない一方、my_password 等 (中間語・ハイフン含む) は除外する
         assert!(!is_weak_value("my_9xK2mP4qR6sT8uV0"));
         assert!(!is_weak_value("9xK2_my_9xK2mP4q"));
         assert!(is_weak_value("my_password"));
         assert!(is_weak_value("my_secret_key"));
+        assert!(is_weak_value("my_local_secret_val"));
+        assert!(is_weak_value("my-secret-key-val"));
 
-        // ランダム文字列の途中の部分一致は除外しない。先頭や区切り文字トークンのみ除外する
+        // ランダム文字列の途中の部分一致 (片側のみ区切りの場合を含む) は除外しない
         assert!(!is_weak_value("9xK2example8mP4qR6"));
+        assert!(!is_weak_value("9xK2_example8mP4qR6"));
         assert!(!is_weak_value("9xK2fake8mP4qR6sT"));
         assert!(is_weak_value("your_password_here_x"));
         assert!(is_weak_value("foo-example-bar"));
         assert!(is_weak_value("sample.secret.val"));
-        assert!(is_weak_value("<redacted>"));
+        assert!(is_weak_value("value-redacted-here"));
+        assert!(is_weak_value("value-fake-here-xx"));
+        assert!(is_weak_value("value-dummy-here-x"));
+        assert!(is_weak_value("value-placeholder-x"));
+        assert!(is_weak_value("value-removed-here"));
+        assert!(is_weak_value("value-hidden-here-x"));
 
         // 39 文字までは部分一致プレースホルダを除外し、40 文字以上では除外しない (境界 39 / 40)
         assert!(is_weak_value("your_9xK2mP4qR6sT8uV0wX2yZ4aB6cD8eF0gH2"));
         assert!(!is_weak_value("your_9xK2mP4qR6sT8uV0wX2yZ4aB6cD8eF0gH2i"));
+    }
+
+    #[test]
+    fn generic_のキー分割と非秘密判定() {
+        assert_eq!(split_key_words("OPENAI_API_KEY"), vec!["openai", "api", "key"]);
+        assert_eq!(split_key_words("myApiKey"), vec!["my", "api", "key"]);
+        assert_eq!(split_key_words("secretKeyRef"), vec!["secret", "key", "ref"]);
+        assert_eq!(split_key_words("secret_sha256"), vec!["secret", "sha256"]);
+        assert!(is_non_secret_key("secretName"));
+        assert!(is_non_secret_key("password_hash"));
+        assert!(is_non_secret_key("token_endpoint_auth_method"));
+        assert!(!is_non_secret_key("OPENAI_API_KEY"));
+        assert!(!is_non_secret_key("secretKey"));
     }
 }
