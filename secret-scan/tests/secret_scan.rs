@@ -595,6 +595,12 @@ mod credential_generic {
             c("SS-2 境界: 40 文字以上では先頭 your_ でも除外しない", cat(&["API_", "KEY=", &long_your]), "generic"),
             c("FP 抑止対照: クォート付き snake_case パスフレーズは撃つ", cat(&["pass", "word = ", "\"amber_velvet_", "quartz_harbor\""]), "generic"),
             c("FP 抑止対照: クォート付きドット区切り値は撃つ", cat(&["api_", "key = ", "\"alpha.bravo.", "charlie.delta\""]), "generic"),
+            c("FP 抑止対照: クォート付きスラッシュ区切りパスフレーズは撃つ", cat(&["pass", "word = ", "\"amber/velvet/", "quartz/harbor\""]), "generic"),
+            c("FP 抑止対照: クォート付き先頭スラッシュ値 (非 OS パス) は撃つ", cat(&["pass", "word = ", "\"/alpha/bravo/", "charlie/delta\""]), "generic"),
+            c("FP 抑止対照: secret_id でもランダム値は撃つ", cat(&["secret_", "id = \"9xK2mP4q", "R6sT8uV0\""]), "generic"),
+            c("FP 抑止対照: ドット区切りランダム hex トークン (v1.<hex>) は撃つ", cat(&["api_", "key = v1.", "a9f3e8c2d4b60175"]), "generic"),
+            c("FP 抑止対照: ドット区切りランダム英数字 (prod.<rand>) は撃つ", cat(&["tok", "en = prod.", "k9x2m4p6q8r0s2t4"]), "generic"),
+            c("FP 抑止対照: ドット区切り末尾長数字列 (prod.<alpha><digits>) は撃つ", cat(&["tok", "en = prod.", "abcdef1234567890"]), "generic"),
             // negative control (誤検知抑制)
             c("プレースホルダ値", r#"api_key = "YOUR_API_KEY_HERE""#, "none"),
             c("変数展開値", r#"password = "${DB_PASSWORD}""#, "none"),
@@ -626,6 +632,8 @@ mod credential_generic {
             c("SS-2 対照: 複数の \\r を含むリテラル文字列は除外する", r#"password = "foo\rbar\rbaz\rqux""#, "none"),
             c("SS-2 対照: 複数の \\t を含むリテラル文字列は除外する", r#"password = "foo\tbar\tbaz\tqux""#, "none"),
             c("SS-1 対照: 関数呼び出しは非クォート代入として撃たない", "token = generate_jwt_token(user)", "none"),
+            c("SS-1 対照: 括弧前に空白のある snake_case 関数呼び出しは撃たない", "token = generate_jwt_token (user)", "none"),
+            c("SS-1 対照: 注釈括弧が後続する非クォート実秘密は撃つ", cat(&["API_", "KEY=9xK2mP4qR6sT8uV0", " (prod)"]), "generic"),
             c("SS-1 対照: URL 値はコロンで止まり撃たない", r#"api_key = "https://docs.fixture-corp.io/auth/reset""#, "none"),
             c("SS-1 対照: 構造区切り文字は撃たない (ダブルクォート :)", r#"api_key = "a1B2c3D4:e5F6g7H8""#, "none"),
             c("SS-1 対照: 構造区切り文字は撃たない (ダブルクォート ,)", r#"api_key = "a1B2c3D4,e5F6g7H8""#, "none"),
@@ -676,6 +684,8 @@ mod credential_generic {
             c("FP 抑止: process.env 参照は撃たない", "const apiKey = process.env.OPENAI_API_KEY", "none"),
             c("FP 抑止: os.environ 参照は撃たない", "api_key = os.environ.OPENAI_API_KEY", "none"),
             c("FP 抑止: config 属性参照は撃たない", "password = config.database.admin_pw", "none"),
+            c("FP 抑止: 数字接尾辞付き config 属性参照 (snake_case) は撃たない", "password = config.database.admin_pw2", "none"),
+            c("FP 抑止: 数字接尾辞付き config 属性参照 (camelCase) は撃たない", "password = config.database.adminPw2", "none"),
             c("FP 抑止: self 属性参照は撃たない", "secret_key = self.config.signing_key", "none"),
             c("FP 抑止: Terraform リソース参照は撃たない", "password = aws_secretsmanager_secret.db.id", "none"),
             c("FP 抑止: Terraform var 参照は撃たない", "api_key = var.openai_api_key_secret", "none"),
@@ -2733,7 +2743,9 @@ fn generic_dedup_respects_boundaries_coexistence_and_exempts() {
                 "profile": "public",
                 "exempt": [
                     {"paths": ["env-exempt/**"], "classes": ["db-credential/env"]},
-                    {"paths": ["gen-exempt/**"], "classes": ["credential/generic"]}
+                    {"paths": ["gen-exempt/**"], "classes": ["credential/generic"]},
+                    {"paths": ["gh-exempt/**"], "classes": ["credential/gh-token"]},
+                    {"paths": ["akid-exempt/**"], "classes": ["credential/aws-akid"]}
                 ]
             }
         }
@@ -2780,4 +2792,61 @@ fn generic_dedup_respects_boundaries_coexistence_and_exempts() {
     assert_eq!(rules_of(&scan_line("env-exempt/a.env", &cat(&["PG", "PASSWORD=", &db_pw]))), "none");
     let aws_sec = gen(B64, 40, 207);
     assert_eq!(rules_of(&scan_line("gen-exempt/a.env", &format!("aws_secret_access_key={aws_sec}"))), "aws-secret-key");
+
+    // 6. 個別ルールが generic のキー部または値の一部しか覆わない場合は generic を抑止しない (exempt 併用でも fail-open しない)
+    let unrelated_pw = gen(ALNUM, 16, 504);
+    assert_eq!(
+        rules_of(&scan_line("gh-exempt/a.env", &format!(r#"{gh_tok}_TOKEN="{unrelated_pw}""#))),
+        "generic"
+    );
+    let akid_tok = akid("AKIA", 21);
+    assert_eq!(
+        rules_of(&scan_line("akid-exempt/a.env", &format!("{akid_tok}_SECRET={unrelated_pw}"))),
+        "generic"
+    );
+    assert_eq!(
+        rules_of(&scan_line("akid-exempt/a.env", &format!(r#"api_key="{akid_tok}/{unrelated_pw}""#))),
+        "generic"
+    );
+
+    // 7. 複合値中の IPv4 / email は generic の span で必ずマスクされ、かつ generic のみ正当抑止時も元の span でマスクする
+    let ip = concat!("8.8.", "8.8");
+    let out_ip = scan_line("f.md", &format!(r#"password="{gh_tok}_{ip}""#));
+    assert_eq!(rules_of(&out_ip), "ipv4,gh-token,generic");
+    let ip_findings = findings(&out_ip).unwrap();
+    assert_eq!(
+        ip_findings.iter().find(|x| x["rule"] == "ipv4").map(|x| x["value"].as_str()),
+        Some(Some("…")),
+        "{ip_findings:?}"
+    );
+
+    let composite_email = cat(&["myRealSecret@", "fixture-corp.io/", &gh_tok]);
+    let out_email = scan_line("f.md", &format!(r#"password="{composite_email}""#));
+    assert_eq!(rules_of(&out_email), "email,gh-token,generic");
+    let email_findings = findings(&out_email).unwrap();
+    assert_eq!(
+        email_findings.iter().find(|x| x["rule"] == "email").map(|x| x["value"].as_str()),
+        Some(Some("…")),
+        "{email_findings:?}"
+    );
+
+    // generic が正当に抑止されるケースでも、dedup 前の元 hits から secret_spans を収集しているためキー内 term がマスクされる
+    let out_term_dedup = scan_line("f.md", &format!(r#"acme_token="{gh_tok}""#));
+    assert_eq!(rules_of(&out_term_dedup), "gh-token,term");
+    let term_findings = findings(&out_term_dedup).unwrap();
+    assert_eq!(
+        term_findings.iter().find(|x| x["rule"] == "term").map(|x| x["value"].as_str()),
+        Some(Some("…")),
+        "{term_findings:?}"
+    );
+
+    // 8. spans_overlap 隣接境界 (b == x): 直後に隣接する IPv4 は重なり扱いせず生の値を保持する
+    let out_adj = scan_line("f.md", &format!(r#"password="{other_pw}"{ip}"#));
+    assert_eq!(rules_of(&out_adj), "ipv4,generic");
+    let adj_findings = findings(&out_adj).unwrap();
+    assert_eq!(
+        adj_findings.iter().find(|x| x["rule"] == "ipv4").map(|x| x["value"].as_str()),
+        Some(Some(ip)),
+        "{adj_findings:?}"
+    );
 }

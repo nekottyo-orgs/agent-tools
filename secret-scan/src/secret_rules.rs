@@ -450,14 +450,82 @@ fn is_non_secret_key(key: &str) -> bool {
         || words.windows(2).any(|w| w == ["design", "token"] || w == ["design", "tokens"])
 }
 
-fn is_lower_word_seg(seg: &str) -> bool {
-    let mut b = seg.bytes();
-    b.next().is_some_and(|c| c.is_ascii_lowercase() || c == b'_') && b.all(|c| c.is_ascii_lowercase() || c == b'_')
+const RESOURCE_REF_KEY_SUFFIXES: &[&str] = &[
+    "id",
+    "ids",
+    "arn",
+    "urn",
+    "resource",
+    "resources",
+    "location",
+    "locations",
+    "source",
+    "src",
+    "target",
+    "dest",
+    "destination",
+    "mount",
+    "volume",
+    "socket",
+];
+
+fn is_resource_ref_key(key: &str) -> bool {
+    let words = split_key_words(key);
+    words.last().is_some_and(|w| RESOURCE_REF_KEY_SUFFIXES.contains(&w.as_str()))
 }
 
+const OS_ROOT_PREFIXES: &[&str] = &[
+    "/etc/", "/var/", "/usr/", "/opt/", "/home/", "/Users/", "/tmp/", "/run/", "/srv/", "/mnt/", "/dev/", "/proc/",
+    "/sys/", "/root/", "/lib/", "/bin/", "/sbin/",
+];
+
+const OS_FILE_EXTS: &[&str] = &[
+    ".key", ".pem", ".crt", ".cer", ".p12", ".pfx", ".jks", ".pub", ".json", ".yaml", ".yml", ".toml", ".conf",
+    ".cfg", ".ini", ".env", ".sock", ".pid", ".db", ".sqlite", ".txt", ".log",
+];
+
+fn is_os_file_path(value: &str) -> bool {
+    OS_ROOT_PREFIXES.iter().any(|p| value.starts_with(p))
+        && OS_FILE_EXTS.iter().any(|ext| value.ends_with(ext))
+        && is_path_like_value(value)
+}
+
+// `_` 区切りの各語が `[a-z]+` に末尾 0〜2 桁の数字を付けた識別子 (例: `admin_pw2`, `oauth2`, `s3_bucket`) か。
+// ランダム英数字トークン (`a9f3e8c2d4b60175`, `abcdef1234567890`) を誤除外しないよう、文字と数字の混在や 3 桁以上の数字列は拒否する
+fn is_lower_word_seg(seg: &str) -> bool {
+    let trimmed = seg.strip_prefix('_').unwrap_or(seg);
+    !trimmed.is_empty()
+        && trimmed.split('_').all(|w| {
+            let mut b = w.bytes().peekable();
+            let mut letters = 0usize;
+            while b.peek().is_some_and(|c| c.is_ascii_lowercase()) {
+                b.next();
+                letters += 1;
+            }
+            let mut digits = 0usize;
+            while b.peek().is_some_and(|c| c.is_ascii_digit()) {
+                b.next();
+                digits += 1;
+            }
+            letters >= 1 && digits <= 2 && b.peek().is_none()
+        })
+}
+
+// camelCase 識別子 (例: `adminPw2`, `signingKey`) か。末尾 0〜2 桁の数字まで許し、途中の数字混入は拒否する
 fn is_camel_word_seg(seg: &str) -> bool {
-    let mut b = seg.bytes();
-    b.next().is_some_and(|c| c.is_ascii_lowercase()) && b.all(|c| c.is_ascii_alphabetic())
+    let mut b = seg.bytes().peekable();
+    if !b.next().is_some_and(|c| c.is_ascii_lowercase()) {
+        return false;
+    }
+    while b.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+        b.next();
+    }
+    let mut digits = 0usize;
+    while b.peek().is_some_and(|c| c.is_ascii_digit()) {
+        b.next();
+        digits += 1;
+    }
+    digits <= 2 && b.peek().is_none()
 }
 
 fn is_path_like_value(value: &str) -> bool {
@@ -498,8 +566,14 @@ fn is_path_like_value(value: &str) -> bool {
     count >= 3 && has_pure_word
 }
 
-fn is_non_secret_generic_value(value: &str, is_unquoted: bool) -> bool {
-    if is_path_like_value(value) {
+pub(crate) fn generic_value_match<'t>(c: &Captures<'t, str>) -> Option<fancy_regex::Match<'t>> {
+    [2, 3, 4, 5].iter().find_map(|&i| c.get(i))
+}
+
+fn is_non_secret_generic_value(key: &str, value: &str, is_unquoted: bool) -> bool {
+    // パス形はリソース参照キー (secret_id 等) または標準 OS ファイルパス (/etc/.../*.key 等) のみ除外し、
+    // password = "word/word/word/word" のようなスラッシュ区切りパスワードは除外しない
+    if is_path_like_value(value) && (is_resource_ref_key(key) || is_os_file_path(value)) {
         return true;
     }
     if !is_unquoted {
@@ -538,8 +612,8 @@ fn generic_check(threshold: f64) -> Check {
             return None;
         }
         let is_unquoted = c.get(5).is_some();
-        let value = [2, 3, 4, 5].iter().find_map(|&i| c.get(i)).map_or("", |m| m.as_str());
-        if is_non_secret_generic_value(value, is_unquoted) {
+        let value = generic_value_match(c).map_or("", |m| m.as_str());
+        if is_non_secret_generic_value(key, value, is_unquoted) {
             return None;
         }
         assigned_value(value, threshold)
@@ -983,5 +1057,15 @@ mod tests {
         assert!(is_non_secret_key("token_endpoint_auth_method"));
         assert!(!is_non_secret_key("OPENAI_API_KEY"));
         assert!(!is_non_secret_key("secretKey"));
+
+        // 識別子セグメント末尾の短い数字接尾辞 (admin_pw2, adminPw2) とランダム英数字トークンの区別
+        assert!(is_lower_word_seg("admin_pw2"));
+        assert!(is_lower_word_seg("oauth2"));
+        assert!(is_lower_word_seg("s3_bucket"));
+        assert!(is_camel_word_seg("adminPw2"));
+        assert!(!is_lower_word_seg("a9f3e8c2d4b60175"));
+        assert!(!is_lower_word_seg("abcdef1234567890"));
+        assert!(!is_camel_word_seg("a9K2mP4qR6sT8uV0"));
+        assert!(!is_camel_word_seg("abcdef1234567890"));
     }
 }
