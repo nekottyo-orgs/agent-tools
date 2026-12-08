@@ -12,5 +12,5 @@
     releaseYAMLPath = inbox-core/.github/release.yml
     # immutable releases は公開後に asset を足せない。draft で作らせ、release.yml が asset を載せてから公開する
     release = draft
-    # 公開に失敗した版は tag を付け直さず、次の版を出す。
+    # 公開の job が失敗したときは、まず run を再実行する。再実行で公開できないときは、tag を付け直さず次の version を出す。
     # GitHub App を入れ直すと installation ID が変わるので、Actions の起動ポリシーの許可 actor も更新する。更新しないと tag の push で起動する release が startup_failure になる。
