@@ -142,6 +142,7 @@ impl Fx {
             cmd.env(k, self.path("state-none").join(k));
         }
         cmd.env(WATCH_ENV[3], self.path("ps-none/ps.sh"));
+        cmd.env(MY_PR_LOCK_ENV, self.path("state-none/my-pr-locks"));
         cmd.envs(extra.iter().map(|(k, v)| (*k, v)));
         if !runs {
             cmd.env_remove("HERDR_TIMELINE_RUNS_DIR");
@@ -1699,6 +1700,8 @@ const WATCH_ENV: [&str; 4] = [
     "HERDR_TIMELINE_PS_BIN",
 ];
 
+const MY_PR_LOCK_ENV: &str = "WATCH_PR_REVIEWS_LOCK_DIR";
+
 /// stub ps。-p は PID ごとの応答、-axo は ps-all の中身を返す (SELF は herdr-timeline の PID に置換)
 fn watch_fx(name: &str) -> (Fx, Vec<(&'static str, String)>) {
     use std::os::unix::fs::PermissionsExt;
@@ -1711,6 +1714,7 @@ fn watch_fx(name: &str) -> (Fx, Vec<(&'static str, String)>) {
         (WATCH_ENV[1], fx.path("st/pr").display().to_string()),
         (WATCH_ENV[2], fx.path("st/req").display().to_string()),
         (WATCH_ENV[3], fx.path("ps/ps.sh").display().to_string()),
+        (MY_PR_LOCK_ENV, fx.path("st/locks").display().to_string()),
     ];
     (fx, env)
 }
@@ -1749,7 +1753,7 @@ fn watchers_are_four_in_fixed_order_with_env_state_dir() {
 #[test]
 fn watchers_running_follows_lock_pid_and_ps() {
     let (fx, env) = watch_fx("w-lock");
-    fx.write("st/pr/resident.lock/pid", "4242\n");
+    fx.write("st/locks/aaa/pid", "4242\n");
     fx.write(
         "ps/ps-pid-4242",
         "S+ /bin/bash /x/watch-my-pr-reviews.sh --loop\n",
@@ -1786,15 +1790,47 @@ fn watchers_running_follows_lock_pid_and_ps() {
     }
     // PID が終了済みなら ps の問い合わせは失敗する
     fx.write("ps/ps-pid-4242", "S /x/watch-my-pr-reviews.sh\n");
-    fx.write("st/pr/resident.lock/pid", "4243\n");
+    fx.write("st/locks/aaa/pid", "4243\n");
     assert_eq!(watchers_of(&fx, &env)[1]["running"], false);
-    fx.write("st/pr/resident.lock/pid", "abc\n");
+    fx.write("st/locks/aaa/pid", "abc\n");
     fx.write("ps/ps-pid-abc", "S /x/watch-my-pr-reviews.sh\n");
     assert_eq!(watchers_of(&fx, &env)[1]["running"], false);
     // merged は merged-resident.lock を見る
     fx.write("st/pr/merged-resident.lock/pid", "7\n");
     fx.write("ps/ps-pid-7", "S /x/watch-merged-prs.sh\n");
     assert_eq!(watchers_of(&fx, &env)[3]["running"], true);
+}
+
+#[test]
+fn watchers_my_pr_is_running_if_any_lock_under_lock_root_is_alive() {
+    let (fx, mut env) = watch_fx("w-mylocks");
+    fx.write("ps/ps-pid-2", "S /x/watch-my-pr-reviews.sh\n");
+    assert_eq!(
+        watchers_of(&fx, &env)[1]["running"],
+        false,
+        "lock root 無し"
+    );
+    // 旧形式の lock は見ない
+    fx.write("st/pr/resident.lock/pid", "2\n");
+    assert_eq!(watchers_of(&fx, &env)[1]["running"], false);
+    fx.write("st/locks/aaa/pid", "1\n");
+    assert_eq!(
+        watchers_of(&fx, &env)[1]["running"],
+        false,
+        "死んだ pid のみ"
+    );
+    fx.write("st/locks/bbb/pid", "2\n");
+    fx.write("st/locks/ccc/pid", "3\n");
+    assert_eq!(watchers_of(&fx, &env)[1]["running"], true);
+    // 空の env は HOME 配下の既定を見る。state_dir の env には追随しない
+    env.last_mut().unwrap().1 = String::new();
+    env.push(("HOME", fx.path("home").display().to_string()));
+    assert_eq!(watchers_of(&fx, &env)[1]["running"], false);
+    fx.write(
+        "home/.agents/state/watch-pr-reviews/resident-locks/ddd/pid",
+        "2\n",
+    );
+    assert_eq!(watchers_of(&fx, &env)[1]["running"], true);
 }
 
 #[test]

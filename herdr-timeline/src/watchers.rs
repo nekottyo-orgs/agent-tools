@@ -18,7 +18,7 @@ const WATCHERS: [(&str, &str, &str, Option<&str>, &str); 4] = [
         "watch-my-pr-reviews",
         "WATCH_PR_REVIEWS_STATE_DIR",
         "watch-pr-reviews",
-        Some("resident.lock"),
+        None,
         "watch-my-pr-reviews.sh",
     ),
     (
@@ -51,6 +51,7 @@ pub fn list(panes: &[Value]) -> Vec<Value> {
                 },
             };
             let running = match lock {
+                _ if name == "watch-my-pr-reviews" => my_pr_running(&ps, script),
                 Some(l) => pid_running(&ps, &Path::new(&dir).join(l).join("pid"), script),
                 None => any_running(&ps, script),
             };
@@ -115,6 +116,22 @@ fn pid_running(ps: &str, pidfile: &Path, script: &str) -> bool {
             o.lines()
                 .any(|line| watcher_process(line.split_ascii_whitespace(), script))
         })
+}
+
+/// my-pr の lock は state_dir ではなく専用の root 直下 (<sha256>/pid) に複数でき得る。WATCH_PR_REVIEWS_STATE_DIR には追随しない
+fn my_pr_running(ps: &str, script: &str) -> bool {
+    let root = std::env::var("WATCH_PR_REVIEWS_LOCK_DIR")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "~".into());
+            format!("{home}/.agents/state/watch-pr-reviews/resident-locks")
+        });
+    std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| pid_running(ps, &e.path().join("pid"), script))
 }
 
 fn any_running(ps: &str, script: &str) -> bool {
