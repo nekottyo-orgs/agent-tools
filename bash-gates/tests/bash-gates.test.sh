@@ -259,7 +259,21 @@ for c in \
   "/usr/bin/g@(h) pr merge 1" \
   "HOME=\$(type -P g\$()h); ~ pr merge 1" \
   '\' \
-  '[\'
+  '[\' \
+  "env -u >/dev/null foo sh -c 'g\$()h pr merge 1'" \
+  "env -u foo sh -c \"echo ok\"" \
+  $'xargs # note\n' \
+  $'(printf \'\\x67h pr merge 1\\n\' | xargs env)' \
+  "echo 1 | xargs -e sh /dev/fd/3 3<<< 'g\$()h pr merge 1'" \
+  "echo 1 | xargs --eof sh /dev/fd/3 3<<< 'g\$()h pr merge 1'" \
+  "echo 1 | xargs --replace sh /dev/fd/3 3<<< 'g\$()h pr merge 1'" \
+  '[[ x ]](sh)' \
+  ">\"\$(g\$()h pr merge 1)\" echo ok" \
+  '"$DEST"' \
+  "function f { g\$()h pr merge 1; }; f" \
+  'v=abcdef; x='\''a[$(g$()h pr merge 1)]'\''; echo "${v:x}"' \
+  'f=-exec; find . -maxdepth 0 $f g$()h pr merge 1 \;' \
+  'find . -maxdepth 0 $(echo -exec) g$()h pr merge 1 \;'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -278,7 +292,18 @@ for c in \
   'arr=(*.txt); echo ok' \
   'a[0]=1; echo "${a[0]}"' \
   '(( 1 + 1 )) && echo ok' \
-  '# only comment'
+  '# only comment' \
+  'env -u sh echo ok' \
+  '(echo hi | xargs echo ok)' \
+  'echo 1 | xargs --eof=END echo ok' \
+  'echo 1 | xargs --replace=R echo ok' \
+  'echo 1 | xargs -E END echo ok' \
+  '>"$DEST" echo ok' \
+  'function f { echo ok; }; f' \
+  'v=abcdef; echo "${v:1:2}"' \
+  'echo "${v:-default}"' \
+  'find "$DIR" -type f' \
+  'find . -name "$PAT"'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"
@@ -290,6 +315,10 @@ reset; run $'git commit -F - <<\'EOF\'\nfeat: demo\n\n* item 1\nEOF' >/dev/null
 assert_eq "a b c" "$(ran)" "4c. markdown 箇条書き heredoc 付き git commit は git のみ起動"
 reset; run $'gh pr create --body "$(cat <<\'EOF\'\n## Summary\n* change 1\nEOF\n)"' >/dev/null
 assert_eq "gh1" "$(ran)" "4c. heredoc 付き gh pr create は gh のみ起動"
+reset; run '>"$DEST" git status' >/dev/null
+assert_eq "a b c" "$(ran)" "4c. 前置リダイレクト付き git status は git のみ起動"
+reset; run 'function f { git status; }; f' >/dev/null
+assert_eq "a b c" "$(ran)" "4c. function 定義内 git status は git のみ起動"
 
 # 5. manifest が読めなければ deny、exit 0
 reset

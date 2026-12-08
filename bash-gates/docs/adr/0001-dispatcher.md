@@ -24,6 +24,7 @@ Bash の PreToolUse gate 群を 1 つのプロセス `bash-gates` で受ける�
 - 子ごとのきっかけ語は 2 種類。`words` はコマンド語として現れたときに当たる (前後が `[A-Za-z0-9_.-]` 以外か、行頭・行末)。`substrings` は部分文字列として含まれれば当たる
 - 照合は、生の command、そこから `\` `"` `'` を消した command (改行は保持)、および行継続 (`\` + CR? + LF) と `\` `"` `'` を消した command に掛ける。いずれかに当たれば起動する。gate ごとに quote や行継続の外し方が違うので、1 つだけでは子の照合の上位集合にならない
 - コマンド位置が静的に透明 (transparent) な command で 1 本も当たらなければ、子を起動せずに stdout を空で返す。例外として、コマンド位置が不透明 (opaque: コマンド位置に静的断定できない展開・行継続・グロブ・不透明コマンド・未閉 quote 等を含む) な command では、fail-closed として trigger が当たらなくても対象となる全ての子 (eligible child) を選択して起動する
+- 設計境界 (既知のモデル外): `substrings` のみの gate は静的文字種別の有無のみで判定し、コマンド位置が透明なときの引数位置での変数展開・文字列組立は追跡しない。また `find` 引数内では非クォート展開・コマンド置換 `$(...)`・`$'-exec'`・`"-exec"` を fail-closed にする一方、`find "$DIR" -type f` や `find . -name "$PAT"` 等の日常コマンドの過剰発火を避けるため、クォートされた単純変数展開 (`"$f"` 等) による `-exec` 動的注入は透明扱いとする
 
 ### 子の結果をまとめる
 
@@ -83,7 +84,7 @@ Bash の PreToolUse gate 群を 1 つのプロセス `bash-gates` で受ける�
 
 ### 検証
 
-- 判定部 (`has_word`、`triggered`、`select`) と合成部 (`joined`、`merge`) を Lean のモデル (`lean/BashGates.lean`) に写し、その性質を証明する。証明の対象はモデルで、Rust との一致は `cargo test` が突き合わせ表 (`lean/vectors.txt`) を読んで関数単位で確かめる
+- 判定部 (`has_word`、`is_opaque`、`strip_quotes`、`strip_command`、`triggered`、`select`) と合成部 (`joined`、`merge`) を Lean のモデル (`lean/BashGates.lean`) に写し、その性質を証明する。証明の対象はモデルで、Rust との一致は `cargo test` が突き合わせ表 (`lean/vectors.txt`) を読んで関数単位で確かめる
 - 子の回収と timeout kill の同期状態遷移 (`ChildState` / `ChildSlot`) は Lean (`lean/ChildLifecycle.lean`) で不変条件と安全性を証明し、並列子ゲートと独立プロセスグループ kill の並行性は Alloy (`alloy/procgroup.als`) で有界モデル検査する (いずれも `SIGCHLD` 非無視・孫の同一 PGID 残留等を前提とする)
 - OS 境界 (`Command::spawn`・`waitid`/`killpg`/`kill` の実装詳細・猶予超過時の waiter detach・D 状態・スレッド起動失敗時のクリーンアップ)、`stale` 時の `exec`、JSON の解釈は、Lean / Alloy のモデルの対象外。serde と Lean の JSON は重複キーなどで挙動が違いうるので、解釈はモデルに入れない
 - 回帰テスト (`tests/bash-gates.test.sh`) は、本物の子を使わない。`BASH_GATES_DIR` に置いた偽の子と小さな manifest で、きっかけ語の照合、合成の規則、timeout 時のプロセスグループ kill と子単体 kill の併用、`SIGCHLD=SIG_IGN` 復帰、一時領域削除を確かめる

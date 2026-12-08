@@ -1,5 +1,5 @@
 /-
-目的: BashGates.lean のモデル関数 (hasWord / triggered / select / merge) に入力を流し、結果を
+目的: BashGates.lean のモデル関数 (hasWord / isOpaque / stripQuotes / strip / triggered / select / merge) に入力を流し、結果を
       vectors.txt に書く。main.rs の #[cfg(test)] がこれを読み、Rust の同名関数と 1 件ずつ比べる。
 
 形式 (why): 1 行 1 件、空白区切り。バイト列は `=` + hex (空なら `=` だけ)、Option の none は `-`。
@@ -267,7 +267,49 @@ def vectors : List String := Id.run do
     "printf 'prefix\\\ng'it",
     "printf 'prefix\\\r\ng'it",
     "printf 'prefix\\\ng'ot",
-    "printf 'prefixgit'"
+    "printf 'prefixgit'",
+    -- Round 3: M1 / M2 / M3 / M4 / S1 / CR6 / CR7 / S2
+    "env -u >/dev/null foo sh -c 'g$()h pr merge 1'",
+    "env -u>/dev/null foo sh -c 'g$()h pr merge 1'",
+    "env --unset >/dev/null foo sh -c 'g$()h pr merge 1'",
+    "nice -n >/dev/null 0 g$()h pr merge 1",
+    "stdbuf -o >/dev/null L g$()h pr merge 1",
+    "echo 1 | xargs -P >/dev/null 1 g$()h pr merge 1",
+    "env -u sh echo ok",
+    "env -u foo sh -c \"echo ok\"",
+    "VAR=\"FOO sh\"; env -u $VAR -c 'g$()h'",
+    "xargs # note\n",
+    "printf '\\x67h pr merge 1\\n' | xargs env # note\n",
+    "(printf '\\x67h pr merge 1\\n' | xargs env)",
+    "(xargs)",
+    "(echo hi | xargs echo ok)",
+    "echo 1 | xargs -e sh /dev/fd/3 3<<< 'g$()h pr merge 1'",
+    "echo 1 | xargs --eof sh /dev/fd/3 3<<< 'g$()h pr merge 1'",
+    "echo 1 | xargs --replace sh /dev/fd/3 3<<< 'g$()h pr merge 1'",
+    "echo 1 | xargs --eof=END echo ok",
+    "echo 1 | xargs --replace=R echo ok",
+    "echo 1 | xargs -E END echo ok",
+    "[[ x ]](sh)",
+    "[[ x ]](g$()h)",
+    ">\"$DEST\" echo ok",
+    ">\"$DEST\" git status",
+    ">$DEST echo ok",
+    ">\"$(g$()h pr merge 1)\" echo ok",
+    "\"$DEST\"",
+    "function f { g$()h pr merge 1; }; f",
+    "function f() { g$()h pr merge 1; }; f",
+    "function f { echo ok; }; f",
+    "function f { git status; }; f",
+    "v=abcdef; x='a[$(g$()h pr merge 1)]'; echo \"${v:x}\"",
+    "v=abcdef; echo \"${v:1:2}\"",
+    "v=abcdef; echo \"${v: -2}\"",
+    "echo \"${v:-default}\"",
+    "echo \"${v:-https://example.com}\"",
+    "f=-exec; find . -maxdepth 0 $f g$()h pr merge 1 \\;",
+    "find . -maxdepth 0 $(echo -exec) g$()h pr merge 1 \\;",
+    "find . -maxdepth 0 \"$(echo -exec)\" g$()h pr merge 1 \\;",
+    "find \"$DIR\" -type f",
+    "find . -name \"$PAT\""
   ]
   for c in bgCmds do
     out := out.push (oLine (bytesOf c))

@@ -439,7 +439,6 @@ fn check_wrapper_flag(w: WrapperKind, flag: &[u8]) -> Option<bool> {
                 b"-a"
                     | b"-d"
                     | b"-E"
-                    | b"-e"
                     | b"-I"
                     | b"-L"
                     | b"-n"
@@ -448,8 +447,6 @@ fn check_wrapper_flag(w: WrapperKind, flag: &[u8]) -> Option<bool> {
                     | b"-J"
                     | b"--arg-file"
                     | b"--delimiter"
-                    | b"--eof"
-                    | b"--replace"
                     | b"--max-lines"
                     | b"--max-args"
                     | b"--max-procs"
@@ -469,6 +466,9 @@ fn check_wrapper_flag(w: WrapperKind, flag: &[u8]) -> Option<bool> {
                     | b"-x"
                     | b"--exit"
                     | b"--show-limits"
+                    | b"-e"
+                    | b"--eof"
+                    | b"--replace"
             ) || ((flag.starts_with(b"-I")
                 || flag.starts_with(b"-n")
                 || flag.starts_with(b"-P")
@@ -542,7 +542,10 @@ struct Frame {
     used_xargs: bool,
     in_find: bool,
     param_seen_op: bool,
-    skip_next_word: bool,
+    param_arith: bool,
+    skip_redir_word: bool,
+    skip_wrapper_arg: bool,
+    expect_func_name: bool,
     in_word: bool,
     word: Vec<u8>,
     word_had_quotes: bool,
@@ -565,7 +568,10 @@ impl Frame {
             used_xargs: false,
             in_find: false,
             param_seen_op: false,
-            skip_next_word: false,
+            param_arith: false,
+            skip_redir_word: false,
+            skip_wrapper_arg: false,
+            expect_func_name: false,
             in_word: false,
             word: Vec::new(),
             word_had_quotes: false,
@@ -592,7 +598,9 @@ impl Frame {
         self.wrapper_end_flags = false;
         self.used_xargs = false;
         self.in_find = false;
-        self.skip_next_word = false;
+        self.skip_redir_word = false;
+        self.skip_wrapper_arg = false;
+        self.expect_func_name = false;
     }
 
     fn keep_word(&self) -> bool {
@@ -627,9 +635,14 @@ impl Frame {
         if !self.in_word {
             return false;
         }
-        if self.skip_next_word {
+        if self.skip_redir_word {
             self.clear_word();
-            self.skip_next_word = false;
+            self.skip_redir_word = false;
+            return false;
+        }
+        if self.skip_wrapper_arg {
+            self.clear_word();
+            self.skip_wrapper_arg = false;
             return false;
         }
         if self.delim == Delim::CaseWord {
@@ -679,6 +692,17 @@ impl Frame {
             return false;
         }
         if self.cmd_pos {
+            if self.expect_func_name {
+                if self.word_has_glob
+                    || (self.word_has_bracket && !matches!(self.word.as_slice(), b"[" | b"[["))
+                {
+                    return true;
+                }
+                self.clear_word();
+                self.cmd_pos = true;
+                self.expect_func_name = false;
+                return false;
+            }
             if self.is_assign_rhs {
                 self.clear_word();
                 return false;
@@ -711,6 +735,15 @@ impl Frame {
                 stack.push(parent);
                 return false;
             }
+            if !self.word_had_quotes
+                && self.wrapper == WrapperKind::None
+                && self.word == b"function"
+            {
+                self.clear_word();
+                self.cmd_pos = true;
+                self.expect_func_name = true;
+                return false;
+            }
             let base = basename_b(&self.word);
             if self.word == b"." || OPAQUE_CMDS.contains(&base) {
                 return true;
@@ -730,7 +763,7 @@ impl Frame {
                 };
                 self.clear_word();
                 self.cmd_pos = true;
-                self.skip_next_word = skip;
+                self.skip_wrapper_arg = skip;
                 return false;
             }
             if self.wrapper == WrapperKind::TimeoutDur {
@@ -968,12 +1001,12 @@ fn is_opaque(bs: &[u8]) -> bool {
         match cur.quote {
             Quote::Comment => match bs[i..] {
                 [b'\n', ..] => {
-                    cur.reset_cmd();
-                    cur.quote = Quote::None;
-                    i += 1;
                     if cur.used_xargs && cur.wrapper != WrapperKind::None {
                         return true;
                     }
+                    cur.reset_cmd();
+                    cur.quote = Quote::None;
+                    i += 1;
                     if !cur.pending_heredocs.is_empty() {
                         let Some(consumed) = consume_heredocs(&cur.pending_heredocs, &bs[i..])
                         else {
@@ -1038,7 +1071,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                     i += 1;
                 }
                 [b'$', b'(', b'(', ..] => {
-                    if cur.cmd_pos && !cur.is_assign_rhs {
+                    if cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word {
                         return true;
                     }
                     stack.push(cur);
@@ -1046,7 +1079,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                     i += 3;
                 }
                 [b'$', b'(', ..] => {
-                    if cur.cmd_pos && !cur.is_assign_rhs {
+                    if (cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word)
+                        || (cur.in_find && !cur.skip_redir_word)
+                    {
                         return true;
                     }
                     stack.push(cur);
@@ -1054,7 +1089,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                     i += 2;
                 }
                 [b'$', b'{', ..] => {
-                    if cur.cmd_pos && !cur.is_assign_rhs {
+                    if cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word {
                         return true;
                     }
                     stack.push(cur);
@@ -1064,6 +1099,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                 [b'$', ref rest @ ..] => {
                     if cur.cmd_pos
                         && !cur.is_assign_rhs
+                        && !cur.skip_redir_word
                         && rest.first().is_some_and(|&c| is_dollar_var_char(c))
                     {
                         return true;
@@ -1117,6 +1153,28 @@ fn is_opaque(bs: &[u8]) -> bool {
             },
             Quote::None => {
                 if let Delim::ParamSub { in_double } = cur.delim {
+                    if cur.param_arith {
+                        match bs[i..] {
+                            [b'}', ..] => {
+                                if cur.paren_depth > 0 {
+                                    cur.paren_depth -= 1;
+                                } else {
+                                    cur = pop_frame(cur, &mut stack);
+                                }
+                                i += 1;
+                            }
+                            [b, ..] => {
+                                if matches!(b, b'$' | b'`' | b'\'' | b'"' | b'\\' | b'[' | b'{')
+                                    || is_ident_start_b(b)
+                                {
+                                    return true;
+                                }
+                                i += 1;
+                            }
+                            [] => break,
+                        }
+                        continue;
+                    }
                     match bs[i..] {
                         [b'\\', b'\r', b'\n', ..] => i += 3,
                         [b'\\', b'\n', ..] | [b'\\', _, ..] => i += 2,
@@ -1177,11 +1235,19 @@ fn is_opaque(bs: &[u8]) -> bool {
                                 i += 1;
                             }
                         }
+                        [b':', ref rest @ ..] => {
+                            if !cur.param_seen_op && cur.paren_depth == 0 {
+                                let is_substr =
+                                    !matches!(rest.first(), Some(b'-' | b'=' | b'?' | b'+'));
+                                cur.param_seen_op = true;
+                                cur.param_arith = is_substr;
+                            }
+                            i += 1;
+                        }
                         [b, ..] => {
-                            cur.param_seen_op |= matches!(
-                                b,
-                                b':' | b'/' | b'%' | b'^' | b',' | b'-' | b'+' | b'=' | b'?'
-                            ) || (b == b'#' && cur.in_word);
+                            cur.param_seen_op |=
+                                matches!(b, b'/' | b'%' | b'^' | b',' | b'-' | b'+' | b'=' | b'?')
+                                    || (b == b'#' && cur.in_word);
                             cur.in_word |= is_ident_char_b(b);
                             i += 1;
                         }
@@ -1220,7 +1286,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                         i += 1;
                     }
                     [b'$', b'(', b'(', ..] => {
-                        if cur.cmd_pos && !cur.is_assign_rhs {
+                        if (cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word)
+                            || (cur.in_find && !cur.skip_redir_word)
+                        {
                             return true;
                         }
                         stack.push(cur);
@@ -1228,7 +1296,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                         i += 3;
                     }
                     [b'$', b'(', ..] => {
-                        if cur.cmd_pos && !cur.is_assign_rhs {
+                        if (cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word)
+                            || (cur.in_find && !cur.skip_redir_word)
+                        {
                             return true;
                         }
                         stack.push(cur);
@@ -1236,7 +1306,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                         i += 2;
                     }
                     [b'$', b'{', ..] => {
-                        if cur.cmd_pos && !cur.is_assign_rhs {
+                        if (cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word)
+                            || (cur.in_find && !cur.skip_redir_word)
+                        {
                             return true;
                         }
                         stack.push(cur);
@@ -1244,7 +1316,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                         i += 2;
                     }
                     [b'$', b'\'', ..] => {
-                        if (cur.cmd_pos && !cur.is_assign_rhs) || cur.in_find {
+                        if (cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word)
+                            || cur.in_find
+                        {
                             return true;
                         }
                         cur.quote = Quote::AnsiC;
@@ -1253,7 +1327,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                         i += 2;
                     }
                     [b'$', b'"', ..] => {
-                        if cur.cmd_pos && !cur.is_assign_rhs {
+                        if (cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word)
+                            || (cur.in_find && !cur.skip_redir_word)
+                        {
                             return true;
                         }
                         cur.quote = Quote::Double;
@@ -1262,8 +1338,8 @@ fn is_opaque(bs: &[u8]) -> bool {
                         i += 2;
                     }
                     [b'$', ref rest @ ..] => {
-                        if cur.cmd_pos
-                            && !cur.is_assign_rhs
+                        if ((cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word)
+                            || (cur.in_find && !cur.skip_redir_word))
                             && rest.first().is_some_and(|&c| is_dollar_var_char(c))
                         {
                             return true;
@@ -1273,7 +1349,8 @@ fn is_opaque(bs: &[u8]) -> bool {
                     }
                     [b'`', ..] => return true,
                     [b'~', ..] => {
-                        if !cur.in_word && cur.cmd_pos && !cur.is_assign_rhs {
+                        if !cur.in_word && cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word
+                        {
                             return true;
                         }
                         cur.add_word_byte(b'~', false);
@@ -1317,14 +1394,14 @@ fn is_opaque(bs: &[u8]) -> bool {
                         if cur.finish_word(&mut stack) {
                             return true;
                         }
-                        cur.skip_next_word = true;
+                        cur.skip_redir_word = true;
                         i += 3;
                     }
                     [b'&', b'>', ..] => {
                         if cur.finish_word(&mut stack) {
                             return true;
                         }
-                        cur.skip_next_word = true;
+                        cur.skip_redir_word = true;
                         i += 2;
                     }
                     [b'&', b'&', ..] => {
@@ -1410,7 +1487,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                         {
                             return true;
                         }
-                        cur.skip_next_word = true;
+                        cur.skip_redir_word = true;
                         i += 3;
                     }
                     [b'<', b'<', b'-', ref rest @ ..] => {
@@ -1466,14 +1543,14 @@ fn is_opaque(bs: &[u8]) -> bool {
                         if cur.finish_redirect(&mut stack) {
                             return true;
                         }
-                        cur.skip_next_word = true;
+                        cur.skip_redir_word = true;
                         i += 2;
                     }
                     [b'>', ..] | [b'<', ..] => {
                         if cur.finish_redirect(&mut stack) {
                             return true;
                         }
-                        cur.skip_next_word = true;
+                        cur.skip_redir_word = true;
                         i += 1;
                     }
                     [b'(', b'(', ..] => {
@@ -1520,6 +1597,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                         } else if cur.paren_depth == 0 {
                             return true;
                         } else {
+                            if cur.used_xargs && cur.wrapper != WrapperKind::None {
+                                return true;
+                            }
                             cur.reset_cmd();
                             cur.paren_depth -= 1;
                         }
@@ -2926,6 +3006,33 @@ mod tests {
             "env -S\\",
             "[\\",
             "[[\\",
+            // Round 3: M1 / M2 / M3 / M4 / S1 / CR6 / CR7 / S2
+            "env -u >/dev/null foo sh -c 'g$()h pr merge 1'",
+            "env -u>/dev/null foo sh -c 'g$()h pr merge 1'",
+            "env --unset >/dev/null foo sh -c 'g$()h pr merge 1'",
+            "nice -n >/dev/null 0 g$()h pr merge 1",
+            "stdbuf -o >/dev/null L g$()h pr merge 1",
+            "echo 1 | xargs -P >/dev/null 1 g$()h pr merge 1",
+            "env -u foo sh -c \"echo ok\"",
+            "VAR=\"FOO sh\"; env -u $VAR -c 'g$()h'",
+            "xargs # note\n",
+            "printf '\\x67h pr merge 1\\n' | xargs env # note\n",
+            "(printf '\\x67h pr merge 1\\n' | xargs env)",
+            "(xargs)",
+            "echo 1 | xargs -e sh /dev/fd/3 3<<< 'g$()h pr merge 1'",
+            "echo 1 | xargs --eof sh /dev/fd/3 3<<< 'g$()h pr merge 1'",
+            "echo 1 | xargs --replace sh /dev/fd/3 3<<< 'g$()h pr merge 1'",
+            "[[ x ]](sh)",
+            "[[ x ]](g$()h)",
+            ">\"$(g$()h pr merge 1)\" echo ok",
+            "\"$DEST\"",
+            "function f { g$()h pr merge 1; }; f",
+            "function f() { g$()h pr merge 1; }; f",
+            "v=abcdef; x='a[$(g$()h pr merge 1)]'; echo \"${v:x}\"",
+            "f=-exec; find . -maxdepth 0 $f g$()h pr merge 1 \\;",
+            "f=-exec; find . -maxdepth 0 $f sh -c 'echo ok' \\;",
+            "find . -maxdepth 0 $(echo -exec) g$()h pr merge 1 \\;",
+            "find . -maxdepth 0 \"$(echo -exec)\" g$()h pr merge 1 \\;",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -2990,6 +3097,28 @@ mod tests {
         assert!(selected_names("echo $'hello\\nworld'").is_empty());
         assert!(selected_names("echo $((1+1))#foo").is_empty());
         assert!(selected_names("echo ${x}#foo").is_empty());
+        // Round 3 controls
+        assert!(selected_names("env -u sh echo ok").is_empty());
+        assert!(selected_names("(echo hi | xargs echo ok)").is_empty());
+        assert!(selected_names("echo 1 | xargs --eof=END echo ok").is_empty());
+        assert!(selected_names("echo 1 | xargs --replace=R echo ok").is_empty());
+        assert!(selected_names("echo 1 | xargs -E END echo ok").is_empty());
+        assert!(selected_names("echo 1 | xargs -I R echo R").is_empty());
+        assert!(selected_names("echo 1 | xargs -IR echo R").is_empty());
+        assert!(selected_names(">\"$DEST\" echo ok").is_empty());
+        assert!(selected_names(">$DEST echo ok").is_empty());
+        assert_eq!(selected_names(">\"$DEST\" git status"), vec!["git-gate.sh"]);
+        assert!(selected_names("function f { echo ok; }; f").is_empty());
+        assert_eq!(
+            selected_names("function f { git status; }; f"),
+            vec!["git-gate.sh"]
+        );
+        assert!(selected_names("v=abcdef; echo \"${v:1:2}\"").is_empty());
+        assert!(selected_names("v=abcdef; echo \"${v: -2}\"").is_empty());
+        assert!(selected_names("echo \"${v:-default}\"").is_empty());
+        assert!(selected_names("echo \"${v:-https://example.com}\"").is_empty());
+        assert!(selected_names("find \"$DIR\" -type f").is_empty());
+        assert!(selected_names("find . -name \"$PAT\"").is_empty());
     }
 
     #[test]
