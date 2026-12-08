@@ -292,6 +292,25 @@ mod net_ipv4 {
             c("global IPv4", "resolver=8.8.8.8", "ipv4"),
             c("括弧内の global IPv4", "dns (8.8.8.8) ok", "ipv4"),
             c("単一ホストの /32 は撃つ", "host 8.8.8.8/32", "ipv4"),
+            c("境界: /33 は CIDR 範囲外なので撃つ", "host 8.8.8.8/33", "ipv4"),
+            c("素の URL 内 IPv4 は撃つ", "https://34.117.59.81/users", "ipv4"),
+            c("URL 内の数字パス (/10/users) を CIDR と誤認しない", "https://34.117.59.81/10/users", "ipv4"),
+            c("URL 内の数字パス (/0/users) を CIDR と誤認しない", "https://34.117.59.81/0/users", "ipv4"),
+            c("URL 内のパス (/10users) を CIDR と誤認しない", "https://34.117.59.81/10users", "ipv4"),
+            c("URL 内のクエリ付き数字パス (/10?v=1)", "https://34.117.59.81/10?v=1", "ipv4"),
+            c("URL 内の拡張子付き数字パス (/10.json)", "https://34.117.59.81/10.json", "ipv4"),
+            c("URL 内の末尾数字パス (https://.../10)", "https://34.117.59.81/10", "ipv4"),
+            c("URL 内の /32 パス", "https://34.117.59.81/32/users", "ipv4"),
+            c("URL 内の /33 パス", "https://34.117.59.81/33/users", "ipv4"),
+            c("userinfo 付き URL の末尾数字パス (https://user:pass@.../10)", "https://alice:s3cr3t@34.117.59.81/10", "ipv4"),
+            c("userinfo 付き URL の末尾 /0 (redis://default@.../0)", "redis://default@34.117.59.81/0", "ipv4"),
+            c("空ユーザー名 userinfo 付き URL の末尾 /0 (redis://:pw@.../0)", "redis://:mysecretpw@34.117.59.81/0", "ipv4"),
+            c("スキーム無し IPv4 の数字パス (/10/users)", "34.117.59.81/10/users", "ipv4"),
+            c("スキーム無し IPv4 の拡張子付き数字パス (/10.json)", "34.117.59.81/10.json", "ipv4"),
+            c("スキーム無し IPv4 のクエリ付き数字パス (/10?v=1)", "34.117.59.81/10?v=1", "ipv4"),
+            c("スキーム無し IPv4 のパス (/10users)", "34.117.59.81/10users", "ipv4"),
+            c("先頭ゼロ付き不正 CIDR (/08)", "34.117.59.81/08", "ipv4"),
+            c("先頭ゼロ付き不正 CIDR (/00)", "34.117.59.81/00", "ipv4"),
             c("RFC 1918 private", "gateway 192.168.1.1", "none"),
             c("RFC 1918 private (10/8)", "gateway 10.0.0.1", "none"),
             c("loopback", "bind 127.0.0.1", "none"),
@@ -303,7 +322,15 @@ mod net_ipv4 {
             c("RFC 5737 TEST-NET-3", "host 203.0.113.9", "none"),
             c("バージョン文字列", "installed v1.2.3.4 today", "none"),
             c("5 つ組 (8.8.8.8.1) は撃たない", "ver 8.8.8.8.1", "none"),
+            c("CIDR 表記 (/0) は範囲の記述で撃たない", "route 8.8.8.0/0 via gw", "none"),
+            c("CIDR 表記 (/8) は範囲の記述で撃たない", "route 34.0.0.0/8 via gw", "none"),
             c("CIDR 表記 (/24) は範囲の記述で撃たない", "route 8.8.8.0/24 via gw", "none"),
+            c("CIDR 境界 (/31) は範囲の記述で撃たない", "route 8.8.8.0/31 via gw", "none"),
+            c("URL パス配下の CIDR は誤検出しない", "https://example.com/cidr/8.8.8.0/24", "none"),
+            c("コメント風の //8.8.8.0/24 は CIDR のまま撃たない", "//8.8.8.0/24", "none"),
+            c("クエリ内 user@ 風の後の CIDR は誤検出しない", "https://example.com?email=a@8.8.8.0/24", "none"),
+            c("CIDR 表記 (文末ピリオド) は範囲の記述で撃たない", "Allow 8.8.8.0/24.", "none"),
+            c("CIDR 表記 (カンマ区切り) は範囲の記述で撃たない", "cidr=8.8.8.0/24, 8.8.4.0/24", "none"),
         ]
     }
     stop_pass!();
@@ -317,6 +344,25 @@ mod net_ipv6 {
             c("global unicast IPv6", "aaaa 2606:4700:4700::1111 bbbb", "ipv6"),
             c("Google DNS IPv6", "nameserver 2001:4860:4860::8888", "ipv6"),
             c("単一ホストの /128 は撃つ", "host 2001:4860:4860::8888/128", "ipv6"),
+            c("global unicast IPv6 (大文字 hex)", "nameserver 2001:4860:4860::8888".to_uppercase(), "ipv6"),
+            c("IPv4-mapped IPv6 (ドット形は net-ipv4 で撃つ)", "::ffff:8.8.8.8", "ipv4"),
+            c("IPv4-mapped IPv6 (16進圧縮形)", "::ffff:0808:0808", "ipv6"),
+            c("IPv4-mapped IPv6 (16進大文字)", "::FFFF:0808:0808", "ipv6"),
+            c("IPv4-mapped IPv6 (16進先頭ゼロ省略)", "::ffff:808:808", "ipv6"),
+            c("IPv4-mapped IPv6 (16進非圧縮形)", "0:0:0:0:0:ffff:0808:0808", "ipv6"),
+            c("IPv4-mapped IPv6 (16進 /128)", "::ffff:0808:0808/128", "ipv6"),
+            c("スキーム無し IPv6 の数字パス (/10/users)", "2001:4860:4860::8888/10/users", "ipv6"),
+            c("全角数字が続く CIDR 境界 (/123４)", "2606:4700:4700::1111/123\u{FF14}", "ipv6"),
+            c("先頭ゼロ付き不正 IPv6 CIDR (/08)", "2606:4700:4700::1111/08", "ipv6"),
+            c("IPv4-mapped IPv6 (private 10/8 16進)", "::ffff:0a00:0001", "none"),
+            c("IPv4-mapped IPv6 (private 192.168/16 16進)", "::ffff:c0a8:0101", "none"),
+            c("IPv4-mapped IPv6 (loopback 16進)", "::ffff:7f00:0001", "none"),
+            c("IPv4-mapped IPv6 (link-local 16進)", "::ffff:a9fe:0101", "none"),
+            c("IPv4-mapped IPv6 (CIDR /96)", "::ffff:0:0/96", "none"),
+            c("IPv4-mapped IPv6 (CIDR /120)", "::ffff:0808:0800/120", "none"),
+            c("loopback 非圧縮形", "0:0:0:0:0:0:0:1", "none"),
+            c("link-local 大文字", "FE80::1", "none"),
+            c("ULA 大文字", "FD00::1", "none"),
             c("RFC 3849 文書用", "doc addr 2001:db8::1", "none"),
             c("link-local", "iface fe80::1", "none"),
             c("ULA", "ula fd00::1", "none"),
@@ -328,6 +374,7 @@ mod net_ipv6 {
             c("bash 部分文字列展開", r#"short_uuid="${target_uuid:0:8}""#, "none"),
             c("CIDR 表記 (2000::/3) は範囲の記述で撃たない", "global unicast is 2000::/3", "none"),
             c("CIDR 表記 (/32) は範囲の記述で撃たない", "prefix 2001:4860::/32", "none"),
+            c("IPv6 CIDR 境界 (/127) は範囲の記述で撃たない", "prefix 2001:4860:4860::/127", "none"),
         ]
     }
     stop_pass!();
@@ -337,12 +384,67 @@ mod email {
     use super::*;
 
     fn cases() -> Vec<Case> {
+        let prod_mail = cat(&["alice", "@", "corp.example-prod.io"]);
+        let auth_url = cat(&["https://alice:s3cr3t", "@", "corp.example-prod.io:8080/api"]);
         vec![
             c("実メールアドレス", format!("contact {} for detail", mail()), "email"),
             c("mailto: 内のメールアドレス", format!("mailto:{}", mail()), "email"),
+            c("素のメールアドレス (example-prod.io)", format!("contact {prod_mail}"), "email"),
+            c("email:password 形式 (英数字)", format!("{prod_mail}:s3cr3t"), "email"),
+            c("email:password 形式 (記号・英数字混在)", format!("{prod_mail}:P4ssw0rd_99!"), "email"),
+            c("認証付き URL の port 付きホスト", auth_url, "email"),
+            c("認証付きポート付き HTTPS Git URL (.git 終端)", cat(&["https://alice:s3cr3t", "@", "corp.example-prod.io:8080/org/repo.git"]), "email"),
+            c("認証付きポート付き GitHub URL (.git 終端)", cat(&["https://alice:s3cr3t", "@", "github.com:443/org/repo.git"]), "email"),
+            c("認証付きポート付き URL (.git クエリ終端)", cat(&["https://alice:s3cr3t", "@", "corp.example-prod.io:8080/api?ref=foo.git"]), "email"),
+            c("認証付き空ポート URL (:/api/v1)", cat(&["https://alice:s3cr3t", "@", "corp.example-prod.io:/api/v1"]), "email"),
+            c("email:password 形式 (禁止記号 + .git)", format!("{prod_mail}:P4ss!@#$.git"), "email"),
+            c("email:password 形式 (.git 単体)", format!("{prod_mail}:.git"), "email"),
+            c("email:password 形式 (/ と途中 ; の混在)", format!("{prod_mail}:P4ss/w0rd;99!"), "email"),
+            c("email:password 形式 (* と途中 ; の混在)", format!("{prod_mail}:*;P4ssw0rd!"), "email"),
+            c("email:password 形式 (/ と記号の混在)", format!("{prod_mail}:P4ss/w0rd!"), "email"),
+            c("email: 単独スラッシュは SSH パスとみなさない", format!("{prod_mail}:/"), "email"),
+            c("email: // 始まりは SSH パスとみなさない", format!("{prod_mail}://foo"), "email"),
+            c("email: 途中の // は SSH パスとみなさない", format!("{prod_mail}:foo//bar"), "email"),
+            c("mailto: 後ろの :a/b は SSH パスとみなさない", format!("mailto:{prod_mail}:a/b"), "email"),
+            c("+ サブアドレス付きメールの :a/b", cat(&["alice+ops", "@", "corp.example-prod.io:a/b"]), "email"),
+            c("認証付き ssh:// URL はメールとして検出する", cat(&["ssh://alice:s3cr3t", "@", "corp.example-prod.io:2222/srv/app"]), "email"),
+            c("認証付き空ユーザ URL (:pw@host)", cat(&["https://:Str0ngPass", "@", "corp.example-prod.io:8080/org/repo.git"]), "email"),
+            c("認証付き複数コロン userinfo URL", cat(&["https://alice:pw1:Str0ngPass", "@", "corp.example-prod.io:8080/org/repo.git"]), "email"),
+            c("クエリ内の実メールアドレスは検出を維持する", format!("https://docs.corp.io/?email={prod_mail}"), "email"),
+            c("クエリ内の git@github.com は VCS 除外を維持する", "link https://docs.corp.io/?remote=git@github.com:owner/repo end", "none"),
+            c("スラッシュなしクエリ内の git@github.com も VCS 除外を維持する", "https://docs.corp.io?remote=git@github.com:owner/repo", "none"),
+            c("フラグメント内の git@github.com も VCS 除外を維持する", "https://docs.corp.io/#remote=git@github.com:owner/repo", "none"),
+            c("パス内の git@github.com も VCS 除外を維持する", "https://docs.corp.io/path/git@github.com:owner/repo", "none"),
+            c("クエリ内の独自ホスト scp 記法 (remote=)", "https://docs.corp.io/?remote=git@git.example-corp.io:owner/repo", "none"),
+            c("クエリ内の独自ホスト scp 記法 (src=)", "https://docs.corp.io/?src=git@git.example-corp.io:owner/repo", "none"),
+            c("スラッシュなしクエリ内の独自ホスト scp 記法", "https://docs.corp.io?remote=git@git.example-corp.io:owner/repo", "none"),
+            c("パス越しの独自ホスト scp 記法", "https://docs.corp.io/remote/git@git.example-corp.io:owner/repo", "none"),
+            c("フラグメント越しの独自ホスト scp 記法", "https://docs.corp.io/#remote=git@git.example-corp.io:owner/repo", "none"),
+            c("クエリ内の独自ホスト scp 絶対パス", "https://docs.corp.io/?remote=deploy@host.example-corp.io:/srv/app/conf", "none"),
+            c("パス越しの独自ホスト scp 絶対パス", "https://docs.corp.io/remote/deploy@host.example-corp.io:/srv/app/conf", "none"),
+            c("フラグメント越しの独自ホスト scp 絶対パス", "https://docs.corp.io/#remote=deploy@host.example-corp.io:/srv/app/conf", "none"),
+            c("大文字 scheme 配下の独自ホスト scp 記法", "HTTPS://docs.corp.io/?remote=git@git.example-corp.io:owner/repo", "none"),
+            c("1 行に複数 scheme を含む独自ホスト scp 記法", "https://a.io/?u=https://docs.corp.io/?remote=git@git.example-corp.io:owner/repo", "none"),
+            c("git+ssh:// URL (ポート付き・.git なし)", "git clone git+ssh://git@git.example-corp.io:2222/owner/repo", "none"),
+            c("大文字 SSH:// URL (ポート付き・.git なし)", "git clone SSH://git@git.example-corp.io:2222/owner/repo", "none"),
+            c("クエリ内の実メールアドレス (?next=)", format!("https://example.com/?next={}", cat(&["alice", "@", "corp.io"])), "email"),
+            c("クエリ内 mailto: の後ろの :a/b はメールとして検出する", format!("https://docs.corp.io/?u=mailto:{prod_mail}:a/b"), "email"),
+            c("クエリ内 + サブアドレス付きメールの :a/b は検出する", cat(&["https://docs.corp.io/?u=alice+ops", "@", "corp.example-prod.io:a/b"]), "email"),
+            c("認証なし https://git@github.com は VCS 除外を維持する", "https://git@github.com:443/org/repo.git", "none"),
             c("SSH URL の git@github.com", "git clone git@github.com:example/repo.git ./repo", "none"),
+            c("SSH URL (独自ホスト owner/repo)", "git clone git@git.example-corp.io:owner/repo", "none"),
+            c("SSH URL (独自ホスト .git 終端)", "git clone git@git.example-corp.io:myrepo.git", "none"),
+            c("SSH URL (scp 絶対パス)", "scp deploy@host.example-corp.io:/srv/app/conf .", "none"),
+            c("SSH URL (scp ホームパス)", "scp deploy@host.example-corp.io:~/data/file .", "none"),
+            c("SSH URL (scp 相対パス)", "scp deploy@host.example-corp.io:./local/file .", "none"),
+            c("SSH URL (scp ホームルート)", "scp deploy@host.example-corp.io:~/ .", "none"),
+            c("SSH URL (scp カレントルート)", "scp deploy@host.example-corp.io:./ .", "none"),
+            c("SSH URL (scp 親ルート)", "scp deploy@host.example-corp.io:../ .", "none"),
             c("SSH URL の case パターン", "  git@github.com:*)", "none"),
+            c("SSH URL の case パターン (独自ホスト)", "  git@git.example-corp.io:*)", "none"),
             c("SSH URL の変数展開", r#"  repo="${url#git@github.com:}""#, "none"),
+            c("ssh:// URL (ポート付き・.git なし)", "git clone ssh://git@git.example-corp.io:2222/owner/repo", "none"),
+            c("ssh:// URL (任意ユーザ・ポート付き)", "ssh://deploy@host.example-corp.io:22/srv/app", "none"),
             c("noreply 系", "Co-Authored-By: Claude <noreply@anthropic.com>", "none"),
             c("noreply 系 (ハイフン付き、大文字小文字)", format!("From: Do-Not-Reply@{}{}", "fixture-corp", ".io"), "none"),
             c("RFC 2606 予約ドメイン", r#"git config user.email "test@example.com""#, "none"),
@@ -554,6 +656,10 @@ mod prefix_rules {
             c("stripe: sk_live_", format!("KEY={}{}", cat(&["sk_", "live_"]), gen(ALNUM, 24, 312)), "stripe"),
             c("pem: RSA PRIVATE KEY の header", pem(" RSA"), "pem"),
             c("pem: 種別無しの PRIVATE KEY の header", pem(""), "pem"),
+            c("pem: PGP PRIVATE KEY BLOCK の header", cat(&["-----BEGIN", " PGP", " PRIVATE", " KEY BLOCK-----"]), "pem"),
+            c("pem: SSH2 ENCRYPTED PRIVATE KEY の header", cat(&["-----BEGIN", " SSH2 ENCRYPTED", " PRIVATE", " KEY-----"]), "pem"),
+            c("pem: RFC 4716 SSH2 ENCRYPTED PRIVATE KEY (4-dash + space)", cat(&["---- BEGIN", " SSH2 ENCRYPTED", " PRIVATE", " KEY ----"]), "pem"),
+            c("pem: ハイフン入りラベル (RSA-PSS PRIVATE KEY)", cat(&["-----BEGIN", " RSA-PSS", " PRIVATE", " KEY-----"]), "pem"),
             c("jwt: 3 部構成", format!("Authorization: Bearer {}", jwt(320)), "jwt"),
             c("npm: npm_ (36 桁)", format!("NPM={npm}{}", gen(ALNUM, 36, 321)), "npm"),
             c("aws-session-token: キー名付き", format!("aws_session_token={st}"), "aws-session-token"),
@@ -573,6 +679,9 @@ mod prefix_rules {
             c("llm-key: 短い値は撃たない", format!("KEY={sk}short"), "none"),
             c("llm-key: 語の途中の sk- は撃たない", "risk-assessment-framework-document", "none"),
             c("pem: 公開鍵 / 証明書は撃たない", "-----BEGIN CERTIFICATE-----", "none"),
+            c("pem: PGP 公開鍵ブロックは撃たない", "-----BEGIN PGP PUBLIC KEY BLOCK-----", "none"),
+            c("pem: SSH2 公開鍵は撃たない", "-----BEGIN SSH2 PUBLIC KEY-----", "none"),
+            c("pem: RFC 4716 SSH2 公開鍵 (4-dash + space) は撃たない", "---- BEGIN SSH2 PUBLIC KEY ----", "none"),
             c("jwt: 2 部構成は撃たない", format!("t {}{}.{}{}", cat(&["ey", "J"]), gen(URLSAFE, 20, 320), cat(&["ey", "J"]), gen(URLSAFE, 20, 321)), "none"),
             c("npm: 35 桁は撃たない", format!("NPM={npm}{}", gen(ALNUM, 35, 321)), "none"),
             c("npm: 37 桁は撃たない (後ろの境界)", format!("NPM={npm}{}", gen(ALNUM, 37, 321)), "none"),
@@ -761,6 +870,10 @@ fn diff_cases_rust_only() -> Vec<DiffCase> {
         ("tab の後ろに文字がある /dev/null は別名の file として走査する", r, "+++ /dev/null\tx\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("/dev/null", 1)]),
         // SS-5: 従来の実装は hunk 後の +++ で path を切り替えるが、Rust 実装は最初の path を保つ
         ("hunk が終わった後の +++ では path を切り替えない", r, "+++ b/a.md\n@@ -0,0 +1 @@\n+x\n+++ b/b.md\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("a.md", 1)]),
+        ("i/ 接頭辞も剥がす", r, "+++ i/f.md\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("f.md", 1)]),
+        ("mnemonicPrefix (i/) でも docs/** の exempt が効く", "example/docs", "+++ i/docs/sample.md\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![]),
+        ("対照: b/ で docs/** の exempt が効く", "example/docs", "+++ b/docs/sample.md\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![]),
+        ("対照: i/ でも exempt 外は止める", "example/docs", "+++ i/src/sample.md\n@@ -0,0 +1 @@\n+8.8.8.8\n", vec![("src/sample.md", 1)]),
     ]
 }
 
@@ -1037,6 +1150,47 @@ fn identifier_values_are_not_masked() {
         let ok = got.as_ref().is_some_and(|f| f["class"] == class && f["rule"] == rule && f["value"] == value);
         if !ok {
             ng.push(format!("  NG {class}/{rule}: 期待 値 {value} そのまま / 実際 {}", got.map_or("検出なし".into(), |f| f.to_string())));
+        }
+    }
+    assert!(ng.is_empty(), "{} 件失敗\n{}", ng.len(), ng.join("\n"));
+}
+
+#[test]
+fn url_userinfo_password_email_value_is_masked() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let p = t.file("policy.json", &policy_json().to_string());
+    let pw = gen(ALNUM, 10, 420);
+    let short_pw = gen(ALNUM, 6, 421);
+    let prod_mail = cat(&["alice", "@", "corp.example-prod.io"]);
+    let pw_prefix: String = pw.chars().take(6).collect();
+    let cases = [
+        ("HTTPS 認証付き URL (独自ホスト)", cat(&["git clone https://alice:", &pw, "@", "corp.example-prod.io:8080/org/repo.git"]), format!("{pw_prefix}…@corp.example-prod.io"), Some(pw.clone())),
+        ("HTTPS 認証付き URL (空ポート :/api/v1)", cat(&["https://alice:", &pw, "@", "corp.example-prod.io:/api/v1"]), format!("{pw_prefix}…@corp.example-prod.io"), Some(pw.clone())),
+        ("HTTPS 認証付き URL (github.com)", cat(&["https://alice:", &pw, "@", "github.com:443/org/repo.git"]), format!("{pw_prefix}…@github.com"), Some(pw.clone())),
+        ("HTTPS 認証付き URL (6 文字以下は … のみ)", cat(&["https://alice:", &short_pw, "@", "corp.example-prod.io:8080/org/repo.git"]), "…@corp.example-prod.io".to_string(), Some(short_pw.clone())),
+        ("HTTPS 認証付き URL (空ユーザ :pw@host)", cat(&["https://:", &pw, "@", "corp.example-prod.io:8080/org/repo.git"]), format!("{pw_prefix}…@corp.example-prod.io"), Some(pw.clone())),
+        ("HTTPS 認証付き URL (複数コロン userinfo)", cat(&["https://alice:pw1:", &pw, "@", "corp.example-prod.io:8080/org/repo.git"]), format!("{pw_prefix}…@corp.example-prod.io"), Some(pw.clone())),
+        ("ssh:// 認証付き URL", cat(&["ssh://alice:", &short_pw, "@", "corp.example-prod.io:2222/srv/app"]), "…@corp.example-prod.io".to_string(), Some(short_pw.clone())),
+        ("通常メールは value 不変", format!("contact {prod_mail} now"), prod_mail.clone(), None),
+        ("クエリ内メールは value 不変", format!("https://docs.corp.io/?email={prod_mail}"), prod_mail.clone(), None),
+        ("クエリ内コロン付きメールは value 不変", cat(&["https://docs.corp.io/?a=foo:", &prod_mail]), prod_mail.clone(), None),
+        ("パスワード無し user@ URL は value 不変", cat(&["https://", &prod_mail, ":8080/api"]), prod_mail, None),
+    ];
+    let mut ng = Vec::new();
+    for (desc, line, want_value, secret) in cases {
+        let out = scan(&p, "example/repo", &format!("+++ b/f.md\n@@ -0,0 +1 @@\n+{line}\n"));
+        let got = findings(&out).and_then(|f| f.first().cloned());
+        let ok = got.as_ref().is_some_and(|f| {
+            f["class"] == "email"
+                && f["rule"] == "email"
+                && f["value"] == want_value
+                && secret.as_ref().is_none_or(|s| !f["value"].as_str().is_some_and(|v| v.contains(s)))
+        });
+        if !ok {
+            ng.push(format!("  NG {desc}: 期待 email/email 値 {want_value} / 実際 {}", got.map_or("検出なし".into(), |f| f.to_string())));
         }
     }
     assert!(ng.is_empty(), "{} 件失敗\n{}", ng.len(), ng.join("\n"));

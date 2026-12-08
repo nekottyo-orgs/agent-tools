@@ -15,7 +15,7 @@
 //     `(?i)` を掛けてはいけない (ENV_NAME_RE)
 //   - Python の `$` は末尾の改行にも当たるが、走査する行は改行を含まないので差は出ない
 
-use crate::secret_scan::{shannon_entropy, Entropy};
+use crate::secret_scan::{mask_prefix, shannon_entropy, Entropy};
 use fancy_regex::{Captures, Regex};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::rc::Rc;
@@ -162,9 +162,9 @@ fn check_ipv4(raw: &str) -> bool {
 fn check_ipv6(raw: &str) -> bool {
     let Ok(a) = raw.split('%').next().unwrap_or("").parse::<Ipv6Addr>() else { return false };
     let ip = u128::from(a);
-    // IANA が global unicast に割り当てている唯一の範囲 (2000::/3, RFC 4291 §2.4)。
-    // is_global 単独では abc::def や dead::beef、multicast、NAT64 を撃ってしまうため AND を取る
-    is_global6(ip) && ip >> 125 == 1
+    // IANA が global unicast に割り当てている唯一の範囲 (2000::/3, RFC 4291 §2.4) と
+    // IPv4-mapped (::ffff:0:0/96) を通す。is_global6 単独では abc::def や dead::beef、multicast、NAT64 を撃ってしまうため絞る
+    is_global6(ip) && (ip >> 125 == 1 || ip >> 32 == 0xFFFF)
 }
 
 fn check_aws_account(account: &str) -> bool {
@@ -176,14 +176,105 @@ fn check_aws_account(account: &str) -> bool {
     account.chars().collect::<std::collections::HashSet<_>>().len() > 4
 }
 
-fn check_email(local: &str, domain: &str, rest: &str) -> bool {
-    let domain_lower = domain.to_lowercase();
-    // SSH URL 形 (`git@github.com:owner/repo`)。直後がパス区切りの `:`
-    let mut rc = rest.chars();
-    if rc.next() == Some(':') && rc.next().is_some_and(|c| c.is_ascii_alphanumeric() || "._~*}-".contains(c)) {
+fn before_token(before: &str) -> &str {
+    before.rsplit(|c: char| c.is_whitespace() || "\"'<>([{|".contains(c)).next().unwrap_or("")
+}
+
+/// `before` の直前トークンが `<scheme>://<after>` を含めば `(scheme, after)` を返す (RFC 3986 §3.1)。
+fn split_url_scheme_before(before: &str) -> Option<(&str, &str)> {
+    let tok = before_token(before);
+    let (prefix, after) = tok.rsplit_once("://")?;
+    let scheme_len = prefix
+        .bytes()
+        .rev()
+        .take_while(|b| b.is_ascii_alphanumeric() || b"+.-".contains(b))
+        .count();
+    let scheme = &prefix[prefix.len() - scheme_len..];
+    scheme.as_bytes().first().is_some_and(u8::is_ascii_alphabetic).then_some((scheme, after))
+}
+
+/// `before` が URL authority 内 (`scheme://` の直後で `/`・`?`・`#` を越えていない) なら `(scheme, after)` を返す。
+fn url_authority_after(before: &str) -> Option<(&str, &str)> {
+    split_url_scheme_before(before).filter(|(_, after)| !after.contains(['/', '?', '#']))
+}
+
+/// `before` が URL authority 末尾 (`scheme://` または `scheme://userinfo@`) を指しているか。
+/// パス部の `/` やクエリ `?`・フラグメント `#` を越えた先の CIDR を URL ホストと誤認しない。
+fn is_url_host(before: &str) -> bool {
+    url_authority_after(before).is_some_and(|(_, after)| after.is_empty() || after.ends_with('@'))
+}
+
+/// `before` が URL authority 内の userinfo パスワード部 (`scheme://[user]:<pw>@...`) を指しているか。
+fn is_url_userinfo_password(before: &str) -> bool {
+    url_authority_after(before).is_some_and(|(_, after)| after.contains(':'))
+}
+
+fn scp_rest_token(after: &str) -> &str {
+    after
+        .split(char::is_whitespace)
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(|c| "\"'`)]}>,;".contains(c))
+}
+
+/// scp-like な SSH 指定 (`git@host:owner/repo`, `user@host:~/path`, `user@host:/path`, `user@host:repo.git` 等) か。
+/// `email:password` (例: `alice@example.com:s3cr3t`) を誤認しないよう、パスと断定できる形に限る。
+fn is_ssh_scp_rest(rest: &str) -> bool {
+    let Some(after) = rest.strip_prefix(':') else { return false };
+    let token = scp_rest_token(after);
+    if token.is_empty() {
         return false;
     }
-    if local.to_lowercase() == "git" && VCS_SSH_HOSTS.contains(&domain_lower.as_str()) {
+    if token == "*" {
+        return true;
+    }
+    if !token.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~/-".contains(&b)) || token.contains("//") {
+        return false;
+    }
+    if token.starts_with('/') {
+        return token.len() > 1;
+    }
+    if token.starts_with("~/") || token.starts_with("./") || token.starts_with("../") {
+        return true;
+    }
+    match token.split_once('/') {
+        Some((head, tail)) => !head.is_empty() && !tail.is_empty() && !head.bytes().all(|b| b.is_ascii_digit()),
+        None => token.len() > 4 && token.ends_with(".git"),
+    }
+}
+
+/// `ssh://` / `git+ssh://` (パスワード無し) の後ろが URL 終端・パス・数値ポート+パスか。
+fn is_ssh_url_rest(rest: &str) -> bool {
+    if rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || "\"'<>)]},;/".contains(c)) {
+        return true;
+    }
+    let Some(after) = rest.strip_prefix(':') else { return false };
+    let token = scp_rest_token(after);
+    let port = token.split('/').next().unwrap_or("");
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && !token.contains("//")
+        && token.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~/-".contains(&b))
+}
+
+fn check_email(local: &str, domain: &str, before: &str, rest: &str) -> bool {
+    let domain_lower = domain.to_lowercase();
+    let scheme_ctx = url_authority_after(before);
+    if let Some((scheme, after)) = scheme_ctx {
+        if after.is_empty()
+            && (scheme.eq_ignore_ascii_case("ssh") || scheme.eq_ignore_ascii_case("git+ssh"))
+            && is_ssh_url_rest(rest)
+        {
+            return false;
+        }
+    } else if !before_token(before).to_ascii_lowercase().ends_with("mailto:")
+        && !local.contains('+')
+        && is_ssh_scp_rest(rest)
+    {
+        return false;
+    }
+    let has_userinfo_prefix = scheme_ctx.is_some_and(|(_, after)| !after.is_empty());
+    if !has_userinfo_prefix && local.to_lowercase() == "git" && VCS_SSH_HOSTS.contains(&domain_lower.as_str()) {
         return false;
     }
     if RESERVED_DOMAINS.contains(&domain_lower.as_str()) {
@@ -240,7 +331,18 @@ fn rule(class: &'static str, id: &'static str, pattern: &str, check: Check) -> R
 /// これが無いと、予約レンジを説明する文書やコード内の 2000::/3 のような記述を自分自身の gate が撃つ。
 fn is_network_notation(cidr: &Regex, rest: &str, full_bits: u32) -> bool {
     let Ok(Some(m)) = cidr.captures(rest) else { return false };
-    m.get(1).is_some_and(|d| d.as_str().chars().fold(0u32, |a, c| a * 10 + nd_value(c)) < full_bits)
+    m.get(1).is_some_and(|d| {
+        let mut chars = d.as_str().chars();
+        // 先頭ゼロの複数桁 (/00, /08 等) は有効な CIDR 表記ではない
+        if chars.next().is_some_and(|c| nd_value(c) == 0) && chars.next().is_some() {
+            return false;
+        }
+        d.as_str().chars().fold(0u32, |a, c| a * 10 + nd_value(c)) < full_bits
+    })
+}
+
+fn before_of<'a>(c: &Captures<str>, line: &'a str) -> &'a str {
+    &line[..c.get(0).map_or(0, |m| m.start())]
 }
 
 fn rest_of<'a>(c: &Captures<str>, line: &'a str) -> &'a str {
@@ -249,7 +351,7 @@ fn rest_of<'a>(c: &Captures<str>, line: &'a str) -> &'a str {
 
 pub fn build(entropy: &Entropy) -> Vec<Rule> {
     let ent = |key: &str, default: f64| entropy.get(key, default);
-    let cidr = Rc::new(re(r"^/(\d{1,3})(?![0-9])"));
+    let cidr = Rc::new(re(r"^/(\d{1,3})(?![\dA-Za-z_/?#%&=+~-]|\.[0-9A-Za-z_/-])"));
     let (cidr4, cidr6) = (cidr.clone(), cidr);
 
     let mac_check: Check = Box::new(|c, _| check_mac(group(c, 1)).then(|| group(c, 1).to_string()));
@@ -260,14 +362,22 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
         (v.chars().any(|x| matches!(x, 'A'..='F' | 'a'..='f')) && check_mac(v)).then(|| v.to_string())
     });
     let ipv4_check: Check = Box::new(move |c, line| {
-        (!is_network_notation(&cidr4, rest_of(c, line), 32) && check_ipv4(group(c, 1))).then(|| group(c, 1).to_string())
+        ((is_url_host(before_of(c, line)) || !is_network_notation(&cidr4, rest_of(c, line), 32)) && check_ipv4(group(c, 1)))
+            .then(|| group(c, 1).to_string())
     });
     let ipv6_check: Check = Box::new(move |c, line| {
         (!is_network_notation(&cidr6, rest_of(c, line), 128) && check_ipv6(group(c, 1))).then(|| group(c, 1).to_string())
     });
     let email_check: Check = Box::new(|c, line| {
         let (local, domain) = (group(c, 1), group(c, 2));
-        check_email(local, domain, rest_of(c, line)).then(|| format!("{local}@{domain}"))
+        let before = before_of(c, line);
+        check_email(local, domain, before, rest_of(c, line)).then(|| {
+            if is_url_userinfo_password(before) {
+                format!("{}@{domain}", mask_prefix(local))
+            } else {
+                format!("{local}@{domain}")
+            }
+        })
     });
     let arn_account: Check = Box::new(|c, _| check_aws_account(group(c, 1)).then(|| group(c, 1).to_string()));
     let sas: Check = Box::new(|c, line| {
@@ -313,7 +423,12 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
         rule("credential", "slack", r"xox[abprs]-[0-9A-Za-z-]{10,}", plain()),
         rule("credential", "llm-key", r"(?<![A-Za-z0-9_-])sk-(?:ant-)?[A-Za-z0-9_-]{20,}", plain()),
         rule("credential", "stripe", r"(?<![A-Za-z0-9_])(?:sk|rk)_(?:live|test)_[0-9a-zA-Z]{20,}", plain()),
-        rule("credential", "pem", r"-----BEGIN(?: [A-Z]+)* PRIVATE KEY-----", plain()),
+        rule(
+            "credential",
+            "pem",
+            r"(?:-----BEGIN(?: [A-Z0-9]+(?:-[A-Z0-9]+)*)* PRIVATE KEY(?: BLOCK)?-----|---- BEGIN(?: [A-Z0-9]+(?:-[A-Z0-9]+)*)* PRIVATE KEY(?: BLOCK)? ----)",
+            plain(),
+        ),
         rule(
             "credential",
             "jwt",
@@ -529,7 +644,49 @@ mod tests {
         assert!(check_mac("a4:83:e7:11:22:33") && check_mac("A4-83-E7-11-22-33"));
         assert!(!check_mac("01:00:5e:00:00:01") && !check_mac("00:00:5e:00:53:01") && !check_mac("0:0:0:0:0:0"));
         assert!(!check_aws_account("123456789012") && !check_aws_account("111122223333") && check_aws_account("493827160529"));
-        assert!(!check_email("git", "GitHub.com", "") && !check_email("a", "b.io", "") && check_email("alice", "corp.io", ""));
-        assert!(!check_email("alice", "corp.io", ":path") && check_email("alice", "corp.io", ": x"));
+        assert!(!check_email("git", "GitHub.com", "", "") && !check_email("a", "b.io", "", "") && check_email("alice", "corp.io", "", ""));
+        assert!(check_email("alice", "corp.io", "", ":s3cr3t") && check_email("alice", "corp.io", "", ": x"));
+        assert!(check_email("alice", "corp.io", "", ":8080/api"));
+        assert!(check_email("alice", "corp.io", "", ":8080/org/repo.git") && check_email("alice", "corp.io", "", ":.git"));
+        assert!(check_email("alice", "corp.io", "", ":P4ss/w0rd;99!") && check_email("alice", "corp.io", "", ":*;P4ssw0rd!"));
+        assert!(check_email("s3cr3t", "corp.io", "https://alice:", ":/api/v1"));
+        assert!(!check_email("alice", "corp.io", "", ":owner/repo") && !check_email("alice", "corp.io", "", ":/srv/repo"));
+        assert!(!check_email("alice", "corp.io", "", ":~/repo") && !check_email("alice", "corp.io", "", ":repo.git"));
+        assert!(!check_email("git", "corp.io", "ssh://", ":2222/owner/repo"));
+        assert!(check_email("s3cr3t", "corp.io", "ssh://alice:", ":2222/owner/repo"));
+        assert!(is_url_host("https://") && is_url_host("https://alice:s3cr3t@") && is_url_host("redis://:pw@"));
+        assert!(!is_url_host("https://example.com/cidr/") && !is_url_host("//") && !is_url_host("https://example.com?a@"));
+        assert!(!check_email("git", "github.com", "https://docs.corp.io/?remote=", ":owner/repo"));
+        assert!(!check_email("git", "github.com", "https://docs.corp.io?remote=", ":owner/repo"));
+        assert!(!check_email("git", "github.com", "https://docs.corp.io#remote=", ":owner/repo"));
+        assert!(!check_email("git", "github.com", "https://docs.corp.io/remote/", ":owner/repo"));
+        assert!(!check_email("git", "git.example-corp.io", "https://docs.corp.io/?remote=", ":owner/repo"));
+        assert!(!check_email("git", "git.example-corp.io", "https://docs.corp.io/?src=", ":owner/repo"));
+        assert!(!check_email("git", "git.example-corp.io", "https://docs.corp.io/remote/", ":owner/repo"));
+        assert!(!check_email("git", "git.example-corp.io", "https://docs.corp.io/#remote=", ":owner/repo"));
+        assert!(!check_email("deploy", "host.example-corp.io", "https://docs.corp.io/?remote=", ":/srv/app/conf"));
+        assert!(!check_email("git", "git.example-corp.io", "HTTPS://docs.corp.io/?remote=", ":owner/repo"));
+        assert!(!check_email("git", "corp.example-prod.io", "SSH://", ":2222/owner/repo"));
+        assert!(!check_email("git", "corp.example-prod.io", "Git+SSH://", ":2222/owner/repo"));
+        assert!(!check_email("git", "corp.example-prod.io", "ssh://", "/owner/repo"));
+        assert!(!check_email("git", "git.example-corp.io", "https://a.io/?u=https://docs.corp.io/?remote=", ":owner/repo"));
+        assert!(!check_email("git", "corp.example-prod.io", "https://docs.corp.io/?u=ssh://", ":2222/owner/repo"));
+        assert!(check_email("s3cr3t", "corp.example-prod.io", "https://alice:", ":/api/v1"));
+        assert!(check_email("s3cr3t", "corp.example-prod.io", "ssh://a.io/?u=https://alice:", ":/api/v1"));
+        assert!(check_email("alice", "corp.io", "https://example.com/?next=", ""));
+        assert!(check_email("alice", "corp.io", "https://docs.corp.io/?u=mailto:", ":owner/repo"));
+        assert!(check_email("alice+ops", "corp.io", "https://docs.corp.io/?u=", ":owner/repo"));
+        assert!(!check_email("git", "github.com", "https://", ":443/org/repo.git"));
+        assert!(check_email("secretpass", "github.com", "https://alice:", ":443/org/repo.git"));
+        assert!(check_email("git", "github.com", "https://alice:", ":443/org/repo.git"));
+        assert!(check_email("s3cr3t", "github.com", "https://:", ":443/org/repo.git"));
+        assert!(check_email("pw2", "corp.io", "https://alice:pw1:", ":8080/org/repo.git"));
+        assert!(!is_url_userinfo_password("") && !is_url_userinfo_password("https://") && !is_url_userinfo_password("mailto:alice:"));
+        assert!(is_url_userinfo_password("https://alice:") && is_url_userinfo_password("https://:") && is_url_userinfo_password("https://alice:pw1:"));
+        assert!(!is_url_userinfo_password("https://docs.corp.io/?a=b:") && !is_url_userinfo_password("https://docs.corp.io?a=b:"));
+        assert!(!is_url_userinfo_password("https://docs.corp.io#a=b:") && !is_url_userinfo_password("https://docs.corp.io/a:b:"));
+        assert!(check_ipv6("::ffff:0808:0808") && check_ipv6("::FFFF:0808:0808"));
+        assert!(!check_ipv6("::ffff:0a00:0001") && !check_ipv6("::ffff:7f00:0001"));
+        assert!(!check_ipv6("::ffff:a9fe:0001") && !check_ipv6("::ffff:c0a8:0101"));
     }
 }

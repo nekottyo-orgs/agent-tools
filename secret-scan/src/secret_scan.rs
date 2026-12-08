@@ -320,7 +320,7 @@ fn is_exempt(exempts: &[Exempt], path: &str, cls: &str, rule: &str) -> bool {
     })
 }
 
-fn mask_prefix(value: &str) -> String {
+pub fn mask_prefix(value: &str) -> String {
     match value.char_indices().nth(6) {
         Some((i, _)) => format!("{}…", &value[..i]),
         None => "…".to_string(),
@@ -471,16 +471,16 @@ struct ParsedDiff<'a> {
 }
 
 fn strip_ab_prefix(s: &str) -> &str {
-    s.strip_prefix("a/").or_else(|| s.strip_prefix("b/")).unwrap_or(s)
+    s.strip_prefix("a/").or_else(|| s.strip_prefix("b/")).or_else(|| s.strip_prefix("i/")).unwrap_or(s)
 }
 
 fn parse_plus_header_target(rest: &str) -> Option<String> {
     // git は空白を含む path の後ろに tab を足す。取り除くのはその区切りだけで、path の空白は残す
     // (除外の照合で、末尾に空白のある別 file が除外 path と同じ扱いにならないように)
     let target = unquote_git_path(rest.split('\t').next().unwrap_or(rest));
-    // `+++ b/path` の b/ を剥がす。/dev/null は削除なので追跡しない。
-    // 追跡しない条件は、quote や tab を戻す前の文字列で決める。git は /dev/null をそのまま出すので、
-    // `"/dev/null"` や `/dev/null<tab>x` は別の名前の file として走査する (従来の実装も同じ)
+    // `+++ b/path` / `+++ a/path` / `+++ i/path` (diff.mnemonicPrefix=true) の接頭辞を剥がす。
+    // /dev/null は削除なので追跡しない。追跡しない条件は、quote や tab を戻す前の文字列で決める。
+    // git は /dev/null をそのまま出すので、`"/dev/null"` や `/dev/null<tab>x` は別の名前の file として走査する (従来の実装も同じ)
     (rest.trim() != "/dev/null").then(|| strip_ab_prefix(&target).to_string())
 }
 
@@ -1382,6 +1382,12 @@ mod tests {
         let got = lines("+++ /dev/null\tx\n@@ -0,0 +1 @@\n+x\n");
         assert_eq!(got, vec![("/dev/null".to_string(), 1, "x")]);
         assert!(lines("+++ /dev/null \n@@ -0,0 +1 @@\n+x\n").is_empty());
+    }
+
+    #[test]
+    fn added_lines_は_mnemonic_prefix_の_i_も剥がす() {
+        let got = lines("+++ i/docs/sample.md\n@@ -0,0 +1 @@\n+x\n");
+        assert_eq!(got, vec![("docs/sample.md".to_string(), 1, "x")]);
     }
 
     #[test]
