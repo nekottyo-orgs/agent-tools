@@ -3374,4 +3374,84 @@ mod tests {
             Some("999".to_string())
         );
     }
+
+    #[test]
+    fn regression_round2_all_must_cases() {
+        let t = test_env();
+        let gh_by_repo = FnGh(|args: &[String]| {
+            if args.first().map(String::as_str) != Some("pr") {
+                return None;
+            }
+            let is_other_green = args
+                .windows(2)
+                .any(|w| (w[0] == "-R" || w[0] == "--repo") && w[1] == "other/greenrepo")
+                || args
+                    .iter()
+                    .any(|a| a == "-Rother/greenrepo" || a == "--repo=other/greenrepo");
+            if is_other_green {
+                Some(
+                    json!({
+                        "headRefName": "feature/ok",
+                        "headRefOid": "1111111111111111111111111111111111111111",
+                        "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                        "reviews": [{"author": {"login": "Copilot"}}]
+                    })
+                    .to_string(),
+                )
+            } else {
+                Some(
+                    json!({
+                        "url": "https://github.com/owner/repo/pull/123",
+                        "author": {"login": "me"},
+                        "headRefName": "feature/target",
+                        "headRefOid": "2222222222222222222222222222222222222222",
+                        "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                        "reviews": []
+                    })
+                    .to_string(),
+                )
+            }
+        });
+
+        let must_deny = [
+            // MUST-1
+            "gh pr create --title a{b && echo --draft",
+            "gh pr create --title a{b\necho --draft",
+            "gh pr edit 123 -R owner/repo --title a{b --add-reviewer alice; echo -R other/greenrepo",
+            "gh pr create --draft --title a}b --reviewer alice",
+            "gh pr create --draft --title } --draft=false",
+            "gh pr edit 123 -R owner/repo --title } --add-reviewer alice",
+            // MUST-2
+            "cat <<__E__\nhello\n__E__\ngh pr create --title x",
+            "cat <<FOO__E__BAR\nhello\nFOO__E__BAR\ngh pr merge 1 -R owner/repo --squash",
+            // MUST-3
+            "echo 'hello\nworld' && echo '`' && gh pr create --draft --title `date` --reviewer alice",
+            "echo 'hello\nworld' && echo `gh pr create --title x` --draft",
+            "echo `\ngh pr create --title x` --draft",
+            "echo `\ngh pr edit 123 -R owner/repo --add-reviewer alice` -R other/greenrepo",
+            // MUST-4
+            "command gh pr create --draft --title \"a\nb\" --reviewer alice",
+            "command gh pr create --draft --title \"a\nb\" --draft=false",
+            "command gh pr edit 123 -R owner/repo --title \"a\nb\" --add-reviewer alice",
+        ];
+        for cmd in must_deny {
+            assert!(
+                run(&t.env, &gh_by_repo, &input("Bash", json!({"command": cmd}))).is_some(),
+                "expected deny for {cmd}"
+            );
+        }
+
+        let must_allow = [
+            "gh pr create --title a}b --draft",
+            "echo 'hello\nworld' && echo '`' && gh pr create --title `date` --draft",
+            "command gh pr create --title \"a\nb\" --draft",
+        ];
+        for cmd in must_allow {
+            assert_eq!(
+                run(&t.env, &gh_by_repo, &input("Bash", json!({"command": cmd}))),
+                None,
+                "expected allow for {cmd}"
+            );
+        }
+    }
 }

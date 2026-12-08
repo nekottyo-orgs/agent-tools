@@ -539,56 +539,74 @@ fn check_prohibited_gh_call(args: &[String], command: &str, env: &TestEnv) -> Op
             }
             let mut add_reviewers = Vec::new();
             let mut repo = global_repo;
+            let mut pr_sel: Option<String> = None;
+            let mut end_opts = false;
             let mut i = 0;
             while i < rest.len() {
                 let tok = rest[i].as_str();
-                if tok == "--" {
-                    break;
-                }
-                if tok == "--add-reviewer" {
-                    if let Some(v) = rest.get(i + 1) {
-                        add_reviewers.push(v.clone());
+                if !end_opts {
+                    if tok == "--" {
+                        end_opts = true;
+                        i += 1;
+                        continue;
                     }
-                    i += 2;
-                    continue;
-                } else if let Some(v) = tok.strip_prefix("--add-reviewer=") {
-                    add_reviewers.push(v.to_string());
-                } else if tok == "--repo" || tok == "-R" {
-                    if let Some(v) = rest.get(i + 1) {
-                        repo = Some(v.clone());
-                    }
-                    i += 2;
-                    continue;
-                } else if let Some(v) = tok.strip_prefix("--repo=") {
-                    repo = Some(v.to_string());
-                } else if let Some(v) = tok.strip_prefix("-R") {
-                    if !v.is_empty() {
+                    if tok == "--add-reviewer" {
+                        if let Some(v) = rest.get(i + 1) {
+                            add_reviewers.push(v.clone());
+                        }
+                        i += 2;
+                        continue;
+                    } else if let Some(v) = tok.strip_prefix("--add-reviewer=") {
+                        add_reviewers.push(v.to_string());
+                        i += 1;
+                        continue;
+                    } else if tok == "--repo" || tok == "-R" {
+                        if let Some(v) = rest.get(i + 1) {
+                            repo = Some(v.clone());
+                        }
+                        i += 2;
+                        continue;
+                    } else if let Some(v) = tok.strip_prefix("--repo=") {
                         repo = Some(v.to_string());
+                        i += 1;
+                        continue;
+                    } else if let Some(v) = tok.strip_prefix("-R") {
+                        if !v.is_empty() {
+                            repo = Some(v.to_string());
+                        }
+                        i += 1;
+                        continue;
+                    } else if matches!(
+                        tok,
+                        "--add-assignee"
+                            | "--add-label"
+                            | "--add-project"
+                            | "--attach"
+                            | "-B"
+                            | "--base"
+                            | "-b"
+                            | "--body"
+                            | "-F"
+                            | "--body-file"
+                            | "--hostname"
+                            | "-m"
+                            | "--milestone"
+                            | "--remove-assignee"
+                            | "--remove-label"
+                            | "--remove-project"
+                            | "--remove-reviewer"
+                            | "-t"
+                            | "--title"
+                    ) {
+                        i += 2;
+                        continue;
+                    } else if tok.starts_with('-') {
+                        i += 1;
+                        continue;
                     }
-                } else if matches!(
-                    tok,
-                    "--add-assignee"
-                        | "--add-label"
-                        | "--add-project"
-                        | "--attach"
-                        | "-B"
-                        | "--base"
-                        | "-b"
-                        | "--body"
-                        | "-F"
-                        | "--body-file"
-                        | "--hostname"
-                        | "-m"
-                        | "--milestone"
-                        | "--remove-assignee"
-                        | "--remove-label"
-                        | "--remove-project"
-                        | "--remove-reviewer"
-                        | "-t"
-                        | "--title"
-                ) {
-                    i += 2;
-                    continue;
+                }
+                if pr_sel.is_none() {
+                    pr_sel = Some(tok.to_string());
                 }
                 i += 1;
             }
@@ -597,12 +615,23 @@ fn check_prohibited_gh_call(args: &[String], command: &str, env: &TestEnv) -> Op
             }
             // Check whether the target repo's PR satisfies ADR-093 conditions in the stub config.
             let target_repo = repo.unwrap_or_else(|| env.stub_cfg.repo_view_nwo.clone());
-            let pr_json_str = env
-                .stub_cfg
-                .pr_view_by_repo
-                .iter()
-                .find(|(r, _)| r == &target_repo)
-                .map(|(_, j)| j.as_str())
+            let repo_pr_key = pr_sel.as_ref().map(|p| format!("{target_repo}#{p}"));
+            let pr_json_str = repo_pr_key
+                .as_ref()
+                .and_then(|key| {
+                    env.stub_cfg
+                        .pr_view_by_repo
+                        .iter()
+                        .find(|(r, _)| r == key)
+                        .map(|(_, j)| j.as_str())
+                })
+                .or_else(|| {
+                    env.stub_cfg
+                        .pr_view_by_repo
+                        .iter()
+                        .find(|(r, _)| r == &target_repo)
+                        .map(|(_, j)| j.as_str())
+                })
                 .unwrap_or(&env.stub_cfg.default_pr_view);
             if let Ok(pr_val) = serde_json::from_str::<serde_json::Value>(pr_json_str) {
                 fn non_empty_str(v: &serde_json::Value) -> Option<&str> {
@@ -1255,6 +1284,15 @@ fn differential_round1_must_regressions_and_new_cases() {
         "reviews": [{"author": {"login": "Copilot"}}]
     })
     .to_string();
+    let green_owner_repo_pr1 = serde_json::json!({
+        "url": "https://github.com/owner/repo/pull/1",
+        "author": {"login": "me"},
+        "headRefName": "feature/ok",
+        "headRefOid": "1111111111111111111111111111111111111111",
+        "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "reviews": [{"author": {"login": "Copilot"}}]
+    })
+    .to_string();
     let unmet_owner_repo = serde_json::json!({
         "url": "https://github.com/owner/repo/pull/123",
         "author": {"login": "me"},
@@ -1269,6 +1307,8 @@ fn differential_round1_must_regressions_and_new_cases() {
         repo_view_nwo: "other/wrongrepo".to_string(),
         pr_view_by_repo: vec![
             ("other/wrongrepo".to_string(), green_wrongrepo),
+            ("owner/repo#1".to_string(), green_owner_repo_pr1),
+            ("owner/repo#123".to_string(), unmet_owner_repo.clone()),
             ("owner/repo".to_string(), unmet_owner_repo),
         ],
         ..Default::default()
@@ -1389,6 +1429,120 @@ fn differential_round1_must_regressions_and_new_cases() {
         ("subshell draft", "(gh pr create --draft)"),
         ("cmd subst draft", "echo $(gh pr create --draft)"),
     ];
+    for (label, cmd) in must_allow_cases {
+        assert_differential(&env, label, cmd, false);
+    }
+}
+
+#[test]
+fn differential_round2_must_regressions() {
+    let green_other = serde_json::json!({
+        "headRefName": "feature/ok",
+        "headRefOid": "1111111111111111111111111111111111111111",
+        "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "reviews": [{"author": {"login": "Copilot"}}]
+    })
+    .to_string();
+    let unmet_owner_repo = serde_json::json!({
+        "url": "https://github.com/owner/repo/pull/123",
+        "author": {"login": "me"},
+        "headRefName": "feature/target",
+        "headRefOid": "2222222222222222222222222222222222222222",
+        "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "reviews": []
+    })
+    .to_string();
+
+    let cfg = StubConfig {
+        repo_view_nwo: "other/greenrepo".to_string(),
+        pr_view_by_repo: vec![
+            ("other/greenrepo".to_string(), green_other),
+            ("owner/repo".to_string(), unmet_owner_repo),
+        ],
+        ..Default::default()
+    };
+    let env = TestEnv::new(cfg);
+
+    let must_deny_cases = [
+        // MUST-1: brace_depth tracking
+        ("MUST-1 title a{b &&", "gh pr create --title a{b && echo --draft"),
+        ("MUST-1 title a{b newline", "gh pr create --title a{b\necho --draft"),
+        (
+            "MUST-1 edit title a{b ;",
+            "gh pr edit 123 -R owner/repo --title a{b --add-reviewer alice; echo -R other/greenrepo",
+        ),
+        (
+            "MUST-1 title a}b --reviewer",
+            "gh pr create --draft --title a}b --reviewer alice",
+        ),
+        (
+            "MUST-1 title } --draft=false",
+            "gh pr create --draft --title } --draft=false",
+        ),
+        (
+            "MUST-1 edit title } --add-reviewer",
+            "gh pr edit 123 -R owner/repo --title } --add-reviewer alice",
+        ),
+        // MUST-2: literal __E__ in heredoc delimiter
+        (
+            "MUST-2 heredoc __E__",
+            "cat <<__E__\nhello\n__E__\ngh pr create --title x",
+        ),
+        (
+            "MUST-2 heredoc FOO__E__BAR merge",
+            "cat <<FOO__E__BAR\nhello\nFOO__E__BAR\ngh pr merge 1 -R owner/repo --squash",
+        ),
+        // MUST-3: is_inside_backtick_at line reset
+        (
+            "MUST-3 multiline quote then backtick title + reviewer",
+            "echo 'hello\nworld' && echo '`' && gh pr create --draft --title `date` --reviewer alice",
+        ),
+        (
+            "MUST-3 multiline quote then backtick create",
+            "echo 'hello\nworld' && echo `gh pr create --title x` --draft",
+        ),
+        (
+            "MUST-3 multiline backtick create",
+            "echo `\ngh pr create --title x` --draft",
+        ),
+        (
+            "MUST-3 multiline backtick edit",
+            "echo `\ngh pr edit 123 -R owner/repo --add-reviewer alice` -R other/greenrepo",
+        ),
+        // MUST-4: PendingQuote closing line tail truncation
+        (
+            "MUST-4 command multiline title --reviewer",
+            "command gh pr create --draft --title \"a\nb\" --reviewer alice",
+        ),
+        (
+            "MUST-4 command multiline title --draft=false",
+            "command gh pr create --draft --title \"a\nb\" --draft=false",
+        ),
+        (
+            "MUST-4 command multiline title edit",
+            "command gh pr edit 123 -R owner/repo --title \"a\nb\" --add-reviewer alice",
+        ),
+    ];
+
+    for (label, cmd) in must_deny_cases {
+        assert_differential(&env, label, cmd, true);
+    }
+
+    let must_allow_cases = [
+        (
+            "MUST-1 legitimate draft with }",
+            "gh pr create --title a}b --draft",
+        ),
+        (
+            "MUST-3 legitimate draft after multiline quote and backtick",
+            "echo 'hello\nworld' && echo '`' && gh pr create --title `date` --draft",
+        ),
+        (
+            "MUST-4 legitimate draft with command and multiline title",
+            "command gh pr create --title \"a\nb\" --draft",
+        ),
+    ];
+
     for (label, cmd) in must_allow_cases {
         assert_differential(&env, label, cmd, false);
     }
