@@ -335,6 +335,25 @@ out="$(run 'git status')"
 assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. オブジェクト型の未知 permissionDecision は deny"
 assert_eq 0 "$(grep -c 'ghp_SUPERSECRET1234' <<<"$(reason "$out")")" "6. オブジェクト型の未知 permissionDecision の生値を反射しない"
 
+reset; echo '[{"hookEventName":"PreToolUse","additionalContext":"ctx"},"notice"]' >"$CTL/a.out"
+runo 'git status'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. トップレベル JSON 配列は fail-close で deny"
+assert_eq "null" "$(jq -r '.systemMessage // "null"' <<<"$out")" "6. トップレベル JSON 配列の systemMessage を採用しない"
+assert_eq 0 "$RC" "6. トップレベル JSON 配列でも親は exit 0"
+
+reset; echo '{"hookSpecificOutput":["PreToolUse","ask","reason","ctx"]}' >"$CTL/a.out"
+runo 'git status'
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. hookSpecificOutput 配列は ask ではなく deny"
+assert_eq 0 "$RC" "6. hookSpecificOutput 配列でも親は exit 0"
+
+reset; echo '{"systemMessage":"a","systemMessage":"b"}' >"$CTL/a.out"
+out="$(run 'git status')"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. トップレベル重複キーは deny"
+
+reset; echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecision":"ask"}}' >"$CTL/a.out"
+out="$(run 'git status')"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. hookSpecificOutput 重複キーは deny"
+
 reset; echo "TERM" >"$CTL/a.sig"
 runo 'git status'
 assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "6. signal 終了も fail-close で deny"

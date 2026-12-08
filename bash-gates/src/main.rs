@@ -577,6 +577,37 @@ fn fail_outcome(e: &Entry, name: String, detail: String) -> Option<Outcome> {
     })
 }
 
+// derived struct の deserialize は JSON 配列も位置対応で受理するため、map (JSON object) のみを許可する
+fn deserialize_object_only<'de, T, D>(d: D) -> Result<T, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    d.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+}
+
+struct ObjectOnly<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOnly<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        deserialize_object_only(d).map(Self)
+    }
+}
+
 // Option<Value> のままだと serde が JSON null を None に潰すため、明示的な null を保持する
 fn some_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(d).map(Some)
@@ -585,7 +616,7 @@ fn some_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D
 fn some_hook_output<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<ChildHookOutput>, D::Error> {
-    ChildHookOutput::deserialize(d).map(Some)
+    deserialize_object_only(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -644,8 +675,8 @@ fn parse_child_stdout(e: &Entry, name: String, out_path: &Path) -> Option<Outcom
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return None;
     }
-    let parsed = match serde_json::from_slice::<ChildOutput>(&bytes) {
-        Ok(p) => p,
+    let parsed = match serde_json::from_slice::<ObjectOnly<ChildOutput>>(&bytes) {
+        Ok(ObjectOnly(p)) => p,
         Err(err) if err.is_data() => {
             return fail_outcome(e, name, "stdout が許可された JSON 形式ではない".into());
         }
@@ -1673,8 +1704,14 @@ mod tests {
             "123",
             "\"ok\"",
             "true",
+            r#"[{"hookEventName":"PreToolUse","additionalContext":"ctx"},"notice"]"#,
+            r#"[{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"reason"}]"#,
+            r#"[null,"notice"]"#,
             r#"{"hookSpecificOutput":null}"#,
             r#"{"hookSpecificOutput":[]}"#,
+            r#"{"hookSpecificOutput":["PreToolUse","ask","reason","ctx"]}"#,
+            r#"{"hookSpecificOutput":["PreToolUse","deny","reason","ctx"]}"#,
+            r#"{"hookSpecificOutput":["PreToolUse",null,null,"ctx"]}"#,
             r#"{"hookSpecificOutput":"deny"}"#,
             // P8 / P9 / P10 / P11 / P16 相当
             r#"{"decision":"block","reason":"SECRET_SHOULD_NOT_LEAK"}"#,
@@ -1693,6 +1730,9 @@ mod tests {
             r#"{"systemMessage":123}"#,
             r#"{"hookSpecificOutput":{"hookEventName":123,"permissionDecision":"deny"}}"#,
             r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":123}}"#,
+            r#"{"systemMessage":"a","systemMessage":"b"}"#,
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"a"},"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"b"}}"#,
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","hookEventName":"PreToolUse","permissionDecision":"deny"}}"#,
             r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecision":"ask"}}"#,
         ] {
             fs::write(&out_path, bad_payload).unwrap();
