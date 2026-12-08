@@ -68,6 +68,8 @@ struct MaskedLine {
     escaped_chars: Vec<(usize, char)>,
     /// `raw_line` 内で最初に非クォート状態が始まるバイト位置。
     unquoted_tail_start: usize,
+    /// 未クォート `#` コメントを除いた `raw_line` 有効部の長さ。
+    active_len: usize,
 }
 
 fn push_char_mapped(masked: &mut String, byte_map: &mut Vec<usize>, c: char, orig_byte: usize) {
@@ -82,8 +84,27 @@ fn push_str_mapped(masked: &mut String, byte_map: &mut Vec<usize>, s: &str, orig
     byte_map.resize(before + s.len(), orig_byte);
 }
 
+fn is_word_start_sep(c: char) -> bool {
+    matches!(c, ' ' | '\t' | ';' | '&' | '|' | '(' | ')' | '<' | '>')
+}
+
+fn is_masked_sep_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+    )
+}
+
+fn is_safe_unquoted_word(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'=' | b':')
+        })
+}
+
 /// 1 パスの文字走査でクォート区間を `__Q__` に置換する。
 /// 複数行にまたがるクォート状態 `inq` とバッククォート状態 `in_bt` を引き継ぐ。
+/// 未クォートかつ非バッククォート中の語頭 `#` 以降はコメントとして無視する。
 fn mask_line(raw_line: &str, inq: &mut Option<char>, in_bt: &mut bool) -> Option<MaskedLine> {
     let mut it = raw_line.char_indices();
     let mut masked = String::with_capacity(raw_line.len());
@@ -94,6 +115,8 @@ fn mask_line(raw_line: &str, inq: &mut Option<char>, in_bt: &mut bool) -> Option
     let mut quote_orig_start = 0usize;
     let started_in_quote = inq.is_some();
     let mut first_close_after: Option<usize> = None;
+    let mut active_len = raw_line.len();
+    let mut at_word_start = true;
 
     while let Some((idx, c)) = it.next() {
         if let Some(q) = *inq {
@@ -111,19 +134,21 @@ fn mask_line(raw_line: &str, inq: &mut Option<char>, in_bt: &mut bool) -> Option
                 push_str_mapped(&mut masked, &mut byte_map, "__Q__", quote_orig_start);
                 closed_quotes.push((q_masked_start, std::mem::take(&mut quote_inner)));
                 *inq = None;
+                at_word_start = false;
                 if started_in_quote && first_close_after.is_none() {
                     first_close_after = Some(idx + c.len_utf8());
                 }
             } else {
-                if q == '"' && c == '`' {
-                    *in_bt = !*in_bt;
-                }
                 quote_inner.push(c);
             }
             continue;
         }
 
         match c {
+            '#' if !*in_bt && at_word_start => {
+                active_len = idx;
+                break;
+            }
             '\\' => {
                 if let Some((next_idx, next_c)) = it.next() {
                     if matches!(
@@ -140,18 +165,22 @@ fn mask_line(raw_line: &str, inq: &mut Option<char>, in_bt: &mut bool) -> Option
                 } else {
                     push_char_mapped(&mut masked, &mut byte_map, c, idx);
                 }
+                at_word_start = false;
             }
             '"' | '\'' => {
                 *inq = Some(c);
                 quote_orig_start = idx;
                 quote_inner.clear();
+                at_word_start = false;
             }
             '`' => {
                 *in_bt = !*in_bt;
                 push_char_mapped(&mut masked, &mut byte_map, c, idx);
+                at_word_start = false;
             }
             _ => {
                 push_char_mapped(&mut masked, &mut byte_map, c, idx);
+                at_word_start = is_word_start_sep(c);
             }
         }
     }
@@ -175,6 +204,7 @@ fn mask_line(raw_line: &str, inq: &mut Option<char>, in_bt: &mut bool) -> Option
         closed_quotes,
         escaped_chars,
         unquoted_tail_start,
+        active_len,
     })
 }
 
@@ -332,13 +362,91 @@ fn split_unquoted_separators(s: &str) -> Vec<&str> {
     out
 }
 
+/// 実行位置照合用に、`mask_line` 結果のコマンド語・サブコマンド語内の
+/// バックスラッシュエスケープ (`g\h`) と単語結合クォート (`g""h`, `""gh`, `"gh"`) を展開する。
+fn normalize_masked_for_exec(ml: &MaskedLine) -> (String, Vec<usize>) {
+    let bytes = ml.masked.as_bytes();
+    let len = ml.masked.len();
+    let mut norm = String::with_capacity(len);
+    let mut norm_map = Vec::with_capacity(len);
+    let mut pending_word_start: Option<usize> = None;
+    let mut i = 0usize;
+
+    while i < len {
+        if ml.masked[i..].starts_with("__Q__") {
+            if let Some((_, inner)) = ml.closed_quotes.iter().find(|(pos, _)| *pos == i) {
+                if inner.is_empty() {
+                    let prev_adj = i > 0 && !is_masked_sep_byte(bytes[i - 1]);
+                    let next_adj = i + 5 < len && !is_masked_sep_byte(bytes[i + 5]);
+                    if prev_adj || next_adj {
+                        if !prev_adj && pending_word_start.is_none() {
+                            pending_word_start = Some(ml.byte_map[i]);
+                        }
+                        i += 5;
+                        continue;
+                    }
+                } else if is_safe_unquoted_word(inner) {
+                    let orig = pending_word_start.take().unwrap_or(ml.byte_map[i]);
+                    push_str_mapped(&mut norm, &mut norm_map, inner, orig);
+                    i += 5;
+                    continue;
+                }
+            }
+            pending_word_start = None;
+            norm.push_str("__Q__");
+            norm_map.extend_from_slice(&ml.byte_map[i..i + 5]);
+            i += 5;
+            continue;
+        }
+        if ml.masked[i..].starts_with("__E__") && ml.escaped_chars.iter().any(|(pos, _)| *pos == i)
+        {
+            pending_word_start = None;
+            norm.push_str("__E__");
+            norm_map.extend_from_slice(&ml.byte_map[i..i + 5]);
+            i += 5;
+            continue;
+        }
+        if bytes[i] == b'\\' {
+            if let Some(next_c) = ml.masked[i + 1..].chars().next() {
+                if next_c == '\\' || is_word_start_sep(next_c) || next_c == '#' {
+                    let orig = pending_word_start.take().unwrap_or(ml.byte_map[i]);
+                    push_str_mapped(&mut norm, &mut norm_map, "__E__", orig);
+                    i += 1 + next_c.len_utf8();
+                    continue;
+                }
+                if next_c.is_ascii_alphanumeric()
+                    || matches!(next_c, '_' | '-' | '.' | '/' | '=' | ':')
+                {
+                    let orig = pending_word_start.take().unwrap_or(ml.byte_map[i]);
+                    push_char_mapped(&mut norm, &mut norm_map, next_c, orig);
+                    i += 1 + next_c.len_utf8();
+                    continue;
+                }
+            }
+        }
+        let c = ml.masked[i..].chars().next().unwrap();
+        if is_word_start_sep(c) {
+            pending_word_start = None;
+            push_char_mapped(&mut norm, &mut norm_map, c, ml.byte_map[i]);
+        } else {
+            let orig = pending_word_start.take().unwrap_or(ml.byte_map[i]);
+            push_char_mapped(&mut norm, &mut norm_map, c, orig);
+        }
+        i += c.len_utf8();
+    }
+
+    (norm, norm_map)
+}
+
 fn scan_quote_and_backtick(s: &str, inq: &mut Option<char>, in_bt: &mut bool) {
     let mut it = s.chars();
+    let mut at_word_start = true;
     while let Some(c) = it.next() {
         match *inq {
             Some('\'') => {
                 if c == '\'' {
                     *inq = None;
+                    at_word_start = false;
                 }
             }
             Some('"') => {
@@ -346,18 +454,27 @@ fn scan_quote_and_backtick(s: &str, inq: &mut Option<char>, in_bt: &mut bool) {
                     let _ = it.next();
                 } else if c == '"' {
                     *inq = None;
-                } else if c == '`' {
-                    *in_bt = !*in_bt;
+                    at_word_start = false;
                 }
             }
             Some(_) => {}
             None => match c {
+                '#' if !*in_bt && at_word_start => break,
                 '\\' => {
                     let _ = it.next();
+                    at_word_start = false;
                 }
-                '\'' | '"' => *inq = Some(c),
-                '`' => *in_bt = !*in_bt,
-                _ => {}
+                '\'' | '"' => {
+                    *inq = Some(c);
+                    at_word_start = false;
+                }
+                '`' => {
+                    *in_bt = !*in_bt;
+                    at_word_start = false;
+                }
+                _ => {
+                    at_word_start = is_word_start_sep(c);
+                }
             },
         }
     }
@@ -398,13 +515,18 @@ pub fn slice_simple_command(s: &str, start: usize) -> &str {
     slice_simple_command_with_backtick(s, start, started_in_backtick)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SliceFrame {
+    Paren,
+    ParamBrace,
+}
+
 fn slice_simple_command_with_backtick(s: &str, start: usize, started_in_backtick: bool) -> &str {
     let tail = &s[start..];
     let mut it = tail.char_indices().peekable();
     let mut q: Option<char> = None;
     let mut prev: Option<char> = None;
-    let mut paren_depth = 0usize;
-    let mut param_brace_depth = 0usize;
+    let mut stack: Vec<SliceFrame> = Vec::new();
     let mut in_inline_backtick = false;
 
     while let Some((idx, c)) = it.next() {
@@ -430,35 +552,42 @@ fn slice_simple_command_with_backtick(s: &str, start: usize, started_in_backtick
             }
             '"' | '\'' => q = Some(c),
             '`' => {
-                if started_in_backtick {
+                if started_in_backtick && stack.is_empty() {
                     return &tail[..idx];
                 }
                 in_inline_backtick = !in_inline_backtick;
             }
-            '(' if !in_inline_backtick && param_brace_depth == 0 => {
-                paren_depth += 1;
+            '(' if !in_inline_backtick => {
+                if stack.last() == Some(&SliceFrame::ParamBrace) {
+                    if prev == Some('$') {
+                        stack.push(SliceFrame::Paren);
+                    }
+                } else {
+                    stack.push(SliceFrame::Paren);
+                }
             }
-            ')' if !in_inline_backtick && param_brace_depth == 0 => {
-                if paren_depth == 0 {
+            ')' if !in_inline_backtick => {
+                if stack.last() == Some(&SliceFrame::ParamBrace) {
+                    // `${...}` 内のリテラル `)` はパラメータ展開の一部。
+                } else if stack.pop() != Some(SliceFrame::Paren) {
                     return &tail[..idx];
                 }
-                paren_depth -= 1;
             }
             '{' if !in_inline_backtick && prev == Some('$') => {
-                param_brace_depth += 1;
+                stack.push(SliceFrame::ParamBrace);
             }
-            '}' if !in_inline_backtick && param_brace_depth > 0 => {
-                param_brace_depth -= 1;
+            '}' if !in_inline_backtick => {
+                if stack.last() == Some(&SliceFrame::ParamBrace) {
+                    stack.pop();
+                }
             }
-            '&' if paren_depth == 0 && param_brace_depth == 0 && !in_inline_backtick => {
+            '&' if stack.is_empty() && !in_inline_backtick => {
                 let next_c = it.peek().map(|&(_, nc)| nc);
                 if !is_redirect_amp(prev, next_c) {
                     return &tail[..idx];
                 }
             }
-            ';' | '|' | '\n'
-                if paren_depth == 0 && param_brace_depth == 0 && !in_inline_backtick =>
-            {
+            ';' | '|' | '\n' if stack.is_empty() && !in_inline_backtick => {
                 return &tail[..idx];
             }
             '$' if prev == Some('$') && !in_inline_backtick => {
@@ -619,9 +748,10 @@ fn walk_command(
             continue;
         };
 
-        for m in pattern.find_iter(&ml.masked) {
-            if let Some(masked_cmd_start) = exec_match_in_masked(&ml.masked, m, mode) {
-                if let Some(&orig_start) = ml.byte_map.get(masked_cmd_start) {
+        let (exec_masked, exec_byte_map) = normalize_masked_for_exec(&ml);
+        for m in pattern.find_iter(&exec_masked) {
+            if let Some(masked_cmd_start) = exec_match_in_masked(&exec_masked, m, mode) {
+                if let Some(&orig_start) = exec_byte_map.get(masked_cmd_start) {
                     let abs_start = line_start + orig_start;
                     let mut match_inq = line_start_inq;
                     let mut match_bt = line_start_bt;
@@ -641,7 +771,9 @@ fn walk_command(
         }
 
         if mode != Mode::NoPeel {
-            let tail = &raw_line[ml.unquoted_tail_start..];
+            let active_line = &raw_line[..ml.active_len];
+            let tail_start = ml.unquoted_tail_start.min(ml.active_len);
+            let tail = &active_line[tail_start..];
             let segs = split_unquoted_separators(tail);
             let ends_in_quote = inq.is_some();
             let complete_count = if ends_in_quote {
@@ -1310,6 +1442,163 @@ mod tests {
                 CREATE
             ),
             vec!["gh pr create --draft --title \"a\nb\" --body \"c\nd\" --reviewer alice"]
+        );
+    }
+
+    #[test]
+    fn regression_round3_must1_comment_backtick_and_word_start() {
+        assert_eq!(
+            extract_exec_segments(
+                "# note: `foo\ngh pr create --draft --title `date` --reviewer alice",
+                CREATE
+            ),
+            vec!["gh pr create --draft --title `date` --reviewer alice"]
+        );
+        assert_eq!(
+            extract_exec_segments("# `\necho `gh pr create --title x` --draft", CREATE),
+            vec!["gh pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments("echo ok # `\ngh pr create --title `date` --draft", CREATE),
+            vec!["gh pr create --title `date` --draft"]
+        );
+        // `#` inside backticks is NOT a comment
+        assert_eq!(
+            extract_exec_segments(
+                "echo `echo hi # ` && gh pr create --draft --title `date` --reviewer alice",
+                CREATE
+            ),
+            vec!["gh pr create --draft --title `date` --reviewer alice"]
+        );
+        assert_eq!(
+            extract_exec_segments("echo `#` && gh pr create --title x", CREATE),
+            vec!["gh pr create --title x"]
+        );
+        // `$#`, `${#FOO}`, `foo#bar`, `{#` are NOT comments
+        assert_eq!(
+            extract_exec_segments("echo $#`gh pr create --title x` --draft", CREATE),
+            vec!["gh pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments("echo ${#FOO}`gh pr create --title x` --draft", CREATE),
+            vec!["gh pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments("echo foo#bar`gh pr create --title x` --draft", CREATE),
+            vec!["gh pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments("echo {#`gh pr create --title x` --draft", CREATE),
+            vec!["gh pr create --title x"]
+        );
+        // Wrapper after `#` comment is ignored
+        assert_eq!(
+            extract_exec_segments("echo ok # ; command gh pr create --title x", CREATE),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn regression_round3_must2_double_quoted_backtick_ignored() {
+        assert_eq!(
+            extract_exec_segments(
+                "echo \"$(echo '`')\"\ngh pr create --draft --title `date` --reviewer alice",
+                CREATE
+            ),
+            vec!["gh pr create --draft --title `date` --reviewer alice"]
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "echo \"$(echo '`')\"\necho `gh pr create --title x` --draft",
+                CREATE
+            ),
+            vec!["gh pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "echo \"$(echo '`')\" && gh pr create --title `date` --draft",
+                CREATE
+            ),
+            vec!["gh pr create --title `date` --draft"]
+        );
+    }
+
+    #[test]
+    fn regression_round3_should1_nested_param_brace_and_paren_stack() {
+        assert_eq!(
+            extract_exec_segments(
+                "gh pr create --draft --title ${FOO:-$(echo a}b)} --reviewer alice",
+                CREATE
+            ),
+            vec!["gh pr create --draft --title ${FOO:-$(echo a}b)} --reviewer alice"]
+        );
+        assert_eq!(
+            extract_exec_segments("gh pr create --title ${FOO:-$(echo a}b)} --draft", CREATE),
+            vec!["gh pr create --title ${FOO:-$(echo a}b)} --draft"]
+        );
+        assert_eq!(
+            extract_exec_segments("echo $(gh pr create --title ${FOO:-a)b} --draft)", CREATE),
+            vec!["gh pr create --title ${FOO:-a)b} --draft"]
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "gh pr create --draft --title ${FOO:-$((1+2))} --reviewer alice",
+                CREATE
+            ),
+            vec!["gh pr create --draft --title ${FOO:-$((1+2))} --reviewer alice"]
+        );
+    }
+
+    #[test]
+    fn regression_round3_escaped_and_quoted_command_names() {
+        assert_eq!(
+            cmdpos_line(r"g\h pr merge 1 -R owner/repo --squash", MERGE, Mode::Any),
+            Some(1)
+        );
+        assert_eq!(
+            cmdpos_line(r"\gh pr merge 1 -R owner/repo --squash", MERGE, Mode::Any),
+            Some(1)
+        );
+        assert_eq!(
+            extract_exec_segments(r"g\h pr create --title x", CREATE),
+            vec![r"g\h pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments("g''h pr create --title x", CREATE),
+            vec!["g''h pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments("g\"\"h pr create --title x", CREATE),
+            vec!["g\"\"h pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments("\"\"gh pr create --title x", CREATE),
+            vec!["\"\"gh pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments("\"gh\" pr create --title x", CREATE),
+            vec!["\"gh\" pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments("gh pr \"create\" --title x", CREATE),
+            vec!["gh pr \"create\" --title x"]
+        );
+        // Non-matching word concatenation / literal backslash / non-exec cases
+        assert_eq!(
+            extract_exec_segments(r"foo\gh pr create --title x", CREATE),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_exec_segments("\"\" gh pr create --title x", CREATE),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_exec_segments("\"g\\h\" pr create --title x", CREATE),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_exec_segments(r"echo g\h pr create --title x", CREATE),
+            Vec::<String>::new()
         );
     }
 }

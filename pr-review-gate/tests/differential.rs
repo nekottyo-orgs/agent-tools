@@ -1547,3 +1547,183 @@ fn differential_round2_must_regressions() {
         assert_differential(&env, label, cmd, false);
     }
 }
+
+#[test]
+fn differential_round3_must_should_and_escaped_command_regressions() {
+    let green_other = serde_json::json!({
+        "headRefName": "feature/ok",
+        "headRefOid": "1111111111111111111111111111111111111111",
+        "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "reviews": [{"author": {"login": "Copilot"}}]
+    })
+    .to_string();
+    let unmet_owner_repo = serde_json::json!({
+        "url": "https://github.com/owner/repo/pull/123",
+        "author": {"login": "me"},
+        "headRefName": "feature/target",
+        "headRefOid": "2222222222222222222222222222222222222222",
+        "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "reviews": []
+    })
+    .to_string();
+
+    let cfg = StubConfig {
+        repo_view_nwo: "other/greenrepo".to_string(),
+        pr_view_by_repo: vec![
+            ("other/greenrepo".to_string(), green_other),
+            ("owner/repo".to_string(), unmet_owner_repo),
+        ],
+        ..Default::default()
+    };
+    let env = TestEnv::new(cfg);
+
+    let must_deny_cases = [
+        // Delta round 2 MUST-1: unquoted # comment backtick must not flip in_bt
+        (
+            "R3 MUST-1 comment backtick create --reviewer",
+            "# note: `foo\ngh pr create --draft --title `date` --reviewer alice",
+        ),
+        (
+            "R3 MUST-1 comment backtick create --draft=false",
+            "# note: `foo\ngh pr create --draft --title `date` --draft=false",
+        ),
+        (
+            "R3 MUST-1 comment backtick edit --add-reviewer",
+            "# note: `foo\ngh pr edit 123 -R owner/repo --title `date` --add-reviewer alice",
+        ),
+        (
+            "R3 MUST-1 comment lone backtick before echo backtick",
+            "# `\necho `gh pr create --title x` --draft",
+        ),
+        (
+            "R3 MUST-1 inline comment backtick --reviewer",
+            "echo ok # `\ngh pr create --draft --title `date` --reviewer alice",
+        ),
+        (
+            "R3 MUST-1 semicolon inline comment backtick --reviewer",
+            "echo ok; # `\ngh pr create --draft --title `date` --reviewer alice",
+        ),
+        (
+            "R3 MUST-1 hash inside backtick is not a comment",
+            "echo `echo hi # ` && gh pr create --draft --title `date` --reviewer alice",
+        ),
+        (
+            "R3 MUST-1 hash after $# is not a comment",
+            "echo $#`gh pr create --title x` --draft",
+        ),
+        // Delta round 2 MUST-2: double-quoted backtick must not flip in_bt
+        (
+            "R3 MUST-2 dq cmd subst single-quoted backtick --reviewer",
+            "echo \"$(echo '`')\"\ngh pr create --draft --title `date` --reviewer alice",
+        ),
+        (
+            "R3 MUST-2 dq cmd subst single-quoted backtick echo backtick",
+            "echo \"$(echo '`')\"\necho `gh pr create --title x` --draft",
+        ),
+        (
+            "R3 MUST-2 dq backtick + cmd subst single-quoted backtick",
+            "echo \"`date` $(echo '`')\"\ngh pr create --draft --title `date` --reviewer alice",
+        ),
+        (
+            "R3 MUST-2 single-line dq cmd subst single-quoted backtick --reviewer",
+            "echo \"$(echo '`')\" && gh pr create --draft --title `date` --reviewer alice",
+        ),
+        // Delta round 2 SHOULD-1: nested ${... $(echo a}b) ...}
+        (
+            "R3 SHOULD-1 nested param brace + cmd subst with } --reviewer",
+            "gh pr create --draft --title ${FOO:-$(echo a}b)} --reviewer alice",
+        ),
+        (
+            "R3 SHOULD-1 nested param brace + cmd subst with } --draft=false",
+            "gh pr create --draft --title ${FOO:-$(echo a}b)} --draft=false",
+        ),
+        (
+            "R3 SHOULD-1 nested param brace + cmd subst with } edit",
+            "gh pr edit 123 -R owner/repo --title ${FOO:-$(echo a}b)} --add-reviewer alice",
+        ),
+        // Escaped & quote-mixed command names
+        (
+            "R3 ESC g\\h pr merge",
+            r"g\h pr merge 1 -R owner/repo --squash",
+        ),
+        (
+            "R3 ESC \\gh pr merge",
+            r"\gh pr merge 1 -R owner/repo --squash",
+        ),
+        ("R3 ESC g\\h pr create", r"g\h pr create --title x"),
+        (
+            "R3 ESC g\\h pr edit",
+            r"g\h pr edit 123 -R owner/repo --add-reviewer alice",
+        ),
+        (
+            "R3 ESC g''h pr merge",
+            "g''h pr merge 1 -R owner/repo --squash",
+        ),
+        (
+            "R3 ESC g\"\"h pr merge",
+            "g\"\"h pr merge 1 -R owner/repo --squash",
+        ),
+        (
+            "R3 ESC \"\"gh pr merge",
+            "\"\"gh pr merge 1 -R owner/repo --squash",
+        ),
+        ("R3 ESC g''h pr create", "g''h pr create --title x"),
+        ("R3 ESC g\"\"h pr create", "g\"\"h pr create --title x"),
+        ("R3 ESC \"\"gh pr create", "\"\"gh pr create --title x"),
+        ("R3 ESC \"gh\" pr create", "\"gh\" pr create --title x"),
+        ("R3 ESC gh pr \"create\"", "gh pr \"create\" --title x"),
+        (
+            "R3 ESC gh pr \"merge\"",
+            "gh pr \"merge\" 1 -R owner/repo --squash",
+        ),
+        (
+            "R3 ESC bash -c g\\h pr merge",
+            r"bash -c 'g\h pr merge 1 -R owner/repo --squash'",
+        ),
+        (
+            "R3 ESC bash -c g\"\"h pr create",
+            "bash -c 'g\"\"h pr create --title x'",
+        ),
+    ];
+
+    for (label, cmd) in must_deny_cases {
+        assert_differential(&env, label, cmd, true);
+    }
+
+    let must_allow_cases = [
+        (
+            "R3 MUST-1 legitimate draft after comment backtick",
+            "# note: `foo\ngh pr create --title `date` --draft",
+        ),
+        (
+            "R3 MUST-1 legitimate draft after inline comment backtick",
+            "echo ok # `\ngh pr create --title `date` --draft",
+        ),
+        (
+            "R3 MUST-2 legitimate draft after dq cmd subst single-quoted backtick",
+            "echo \"$(echo '`')\"\ngh pr create --title `date` --draft",
+        ),
+        (
+            "R3 MUST-2 legitimate draft single-line dq cmd subst single-quoted backtick",
+            "echo \"$(echo '`')\" && gh pr create --title `date` --draft",
+        ),
+        (
+            "R3 SHOULD-1 legitimate draft with nested param brace + cmd subst",
+            "gh pr create --title ${FOO:-$(echo a}b)} --draft",
+        ),
+        (
+            "R3 ESC legitimate draft g\\h",
+            r"g\h pr create --draft --title x",
+        ),
+        (
+            "R3 ESC legitimate draft g\"\"h",
+            "g\"\"h pr create --draft --title x",
+        ),
+        ("R3 ESC safe echo g\\h", r"echo g\h pr create --title x"),
+        ("R3 ESC safe echo \"gh\"", "echo \"gh\" pr create --title x"),
+    ];
+
+    for (label, cmd) in must_allow_cases {
+        assert_differential(&env, label, cmd, false);
+    }
+}

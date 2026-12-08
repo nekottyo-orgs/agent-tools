@@ -3454,4 +3454,86 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn regression_round3_all_must_should_cases() {
+        let t = test_env();
+        let gh_unmet = FnGh(|args: &[String]| {
+            if args.first().map(String::as_str) != Some("pr") {
+                return None;
+            }
+            Some(
+                json!({
+                    "url": "https://github.com/owner/repo/pull/123",
+                    "author": {"login": "me"},
+                    "headRefName": "feature/target",
+                    "headRefOid": "2222222222222222222222222222222222222222",
+                    "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                    "reviews": []
+                })
+                .to_string(),
+            )
+        });
+
+        let must_deny = [
+            // MUST-1 (6 deny cases + backtick-internal/# boundary)
+            "# note: `foo\ngh pr create --draft --title `date` --reviewer alice",
+            "# note: `foo\ngh pr create --draft --title `date` --draft=false",
+            "# note: `foo\ngh pr edit 123 -R owner/repo --title `date` --add-reviewer alice",
+            "# `\necho `gh pr create --title x` --draft",
+            "echo ok # `\ngh pr create --draft --title `date` --reviewer alice",
+            "echo ok; # `\ngh pr create --draft --title `date` --reviewer alice",
+            // MUST-2 (4 deny cases)
+            "echo \"$(echo '`')\"\ngh pr create --draft --title `date` --reviewer alice",
+            "echo \"$(echo '`')\"\necho `gh pr create --title x` --draft",
+            "echo \"`date` $(echo '`')\"\ngh pr create --draft --title `date` --reviewer alice",
+            "echo \"$(echo '`')\" && gh pr create --draft --title `date` --reviewer alice",
+            // SHOULD-1 (3 deny cases)
+            "gh pr create --draft --title ${FOO:-$(echo a}b)} --reviewer alice",
+            "gh pr create --draft --title ${FOO:-$(echo a}b)} --draft=false",
+            "gh pr edit 123 -R owner/repo --title ${FOO:-$(echo a}b)} --add-reviewer alice",
+            // Escaped / quote-mixed command names
+            r"g\h pr merge 1 -R owner/repo --squash",
+            r"g\h pr create --title x",
+            r"g\h pr edit 123 -R owner/repo --add-reviewer alice",
+            "g''h pr merge 1 -R owner/repo --squash",
+            "g\"\"h pr merge 1 -R owner/repo --squash",
+            "\"\"gh pr merge 1 -R owner/repo --squash",
+            "g''h pr create --title x",
+            "g\"\"h pr create --title x",
+            "\"\"gh pr create --title x",
+            "\"gh\" pr create --title x",
+            "gh pr \"create\" --title x",
+            "gh pr \"merge\" 1 -R owner/repo --squash",
+        ];
+        for cmd in must_deny {
+            assert!(
+                run(&t.env, &gh_unmet, &input("Bash", json!({"command": cmd}))).is_some(),
+                "expected deny for {cmd}"
+            );
+        }
+
+        let must_allow = [
+            // MUST-1 (2 allow cases)
+            "# note: `foo\ngh pr create --title `date` --draft",
+            "echo ok # `\ngh pr create --title `date` --draft",
+            // MUST-2 (2 allow cases: multiline + single-line)
+            "echo \"$(echo '`')\"\ngh pr create --title `date` --draft",
+            "echo \"$(echo '`')\" && gh pr create --title `date` --draft",
+            // SHOULD-1 (1 allow case)
+            "gh pr create --title ${FOO:-$(echo a}b)} --draft",
+            // Escaped / quote-mixed safe cases
+            r"g\h pr create --draft --title x",
+            "g\"\"h pr create --draft --title x",
+            r"echo g\h pr create --title x",
+            "echo \"gh\" pr create --title x",
+        ];
+        for cmd in must_allow {
+            assert_eq!(
+                run(&t.env, &gh_unmet, &input("Bash", json!({"command": cmd}))),
+                None,
+                "expected allow for {cmd}"
+            );
+        }
+    }
 }
