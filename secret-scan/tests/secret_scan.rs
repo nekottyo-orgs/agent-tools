@@ -304,7 +304,8 @@ mod net_ipv4 {
             c("URL 内の /33 パス", "https://34.117.59.81/33/users", "ipv4"),
             c("userinfo 付き URL の末尾数字パス (https://user:pass@.../10)", "https://alice:s3cr3t@34.117.59.81/10", "ipv4"),
             c("userinfo 付き URL の末尾 /0 (redis://default@.../0)", "redis://default@34.117.59.81/0", "ipv4"),
-            c("空ユーザー名 userinfo 付き URL の末尾 /0 (redis://:pw@.../0)", "redis://:mysecretpw@34.117.59.81/0", "ipv4"),
+            c("空ユーザー名 userinfo 付き URL の末尾 /0 (redis://:pw@.../0)", cat(&["redis", "://:", "mysecretpw", "@", "34.117", ".59.81/0"]), "ipv4,url"),
+            c("空ユーザー名 userinfo 付き HTTPS URL の末尾 /0 (https://:pw@.../0)", cat(&["https", "://:", "mysecretpw", "@", "34.117", ".59.81/0"]), "ipv4"),
             c("スキーム無し IPv4 の数字パス (/10/users)", "34.117.59.81/10/users", "ipv4"),
             c("スキーム無し IPv4 の拡張子付き数字パス (/10.json)", "34.117.59.81/10.json", "ipv4"),
             c("スキーム無し IPv4 のクエリ付き数字パス (/10?v=1)", "34.117.59.81/10?v=1", "ipv4"),
@@ -500,14 +501,14 @@ mod db_credential {
             c("password 付き接続 URL (redis、user は default)", format!("REDIS=redis://default:{pw}@cache.example.test:6379/0"), "url"),
             c("password 付き接続 URL (mongodb+srv)", format!("URI=mongodb+srv://appuser:{pw}@c.example.test/app"), "url"),
             // SS-6: 空ユーザー名・+driver スキーム・128 文字超パスワード
-            c("SS-6: 空ユーザー名の redis URL", cat(&["redis", "://:", &pw_ss, "@prod-redis.internal:6379/0"]), "url"),
-            c("SS-6: +driver スキーム (postgresql+psycopg2)", cat(&["postgresql+psycopg2", "://app:", &pw_ss, "@prod-db.internal:5432/main"]), "url"),
-            c("SS-6: +driver スキーム (mysql+pymysql)", cat(&["mysql+pymysql", "://app:", &pw_ss, "@prod-db.internal:3306/main"]), "url"),
-            c("SS-6: +driver スキーム (mssql+pyodbc)", cat(&["mssql+pyodbc", "://app:", &pw_ss, "@prod-db.internal:1433/main"]), "url"),
-            c("SS-6 境界: 6 文字の password は撃つ", cat(&["postgresql", "://app:", &pw6, "@prod-db.internal:5432/main"]), "url"),
-            c("SS-6 境界: 128 文字の password は撃つ", cat(&["postgresql", "://app:", &pw128, "@prod-db.internal:5432/main"]), "url"),
-            c("SS-6 境界: 129 文字の password は撃つ", cat(&["postgresql", "://app:", &pw129, "@prod-db.internal:5432/main"]), "url"),
-            c("SS-6: 160 文字の password は撃つ", cat(&["postgresql", "://app:", &pw160, "@prod-db.internal:5432/main"]), "url"),
+            c("SS-6: 空ユーザー名の redis URL", cat(&["redis", "://:", &pw_ss, "@cache.example.test:6379/0"]), "url"),
+            c("SS-6: +driver スキーム (postgresql+psycopg2)", cat(&["postgresql+psycopg2", "://app:", &pw_ss, "@db.example.test:5432/main"]), "url"),
+            c("SS-6: +driver スキーム (mysql+pymysql)", cat(&["mysql+pymysql", "://app:", &pw_ss, "@db.example.test:3306/main"]), "url"),
+            c("SS-6: +driver スキーム (mssql+pyodbc)", cat(&["mssql+pyodbc", "://app:", &pw_ss, "@db.example.test:1433/main"]), "url"),
+            c("SS-6 境界: 6 文字の password は撃つ", cat(&["postgresql", "://app:", &pw6, "@db.example.test:5432/main"]), "url"),
+            c("SS-6 境界: 128 文字の password は撃つ", cat(&["postgresql", "://app:", &pw128, "@db.example.test:5432/main"]), "url"),
+            c("SS-6 境界: 129 文字の password は撃つ", cat(&["postgresql", "://app:", &pw129, "@db.example.test:5432/main"]), "url"),
+            c("SS-6: 160 文字の password は撃つ", cat(&["postgresql", "://app:", &pw160, "@db.example.test:5432/main"]), "url"),
             c("JDBC の password= パラメータ", format!("jdbc:postgresql://db.example.test:5432/app?user=app&password={pw}"), "jdbc"),
             c("DB の password 環境変数", format!("export PGPASSWORD={pw}"), "env"),
             c("DB の password 環境変数 (クォート付き)", format!(r#"POSTGRES_PASSWORD="{pw}""#), "env"),
@@ -517,15 +518,15 @@ mod db_credential {
             c("SS-2: 単発 \\n を含む PGPASSWORD は撃つ", cat(&["PG", "PASSWORD=", "Xy9!kL\\n", "2pQ7rS4t"]), "env"),
             c("SS-2: 単発 \\r を含む PGPASSWORD は撃つ", cat(&["PG", "PASSWORD=", "Xy9!kL\\r", "2pQ7rS4t"]), "env"),
             c("SS-2: 50 文字 + 単発 \\n の PGPASSWORD は撃つ", cat(&["PG", "PASSWORD=", "Xy9!kL\\n", "2pQ7rS4tU6vW8xY0zA2bC4dE6fG8hI0jK2lM4nO6pQ8"]), "env"),
-            c("SS-2: 単発 \\n を含む redis URL は撃つ", cat(&["redis", "://:", "Xy9!kL\\n", "2pQ7rS4t@prod-redis.internal:6379/0"]), "url"),
-            c("SS-1: $ 始まりの redis URL は撃つ", cat(&["redis", "://:", "$Xy9!kL2m", "P4qR6sT8@prod-redis.internal:6379/0"]), "url"),
+            c("SS-2: 単発 \\n を含む redis URL は撃つ", cat(&["redis", "://:", "Xy9!kL\\n", "2pQ7rS4t@cache.example.test:6379/0"]), "url"),
+            c("SS-1: $ 始まりの redis URL は撃つ", cat(&["redis", "://:", "$Xy9!kL2m", "P4qR6sT8@cache.example.test:6379/0"]), "url"),
             c("SS-2: my_ + ランダム値の POSTGRES_PASSWORD は撃つ", cat(&["POSTGRES_", "PASSWORD=", &pw_my]), "env"),
             c("SS-2: my_ + ランダム値の MYSQL_PWD は撃つ", cat(&["MYSQL_", "PWD=", &pw_my]), "env"),
             c("password 無しの接続 URL", "DSN=postgres://readonly@replica.example.test:5432/analytics", "none"),
             c("SS-6 対照: password 無しの redis URL", "redis://localhost:6379/0", "none"),
             c("SS-6 対照: password 無しの postgresql URL", "postgresql://app@host/db", "none"),
-            c("SS-6 対照: 空ユーザー名でも 5 文字以下の password は撃たない", "redis://:Ab3dE@prod-redis.internal:6379/0", "none"),
-            c("SS-6 対照: 空ユーザー名でも低エントロピー password は撃たない", "redis://:aaaaaaaaaa@prod-redis.internal:6379/0", "none"),
+            c("SS-6 対照: 空ユーザー名でも 5 文字以下の password は撃たない", "redis://:Ab3dE@cache.example.test:6379/0", "none"),
+            c("SS-6 対照: 空ユーザー名でも低エントロピー password は撃たない", "redis://:aaaaaaaaaa@cache.example.test:6379/0", "none"),
             c("プレースホルダ password", "DSN=mysql://user:password@localhost:3306/dbname", "none"),
             c("変数展開の password", "DSN=postgres://user:${DB_PASSWORD}@host/db", "none"),
             c("検出器のパターンソース行", r#"    (r'(?i)(mysql://)\\S+:\\S+@', "MySQL Connection String"),"#, "none"),
@@ -2848,5 +2849,59 @@ fn generic_dedup_respects_boundaries_coexistence_and_exempts() {
         adj_findings.iter().find(|x| x["rule"] == "ipv4").map(|x| x["value"].as_str()),
         Some(Some(ip)),
         "{adj_findings:?}"
+    );
+}
+
+#[test]
+fn db_url_with_non_reserved_domain_and_ipv4_preserves_both_rules_and_masks_secret() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let p = t.file("policy.json", &policy_json().to_string());
+    let pw = gen(ALNUM, 12, 601);
+    let pw_prefix: String = pw.chars().take(6).collect();
+    let scan_line = |line: &str| scan(&p, "example/repo", format!("+++ b/f.md\n@@ -0,0 +1 @@\n+{line}\n"));
+
+    // 非予約ドメイン (.internal) の DB URL は url と email の両方を検出し、email 値は … で完全に伏せる
+    let redis_internal = cat(&["redis", "://:", &pw, "@", "prod-redis", ".internal:6379/0"]);
+    let out_redis = scan_line(&redis_internal);
+    assert_eq!(rules_of(&out_redis), "email,url");
+    assert!(!out_redis.stdout.contains(&pw), "stdout={}", out_redis.stdout);
+    let f_redis = findings(&out_redis).unwrap();
+    assert_eq!(f_redis.iter().find(|x| x["rule"] == "email").map(|x| x["value"].as_str()), Some(Some("…")));
+    assert_eq!(
+        f_redis.iter().find(|x| x["rule"] == "url").map(|x| x["value"].as_str()),
+        Some(Some(format!("{pw_prefix}…").as_str()))
+    );
+
+    let pg_driver_internal = cat(&["postgresql+psycopg2", "://app:", &pw, "@", "prod-db", ".internal:5432/main"]);
+    let out_pg = scan_line(&pg_driver_internal);
+    assert_eq!(rules_of(&out_pg), "email,url");
+    assert!(!out_pg.stdout.contains(&pw), "stdout={}", out_pg.stdout);
+    let f_pg = findings(&out_pg).unwrap();
+    assert_eq!(f_pg.iter().find(|x| x["rule"] == "email").map(|x| x["value"].as_str()), Some(Some("…")));
+
+    // 5 文字以下の password は db-credential/url では撃たず、email 側では先頭マスクして報告する
+    let short_internal = cat(&["redis", "://:", "Ab3dE", "@", "prod-redis", ".internal:6379/0"]);
+    let out_short = scan_line(&short_internal);
+    assert_eq!(rules_of(&out_short), "email");
+    let f_short = findings(&out_short).unwrap();
+    assert_eq!(
+        f_short.iter().find(|x| x["rule"] == "email").map(|x| x["value"].as_str()),
+        Some(Some("…@prod-redis.internal"))
+    );
+
+    // IPv4 ホスト + 空ユーザー名 DB URL 末尾 /0 は ipv4 と url を両方検出し、password はマスクしつつ隣接する IPv4 値は保持する
+    let ip = concat!("34.117", ".59.81");
+    let redis_ip = cat(&["redis", "://:", &pw, "@", ip, "/0"]);
+    let out_ip = scan_line(&redis_ip);
+    assert_eq!(rules_of(&out_ip), "ipv4,url");
+    assert!(!out_ip.stdout.contains(&pw), "stdout={}", out_ip.stdout);
+    let f_ip = findings(&out_ip).unwrap();
+    assert_eq!(f_ip.iter().find(|x| x["rule"] == "ipv4").map(|x| x["value"].as_str()), Some(Some(ip)));
+    assert_eq!(
+        f_ip.iter().find(|x| x["rule"] == "url").map(|x| x["value"].as_str()),
+        Some(Some(format!("{pw_prefix}…").as_str()))
     );
 }
