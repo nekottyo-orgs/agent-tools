@@ -320,7 +320,7 @@ fn is_exempt(exempts: &[Exempt], path: &str, cls: &str, rule: &str) -> bool {
     })
 }
 
-fn mask_prefix(value: &str) -> String {
+pub fn mask_prefix(value: &str) -> String {
     match value.char_indices().nth(6) {
         Some((i, _)) => format!("{}…", &value[..i]),
         None => "…".to_string(),

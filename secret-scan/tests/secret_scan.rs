@@ -408,6 +408,14 @@ mod email {
             c("mailto: 後ろの :a/b は SSH パスとみなさない", format!("mailto:{prod_mail}:a/b"), "email"),
             c("+ サブアドレス付きメールの :a/b", cat(&["alice+ops", "@", "corp.example-prod.io:a/b"]), "email"),
             c("認証付き ssh:// URL はメールとして検出する", cat(&["ssh://alice:s3cr3t", "@", "corp.example-prod.io:2222/srv/app"]), "email"),
+            c("認証付き空ユーザ URL (:pw@host)", cat(&["https://:Str0ngPass", "@", "corp.example-prod.io:8080/org/repo.git"]), "email"),
+            c("認証付き複数コロン userinfo URL", cat(&["https://alice:pw1:Str0ngPass", "@", "corp.example-prod.io:8080/org/repo.git"]), "email"),
+            c("クエリ内の実メールアドレスは検出を維持する", format!("https://docs.corp.io/?email={prod_mail}"), "email"),
+            c("クエリ内の git@github.com は VCS 除外を維持する", "link https://docs.corp.io/?remote=git@github.com:owner/repo end", "none"),
+            c("スラッシュなしクエリ内の git@github.com も VCS 除外を維持する", "https://docs.corp.io?remote=git@github.com:owner/repo", "none"),
+            c("フラグメント内の git@github.com も VCS 除外を維持する", "https://docs.corp.io/#remote=git@github.com:owner/repo", "none"),
+            c("パス内の git@github.com も VCS 除外を維持する", "https://docs.corp.io/path/git@github.com:owner/repo", "none"),
+            c("認証なし https://git@github.com は VCS 除外を維持する", "https://git@github.com:443/org/repo.git", "none"),
             c("SSH URL の git@github.com", "git clone git@github.com:example/repo.git ./repo", "none"),
             c("SSH URL (独自ホスト owner/repo)", "git clone git@git.example-corp.io:owner/repo", "none"),
             c("SSH URL (独自ホスト .git 終端)", "git clone git@git.example-corp.io:myrepo.git", "none"),
@@ -1127,6 +1135,46 @@ fn identifier_values_are_not_masked() {
         let ok = got.as_ref().is_some_and(|f| f["class"] == class && f["rule"] == rule && f["value"] == value);
         if !ok {
             ng.push(format!("  NG {class}/{rule}: 期待 値 {value} そのまま / 実際 {}", got.map_or("検出なし".into(), |f| f.to_string())));
+        }
+    }
+    assert!(ng.is_empty(), "{} 件失敗\n{}", ng.len(), ng.join("\n"));
+}
+
+#[test]
+fn url_userinfo_password_email_value_is_masked() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let p = t.file("policy.json", &policy_json().to_string());
+    let pw = gen(ALNUM, 10, 420);
+    let short_pw = gen(ALNUM, 6, 421);
+    let prod_mail = cat(&["alice", "@", "corp.example-prod.io"]);
+    let pw_prefix: String = pw.chars().take(6).collect();
+    let cases = [
+        ("HTTPS 認証付き URL (独自ホスト)", cat(&["git clone https://alice:", &pw, "@", "corp.example-prod.io:8080/org/repo.git"]), format!("{pw_prefix}…@corp.example-prod.io"), Some(pw.clone())),
+        ("HTTPS 認証付き URL (github.com)", cat(&["https://alice:", &pw, "@", "github.com:443/org/repo.git"]), format!("{pw_prefix}…@github.com"), Some(pw.clone())),
+        ("HTTPS 認証付き URL (6 文字以下は … のみ)", cat(&["https://alice:", &short_pw, "@", "corp.example-prod.io:8080/org/repo.git"]), "…@corp.example-prod.io".to_string(), Some(short_pw.clone())),
+        ("HTTPS 認証付き URL (空ユーザ :pw@host)", cat(&["https://:", &pw, "@", "corp.example-prod.io:8080/org/repo.git"]), format!("{pw_prefix}…@corp.example-prod.io"), Some(pw.clone())),
+        ("HTTPS 認証付き URL (複数コロン userinfo)", cat(&["https://alice:pw1:", &pw, "@", "corp.example-prod.io:8080/org/repo.git"]), format!("{pw_prefix}…@corp.example-prod.io"), Some(pw.clone())),
+        ("ssh:// 認証付き URL", cat(&["ssh://alice:", &short_pw, "@", "corp.example-prod.io:2222/srv/app"]), "…@corp.example-prod.io".to_string(), Some(short_pw.clone())),
+        ("通常メールは value 不変", format!("contact {prod_mail} now"), prod_mail.clone(), None),
+        ("クエリ内メールは value 不変", format!("https://docs.corp.io/?email={prod_mail}"), prod_mail.clone(), None),
+        ("クエリ内コロン付きメールは value 不変", cat(&["https://docs.corp.io/?a=foo:", &prod_mail]), prod_mail.clone(), None),
+        ("パスワード無し user@ URL は value 不変", cat(&["https://", &prod_mail, ":8080/api"]), prod_mail, None),
+    ];
+    let mut ng = Vec::new();
+    for (desc, line, want_value, secret) in cases {
+        let out = scan(&p, "example/repo", &format!("+++ b/f.md\n@@ -0,0 +1 @@\n+{line}\n"));
+        let got = findings(&out).and_then(|f| f.first().cloned());
+        let ok = got.as_ref().is_some_and(|f| {
+            f["class"] == "email"
+                && f["rule"] == "email"
+                && f["value"] == want_value
+                && secret.as_ref().is_none_or(|s| !f["value"].as_str().is_some_and(|v| v.contains(s)))
+        });
+        if !ok {
+            ng.push(format!("  NG {desc}: 期待 email/email 値 {want_value} / 実際 {}", got.map_or("検出なし".into(), |f| f.to_string())));
         }
     }
     assert!(ng.is_empty(), "{} 件失敗\n{}", ng.len(), ng.join("\n"));
