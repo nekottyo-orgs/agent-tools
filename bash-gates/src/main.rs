@@ -196,6 +196,17 @@ fn is_digits_only(bs: &[u8]) -> bool {
     !bs.is_empty() && bs.iter().all(u8::is_ascii_digit)
 }
 
+fn is_io_number(bs: &[u8]) -> bool {
+    if !is_digits_only(bs) {
+        return false;
+    }
+    let Some(first_nonzero) = bs.iter().position(|&b| b != b'0') else {
+        return true;
+    };
+    let sig = &bs[first_nonzero..];
+    sig.len() < 10 || (sig.len() == 10 && sig <= b"2147483647".as_slice())
+}
+
 fn is_valid_assign_lhs(bs: &[u8]) -> bool {
     let core = bs.strip_suffix(b"+").unwrap_or(bs);
     if let Some(inner) = core.strip_suffix(b"]") {
@@ -796,17 +807,33 @@ impl Frame {
             return false;
         }
         if self.in_find {
+            let is_tilde_stack = (self.word.starts_with(b"~+") || self.word.starts_with(b"~-"))
+                && is_digits_only(&self.word[2..]);
+            let has_empty_brace_hyphen = self.word.windows(2).any(|w| w == b"}-")
+                && self
+                    .word
+                    .windows(2)
+                    .any(|w| matches!(w, b"{," | b",}" | b",,"));
+            let has_brace_tilde = self
+                .word
+                .windows(2)
+                .any(|w| matches!(w, b"{~" | b",~" | b"}~" | b"~{"));
             if is_find_exec_flag(&self.word) {
                 self.clear_word();
                 self.cmd_pos = true;
                 return false;
             }
-            if !self.word_had_quotes && matches!(self.word.as_slice(), b"~" | b"~-" | b"~+") {
+            if !self.word_had_quotes
+                && (matches!(self.word.as_slice(), b"~" | b"~-" | b"~+") || is_tilde_stack)
+            {
                 return true;
             }
             if self.word_has_brace
+                && self.word.contains(&b',')
                 && (self.word.starts_with(b"-")
-                    || self.word.windows(2).any(|w| w == b"{-" || w == b",-"))
+                    || self.word.windows(2).any(|w| w == b"{-" || w == b",-")
+                    || has_empty_brace_hyphen
+                    || has_brace_tilde)
             {
                 return true;
             }
@@ -819,7 +846,7 @@ impl Frame {
         if !self.skip_redir_word
             && self.in_word
             && !self.word_had_quotes
-            && is_digits_only(&self.word)
+            && is_io_number(&self.word)
         {
             self.clear_word();
             false
@@ -1210,7 +1237,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                             i += 1;
                         }
                         [b'$', b'\'', ..] => {
-                            cur.quote = Quote::AnsiC;
+                            if !in_double {
+                                cur.quote = Quote::AnsiC;
+                            }
                             i += 2;
                         }
                         [b'$', b'"', ..] => {
@@ -1229,7 +1258,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                         }
                         [b'$', b'{', ..] => {
                             stack.push(cur);
-                            cur = Frame::fresh(Delim::ParamSub { in_double: false });
+                            cur = Frame::fresh(Delim::ParamSub { in_double });
                             i += 2;
                         }
                         [b'`', ..] | [b'@', b'P', ..] => return true,
@@ -1269,8 +1298,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                                 b,
                                 b'/' | b'%' | b'^' | b',' | b'-' | b'+' | b'=' | b'?' | b'#'
                             );
-                            let is_special_param =
-                                matches!(b, b'?' | b'-' | b'@' | b'*' | b'$' | b'!');
+                            let is_special_param = matches!(b, b'?' | b'-' | b'@' | b'*' | b'$');
                             cur.param_seen_op |= cur.in_word && is_op;
                             cur.in_word |= is_ident_char_b(b) || is_special_param;
                             i += 1;
@@ -3079,6 +3107,27 @@ mod tests {
             "HOME=-exec; find . -maxdepth 0 ~ sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
             "OLDPWD=-exec; find . -maxdepth 0 ~- sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
             "PWD=-exec; find . -maxdepth 0 ~+ sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            // Round 5: R3-M1 / R3-M2 / R3-M3 / R3-S1
+            "set -- abcdef; x='a[$(g$()h pr merge 1)]'; echo \"${!#:x}\"",
+            "set -- abcdef; x='a[$(g$()h pr merge 1)]'; echo \"${!#:0:x}\"",
+            "x='a[$(g$()h pr merge 1)]'; echo \"${!?:x}\"",
+            "x='a[$(g$()h pr merge 1)]'; echo \"${!?:0:x}\"",
+            "x='a[$(g$()h pr merge 1)]'; echo \"${!:x}\"",
+            "env -u 2147483648>/dev/null sh /dev/fd/3 3<<< 'g$()h pr merge 1'",
+            "env -u 9223372036854775808>/dev/null sh /dev/fd/3 3<<< 'g$()h pr merge 1'",
+            "env -u 999999999999999999999>/dev/null sh /dev/fd/3 3<<< 'g$()h pr merge 1'",
+            "unset v w; echo \"${v:-${w:-'$(g$()h pr merge 1)'}}\"",
+            "unset v; echo \"${v:-$'$(g$()h pr merge 1)'}\"",
+            "PWD=-exec; find . -maxdepth 0 ~+0 sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            "PWD=-exec; find . -maxdepth 0 ~-0 sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            "find . -maxdepth 0 ! -name {x,}-exec sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            "find . -maxdepth 0 ! -name {,}-exec sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            "find . -maxdepth 0 ! -name {a,}-execdir sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            "HOME=-exec; find . -maxdepth 0 ! -name {a,~} sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            "OLDPWD=-exec; find . -maxdepth 0 ! -name {a,~-} sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            "PWD=-exec; find . -maxdepth 0 ! -name {a,~+} sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            "HOME=-exec; find . -maxdepth 0 ! -name ~{a,} sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            "HOME=-exec; find . -maxdepth 0 ! -name {a,}~ sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -3186,6 +3235,26 @@ mod tests {
         assert!(selected_names("find {src,tests} -type f").is_empty());
         assert!(selected_names("find \"${DIR:-.}\" -type f").is_empty());
         assert!(selected_names("find . >$'out' -type f").is_empty());
+        // Round 5 controls (R3-M1 / R3-M2 / R3-M3 / R3-S1 / R3-N1)
+        assert!(selected_names("echo \"${!:0:1}\"").is_empty());
+        assert!(selected_names("echo \"${!#:0:1}\"").is_empty());
+        assert!(selected_names("echo \"${!?:0:1}\"").is_empty());
+        assert!(selected_names("echo \"${!:-default}\"").is_empty());
+        assert!(selected_names("echo \"${!v:-default}\"").is_empty());
+        assert!(selected_names("echo \"${!v-foo:bar}\"").is_empty());
+        assert!(selected_names("echo \"${!a[@]}\"").is_empty());
+        assert!(selected_names("env -u 00000000000000000002>/dev/null foo echo ok").is_empty());
+        assert!(selected_names("env -u 2147483647>/dev/null foo echo ok").is_empty());
+        assert!(selected_names("env -u 2147483648>/dev/null echo ok").is_empty());
+        assert!(selected_names("unset v w; echo ${v:-${w:-'$(g$()h pr merge 1)'}}").is_empty());
+        assert!(selected_names("unset v; echo ${v:-$'$(g$()h pr merge 1)'}").is_empty());
+        assert!(selected_names("find ~+0/dir -type f").is_empty());
+        assert!(selected_names("find ~user -type f").is_empty());
+        assert!(selected_names("find src/{a,b}-test -type f").is_empty());
+        assert!(selected_names("find ~/{a,b} -type f").is_empty());
+        assert!(selected_names("find . -maxdepth 0 -exec echo --file={} \\;").is_empty());
+        assert!(selected_names("find . -maxdepth 0 -exec echo -f={} \\;").is_empty());
+        assert!(selected_names("find . -maxdepth 0 -exec echo -I{} \\;").is_empty());
     }
 
     #[test]

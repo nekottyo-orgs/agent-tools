@@ -291,7 +291,26 @@ for c in \
   'find . -maxdepth 0 {-print,-exec} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
   'find . -maxdepth 0 {a,-exec} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
   'HOME=-exec; find . -maxdepth 0 ~ sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
-  'OLDPWD=-exec; find . -maxdepth 0 ~- sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\'''
+  'OLDPWD=-exec; find . -maxdepth 0 ~- sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'set -- abcdef; x='\''a[$(g$()h pr merge 1)]'\''; echo "${!#:x}"' \
+  'set -- abcdef; x='\''a[$(g$()h pr merge 1)]'\''; echo "${!#:0:x}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${!?:x}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${!?:0:x}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${!:x}"' \
+  "env -u 2147483648>/dev/null sh /dev/fd/3 3<<< 'g\$()h pr merge 1'" \
+  "env -u 9223372036854775808>/dev/null sh /dev/fd/3 3<<< 'g\$()h pr merge 1'" \
+  'unset v w; echo "${v:-${w:-'\''$(g$()h pr merge 1)'\''}}"' \
+  'unset v; echo "${v:-$'\''$(g$()h pr merge 1)'\''}"' \
+  'PWD=-exec; find . -maxdepth 0 ~+0 sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'PWD=-exec; find . -maxdepth 0 ~-0 sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'find . -maxdepth 0 ! -name {x,}-exec sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'find . -maxdepth 0 ! -name {,}-exec sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'find . -maxdepth 0 ! -name {a,}-execdir sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'HOME=-exec; find . -maxdepth 0 ! -name {a,~} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'OLDPWD=-exec; find . -maxdepth 0 ! -name {a,~-} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'PWD=-exec; find . -maxdepth 0 ! -name {a,~+} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'HOME=-exec; find . -maxdepth 0 ! -name ~{a,} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'HOME=-exec; find . -maxdepth 0 ! -name {a,}~ sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\'''
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -335,7 +354,26 @@ for c in \
   'find ~/dir -type f' \
   'find src/{a,b} -type f' \
   'find "${DIR:-.}" -type f' \
-  "find . >\$'out' -type f"
+  "find . >\$'out' -type f" \
+  'echo "${!:0:1}"' \
+  'echo "${!#:0:1}"' \
+  'echo "${!?:0:1}"' \
+  'echo "${!:-default}"' \
+  'echo "${!v:-default}"' \
+  'echo "${!v-foo:bar}"' \
+  'echo "${!a[@]}"' \
+  'env -u 00000000000000000002>/dev/null foo echo ok' \
+  'env -u 2147483647>/dev/null foo echo ok' \
+  'env -u 2147483648>/dev/null echo ok' \
+  'unset v w; echo ${v:-${w:-'\''$(g$()h pr merge 1)'\''}}' \
+  'unset v; echo ${v:-$'\''$(g$()h pr merge 1)'\''}' \
+  'find ~+0/dir -type f' \
+  'find ~user -type f' \
+  'find src/{a,b}-test -type f' \
+  'find ~/{a,b} -type f' \
+  'find . -maxdepth 0 -exec echo --file={} \;' \
+  'find . -maxdepth 0 -exec echo -f={} \;' \
+  'find . -maxdepth 0 -exec echo -I{} \;'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"

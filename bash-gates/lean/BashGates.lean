@@ -80,6 +80,12 @@ private def isValidIdent : Bytes → Bool
 
 private def isDigitsOnly (bs : Bytes) : Bool := !bs.isEmpty && bs.all isDigitB
 
+private def isIoNumber (bs : Bytes) : Bool :=
+  if !isDigitsOnly bs then false
+  else
+    let sig := bs.dropWhile (· == 48)
+    sig.length < 10 || (sig.length == 10 && sig.foldl (fun acc b => acc * 10 + (b.toNat - 48)) 0 ≤ 2147483647)
+
 private def isValidAssignLhs (bs : Bytes) : Bool :=
   let core := if bs.getLast? == some 43 then bs.dropLast else bs
   if core.getLast? == some 93 then
@@ -395,12 +401,23 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
           (false, { c with cmdPos := false, wrapper := .none, wrapperEndFlags := false,
                            inFind := f.inFind || base == findCmdBytes }, stack)
   else if f.inFind then
+    let isTildeStack :=
+      (startsWithB f.word (asciiBytes "~+") || startsWithB f.word (asciiBytes "~-")) &&
+      isDigitsOnly (f.word.drop 2)
+    let hasEmptyBraceHyphen :=
+      containsB f.word (asciiBytes "}-") &&
+      (containsB f.word (asciiBytes "{,") || containsB f.word (asciiBytes ",}") || containsB f.word (asciiBytes ",,"))
+    let hasBraceTilde :=
+      containsB f.word (asciiBytes "{~") || containsB f.word (asciiBytes ",~") ||
+      containsB f.word (asciiBytes "}~") || containsB f.word (asciiBytes "~{")
     if isFindExecFlag f.word then
       (false, { f.clearWord with cmdPos := true }, stack)
-    else if !f.wordHadQuotes && (f.word == asciiBytes "~" || f.word == asciiBytes "~-" || f.word == asciiBytes "~+") then
+    else if !f.wordHadQuotes &&
+        (f.word == asciiBytes "~" || f.word == asciiBytes "~-" || f.word == asciiBytes "~+" || isTildeStack) then
       (true, f, stack)
-    else if f.wordHasBrace &&
-        (startsWithB f.word (asciiBytes "-") || containsB f.word (asciiBytes "{-") || containsB f.word (asciiBytes ",-")) then
+    else if f.wordHasBrace && containsB f.word [44] &&
+        (startsWithB f.word (asciiBytes "-") || containsB f.word (asciiBytes "{-") ||
+         containsB f.word (asciiBytes ",-") || hasEmptyBraceHyphen || hasBraceTilde) then
       (true, f, stack)
     else
       (false, f.clearWord, stack)
@@ -408,7 +425,7 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
     (false, f.clearWord, stack)
 
 private def finishRedirect (f : Frame) (stack : List Frame) : Bool × Frame × List Frame :=
-  if !f.skipRedirWord && f.inWord && !f.wordHadQuotes && isDigitsOnly f.word then
+  if !f.skipRedirWord && f.inWord && !f.wordHadQuotes && isIoNumber f.word then
     (false, f.clearWord, stack)
   else
     finishWord f stack
@@ -622,11 +639,13 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
   | 39 :: rest =>
     if !inDouble then .inr ({ cur with quote := .single }, stack, rest)
     else .inr (cur, stack, rest)
-  | 36 :: 39 :: rest => .inr ({ cur with quote := .ansiC }, stack, rest)
+  | 36 :: 39 :: rest =>
+    if !inDouble then .inr ({ cur with quote := .ansiC }, stack, rest)
+    else .inr (cur, stack, rest)
   | 36 :: 34 :: rest => .inr ({ cur with quote := .double }, stack, rest)
   | 36 :: 40 :: 40 :: rest => .inr (Frame.fresh .arith, cur :: stack, rest)
   | 36 :: 40 :: rest => .inr (Frame.fresh .cmdSub, cur :: stack, rest)
-  | 36 :: 123 :: rest => .inr (Frame.fresh (.paramSub false), cur :: stack, rest)
+  | 36 :: 123 :: rest => .inr (Frame.fresh (.paramSub inDouble), cur :: stack, rest)
   | 96 :: _ => .inl true
   | 64 :: 80 :: _ => .inl true
   | 123 :: rest => .inr ({ cur with parenDepth := cur.parenDepth + 1 }, stack, rest)
@@ -651,7 +670,7 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
   | b :: rest =>
     let isOp := b == 47 || b == 37 || b == 94 || b == 44 || b == 45 ||
                 b == 43 || b == 61 || b == 63 || b == 35
-    let isSpecialParam := b == 63 || b == 45 || b == 64 || b == 42 || b == 36 || b == 33
+    let isSpecialParam := b == 63 || b == 45 || b == 64 || b == 42 || b == 36
     let seenOp := cur.paramSeenOp || (cur.inWord && isOp)
     let inW := cur.inWord || isIdentCharB b || isSpecialParam
     .inr ({ cur with paramSeenOp := seenOp, inWord := inW }, stack, rest)
