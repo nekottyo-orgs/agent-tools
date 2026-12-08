@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.1.7](https://github.com/nekottyo-orgs/agent-tools/compare/herdr-timeline/v0.1.6...herdr-timeline/v0.1.7) - 2026-12-08
+
+### Changes
+- chore(release): 公開に失敗した場合の扱いを tagpr 設定に残す by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/120
+
 ## [v0.1.6](https://github.com/nekottyo-orgs/agent-tools/compare/herdr-timeline/v0.1.5...herdr-timeline/v0.1.6) - 2026-12-08
 
 ### Changes
