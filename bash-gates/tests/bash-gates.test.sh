@@ -207,7 +207,7 @@ assert_eq "a b c sub gh1 slow" "$(ran)" "4. 入力 JSON が壊れていれば全
 reset; run_raw '{"tool_input":{"command":123}}' >/dev/null
 assert_eq "a b c sub gh1 slow" "$(ran)" "4. command が文字列でなければ全員起動"
 
-# 4b. コマンド位置の展開・行継続・グロブ・不透明コマンドは全員起動
+# 4b. コマンド位置の展開・行継続・グロブ・不透明コマンド・パース不能境界は全員起動
 for c in \
   'g$()h pr merge 1 -R owner/repo' \
   'g$(:)h pr merge 1 -R owner/repo' \
@@ -222,11 +222,72 @@ for c in \
   'exec gh pr merge 1' \
   'sh -c "gh pr merge 1"' \
   'bash -c "git commit"' \
-  'true; g$()h pr merge 1'
+  'true; g$()h pr merge 1' \
+  'echo $(case x in x) g$()h pr merge 1;; esac)' \
+  $'cat <<EOF\n\'\nEOF\ng$()h pr merge 1' \
+  $'cat <<EOF\n\' $(g$()h pr merge 1)\nEOF' \
+  'echo "${x:-"'"'"'"}" ; g$()h pr merge 1' \
+  'echo "${x:-" #"}" ; g$()h pr merge 1' \
+  'echo `g\$()h pr merge 1`' \
+  'echo `echo \`g$()h pr merge 1\``' \
+  $'echo $(( ${x/\\\'/0} + 0 )); g$()h pr merge 1 # \'))' \
+  "cat 'unclosed" \
+  'cat "unclosed' \
+  $'# comment\ng$()h pr merge 1' \
+  $'true # c\ng$()h pr merge 1' \
+  "echo 'g\$()h pr merge 1' | bash" \
+  "<<< 'g\$()h pr merge 1' sh" \
+  "bash /dev/stdin <<< 'g\$()h pr merge 1'" \
+  "BASH_ENV=<(echo 'g\$()h pr merge 1') bash /dev/null" \
+  "bash \$'-c' 'g\$()h pr merge 1'" \
+  "bash -eo pipefail -c 'g\$()h pr merge 1'" \
+  "source <(echo 'g\$()h pr merge 1')" \
+  "'.' <(echo 'g\$()h pr merge 1')" \
+  "trap 'g\$()h pr merge 1' EXIT" \
+  "alias x='g\$()h'; x pr merge 1" \
+  "x='a[\$(g\$()h pr merge 1)]'; : \$((x))" \
+  'x='\''$(g$()h pr merge 1)'\''; : "${x@P}"' \
+  "command -p sh -c 'g\$()h pr merge 1'" \
+  "echo 1 | xargs -P 1 g\$()h pr merge 1" \
+  "printf '\\x67h pr merge 1\\n' | xargs env" \
+  "env -S'g\${U}h pr merge 1'" \
+  "timeout 10 g\$()h pr merge 1" \
+  "find . -maxdepth 0 -exec g\$()h pr merge 1 \\;" \
+  "FOO+=bar g\$()h pr merge 1" \
+  "/usr/bin/g@(h) pr merge 1" \
+  "HOME=\$(type -P g\$()h); ~ pr merge 1" \
+  '\' \
+  '[\'
 do
   reset; run "$c" >/dev/null
-  assert_eq "a b c sub gh1 slow" "$(ran)" "4b. 不透明なコマンド位置は全員起動"
+  label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
+  assert_eq "a b c sub gh1 slow" "$(ran)" "4b. [$label] は全員起動"
 done
+
+# 4c. 日常的な heredoc / [[ ]] / case / 配列代入等は選択的 dispatch を維持
+for c in \
+  $'cat <<\'EOF\' > /tmp/x\n$HOME/bin\nEOF' \
+  $'cat <<\'EOF\'\neval is dangerous\nEOF' \
+  $'cat <<EOF\nhello $HOME\nEOF' \
+  $'cat <<-\'EOF\'\n\t\thello\n\tEOF' \
+  '[[ -n "$a" && "$b" == "c" ]] && echo ok' \
+  $'case "$x" in\n  *.rs) echo rust ;;\n  *) echo other ;;\nesac' \
+  'arr=($x); echo ok' \
+  'arr=(*.txt); echo ok' \
+  'a[0]=1; echo "${a[0]}"' \
+  '(( 1 + 1 )) && echo ok' \
+  '# only comment'
+do
+  reset; run "$c" >/dev/null
+  label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"
+  assert_eq "" "$(ran)" "4c. [$label] は子を起動しない"
+done
+reset; run $'git commit -m "$(cat <<\'EOF\'\nfix: don\'t break\nEOF\n)"' >/dev/null
+assert_eq "a b c" "$(ran)" "4c. heredoc 付き git commit は git のみ起動"
+reset; run $'git commit -F - <<\'EOF\'\nfeat: demo\n\n* item 1\nEOF' >/dev/null
+assert_eq "a b c" "$(ran)" "4c. markdown 箇条書き heredoc 付き git commit は git のみ起動"
+reset; run $'gh pr create --body "$(cat <<\'EOF\'\n## Summary\n* change 1\nEOF\n)"' >/dev/null
+assert_eq "gh1" "$(ran)" "4c. heredoc 付き gh pr create は gh のみ起動"
 
 # 5. manifest が読めなければ deny、exit 0
 reset

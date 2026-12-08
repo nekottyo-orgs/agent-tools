@@ -172,17 +172,334 @@ fn is_sep_b(b: u8) -> bool {
     matches!(b, b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>')
 }
 
+fn is_ident_start_b(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_char_b(b: u8) -> bool {
+    is_ident_start_b(b) || b.is_ascii_digit()
+}
+
 fn is_valid_ident(bs: &[u8]) -> bool {
-    matches!(bs.first(), Some(&c) if c.is_ascii_alphabetic() || c == b'_')
-        && bs[1..].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    matches!(bs.first(), Some(&c) if is_ident_start_b(c))
+        && bs[1..].iter().all(|&c| is_ident_char_b(c))
+}
+
+fn is_digits_only(bs: &[u8]) -> bool {
+    !bs.is_empty() && bs.iter().all(u8::is_ascii_digit)
+}
+
+fn is_valid_assign_lhs(bs: &[u8]) -> bool {
+    let core = bs.strip_suffix(b"+").unwrap_or(bs);
+    if let Some(inner) = core.strip_suffix(b"]") {
+        let Some(pos) = inner.iter().position(|&b| b == b'[') else {
+            return false;
+        };
+        is_valid_ident(&inner[..pos]) && is_digits_only(&inner[pos + 1..])
+    } else {
+        is_valid_ident(core)
+    }
 }
 
 fn is_dollar_var_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'*' | b'#' | b'?' | b'$' | b'!' | b'-' | b'{')
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'_' | b'@' | b'*' | b'#' | b'?' | b'$' | b'!' | b'-' | b'{'
+        )
 }
 
 fn basename_b(bs: &[u8]) -> &[u8] {
     bs.rsplit(|&b| b == b'/').next().unwrap_or(bs)
+}
+
+const CMD_KEYWORDS: &[&[u8]] = &[
+    b"if", b"then", b"elif", b"else", b"while", b"until", b"do", b"!",
+];
+
+const OPAQUE_CMDS: &[&[u8]] = &[
+    b"eval",
+    b"exec",
+    b"source",
+    b"trap",
+    b"alias",
+    b"mapfile",
+    b"readarray",
+    b"coproc",
+    b"let",
+    b"sh",
+    b"bash",
+    b"dash",
+    b"zsh",
+    b"ksh",
+    b"ash",
+    b"rbash",
+    b"busybox",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WrapperKind {
+    None,
+    Generic,
+    Command,
+    Builtin,
+    Nohup,
+    Setsid,
+    Time,
+    Env,
+    Nice,
+    Stdbuf,
+    Sudo,
+    Doas,
+    TimeoutDur,
+    Xargs,
+}
+
+fn wrapper_of(bs: &[u8]) -> WrapperKind {
+    match bs {
+        b"command" => WrapperKind::Command,
+        b"builtin" => WrapperKind::Builtin,
+        b"nohup" => WrapperKind::Nohup,
+        b"setsid" => WrapperKind::Setsid,
+        b"time" => WrapperKind::Time,
+        b"env" => WrapperKind::Env,
+        b"nice" => WrapperKind::Nice,
+        b"stdbuf" => WrapperKind::Stdbuf,
+        b"sudo" => WrapperKind::Sudo,
+        b"doas" => WrapperKind::Doas,
+        b"timeout" => WrapperKind::TimeoutDur,
+        b"xargs" => WrapperKind::Xargs,
+        _ => WrapperKind::None,
+    }
+}
+
+/// ラッパー固有のフラグが引数を取るか (`Some(true)`)、取らないか (`Some(false)`)、未知のため fail-closed (`None`) かを返す。
+fn check_wrapper_flag(w: WrapperKind, flag: &[u8]) -> Option<bool> {
+    match w {
+        WrapperKind::Command => (flag.len() > 1
+            && flag[1..].iter().all(|&b| matches!(b, b'p' | b'v' | b'V')))
+        .then_some(false),
+        WrapperKind::Time => (flag == b"-p").then_some(false),
+        WrapperKind::Builtin | WrapperKind::Nohup | WrapperKind::Generic | WrapperKind::None => {
+            None
+        }
+        WrapperKind::Setsid => matches!(flag, b"-w" | b"--wait").then_some(false),
+        WrapperKind::Nice => {
+            if matches!(flag, b"-n" | b"--adjustment") {
+                Some(true)
+            } else if (flag.starts_with(b"-n") && flag.len() > 2)
+                || flag.starts_with(b"--adjustment=")
+                || is_digits_only(&flag[1..])
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        WrapperKind::Stdbuf => {
+            if matches!(
+                flag,
+                b"-i" | b"-o" | b"-e" | b"--input" | b"--output" | b"--error"
+            ) {
+                Some(true)
+            } else if ((flag.starts_with(b"-i")
+                || flag.starts_with(b"-o")
+                || flag.starts_with(b"-e"))
+                && flag.len() > 2)
+                || flag.starts_with(b"--input=")
+                || flag.starts_with(b"--output=")
+                || flag.starts_with(b"--error=")
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        WrapperKind::Env => {
+            if flag.starts_with(b"--") {
+                if matches!(flag, b"--unset" | b"--chdir" | b"--argv0") {
+                    Some(true)
+                } else if matches!(flag, b"--ignore-environment" | b"--null" | b"--debug")
+                    || flag.starts_with(b"--unset=")
+                    || flag.starts_with(b"--chdir=")
+                    || flag.starts_with(b"--argv0=")
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            } else if flag.contains(&b'S') {
+                None
+            } else if matches!(flag, b"-u" | b"-C" | b"-a") {
+                Some(true)
+            } else if ((flag.starts_with(b"-u")
+                || flag.starts_with(b"-C")
+                || flag.starts_with(b"-a"))
+                && flag.len() > 2)
+                || (flag.len() > 1 && flag[1..].iter().all(|&b| matches!(b, b'i' | b'0' | b'v')))
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        WrapperKind::Sudo => {
+            if matches!(
+                flag,
+                b"-u"
+                    | b"-g"
+                    | b"-C"
+                    | b"-D"
+                    | b"-h"
+                    | b"-p"
+                    | b"-r"
+                    | b"-t"
+                    | b"-T"
+                    | b"-U"
+                    | b"--user"
+                    | b"--group"
+                    | b"--chdir"
+                    | b"--host"
+                    | b"--prompt"
+                    | b"--role"
+                    | b"--type"
+                    | b"--command-timeout"
+                    | b"--other-user"
+            ) {
+                Some(true)
+            } else if matches!(
+                flag,
+                b"-n"
+                    | b"-E"
+                    | b"-H"
+                    | b"-b"
+                    | b"-k"
+                    | b"-K"
+                    | b"-P"
+                    | b"-S"
+                    | b"-v"
+                    | b"-A"
+                    | b"--preserve-env"
+                    | b"--set-home"
+                    | b"--non-interactive"
+                    | b"--background"
+                    | b"--stdin"
+                    | b"--validate"
+                    | b"--askpass"
+            ) || flag.starts_with(b"--user=")
+                || flag.starts_with(b"--group=")
+                || flag.starts_with(b"--chdir=")
+                || flag.starts_with(b"--host=")
+                || flag.starts_with(b"--prompt=")
+                || flag.starts_with(b"--role=")
+                || flag.starts_with(b"--type=")
+                || flag.starts_with(b"--command-timeout=")
+                || flag.starts_with(b"--other-user=")
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        WrapperKind::Doas => {
+            if matches!(flag, b"-u" | b"-C") {
+                Some(true)
+            } else if flag == b"-n" {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        WrapperKind::TimeoutDur => {
+            if matches!(flag, b"-k" | b"--kill-after" | b"-s" | b"--signal") {
+                Some(true)
+            } else if ((flag.starts_with(b"-k") || flag.starts_with(b"-s")) && flag.len() > 2)
+                || matches!(
+                    flag,
+                    b"--preserve-status" | b"--foreground" | b"-v" | b"--verbose"
+                )
+                || flag.starts_with(b"--kill-after=")
+                || flag.starts_with(b"--signal=")
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        WrapperKind::Xargs => {
+            if matches!(
+                flag,
+                b"-a"
+                    | b"-d"
+                    | b"-E"
+                    | b"-e"
+                    | b"-I"
+                    | b"-L"
+                    | b"-n"
+                    | b"-P"
+                    | b"-s"
+                    | b"-J"
+                    | b"--arg-file"
+                    | b"--delimiter"
+                    | b"--eof"
+                    | b"--replace"
+                    | b"--max-lines"
+                    | b"--max-args"
+                    | b"--max-procs"
+                    | b"--max-chars"
+            ) {
+                Some(true)
+            } else if matches!(
+                flag,
+                b"-0"
+                    | b"--null"
+                    | b"-p"
+                    | b"--interactive"
+                    | b"-r"
+                    | b"--no-run-if-empty"
+                    | b"-t"
+                    | b"--verbose"
+                    | b"-x"
+                    | b"--exit"
+                    | b"--show-limits"
+            ) || ((flag.starts_with(b"-I")
+                || flag.starts_with(b"-n")
+                || flag.starts_with(b"-P")
+                || flag.starts_with(b"-L")
+                || flag.starts_with(b"-s")
+                || flag.starts_with(b"-d")
+                || flag.starts_with(b"-E")
+                || flag.starts_with(b"-a"))
+                && flag.len() > 2)
+                || flag.starts_with(b"--arg-file=")
+                || flag.starts_with(b"--delimiter=")
+                || flag.starts_with(b"--eof=")
+                || flag.starts_with(b"--replace=")
+                || flag.starts_with(b"--max-lines=")
+                || flag.starts_with(b"--max-args=")
+                || flag.starts_with(b"--max-procs=")
+                || flag.starts_with(b"--max-chars=")
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn is_find_exec_flag(w: &[u8]) -> bool {
+    matches!(w, b"-exec" | b"-execdir" | b"-ok" | b"-okdir")
+}
+
+fn is_cond_arith_op(w: &[u8]) -> bool {
+    matches!(w, b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge")
+}
+
+struct Heredoc {
+    delim: Vec<u8>,
+    strip_tabs: bool,
+    quoted: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -198,8 +515,14 @@ enum Quote {
 enum Delim {
     Top,
     CmdSub,
-    Backtick,
     Arith,
+    ParamSub { in_double: bool },
+    ArrayAssign,
+    Cond,
+    CaseWord,
+    CaseIn,
+    CasePattern,
+    CaseBody,
 }
 
 struct Frame {
@@ -207,9 +530,11 @@ struct Frame {
     quote: Quote,
     paren_depth: usize,
     cmd_pos: bool,
-    in_shell: bool,
-    shell_end_flags: bool,
-    after_wrapper: bool,
+    wrapper: WrapperKind,
+    wrapper_end_flags: bool,
+    used_xargs: bool,
+    in_find: bool,
+    param_seen_op: bool,
     skip_next_word: bool,
     in_word: bool,
     word: Vec<u8>,
@@ -217,18 +542,22 @@ struct Frame {
     is_assign_rhs: bool,
     word_has_glob: bool,
     word_has_bracket: bool,
+    pending_heredocs: Vec<Heredoc>,
 }
 
 impl Frame {
     fn fresh(delim: Delim) -> Self {
+        let cmd_pos = matches!(delim, Delim::Top | Delim::CmdSub | Delim::CaseBody);
         Self {
             delim,
             quote: Quote::None,
             paren_depth: 0,
-            cmd_pos: delim != Delim::Arith,
-            in_shell: false,
-            shell_end_flags: false,
-            after_wrapper: false,
+            cmd_pos,
+            wrapper: WrapperKind::None,
+            wrapper_end_flags: false,
+            used_xargs: false,
+            in_find: false,
+            param_seen_op: false,
             skip_next_word: false,
             in_word: false,
             word: Vec::new(),
@@ -236,6 +565,7 @@ impl Frame {
             is_assign_rhs: false,
             word_has_glob: false,
             word_has_bracket: false,
+            pending_heredocs: Vec::new(),
         }
     }
 
@@ -250,16 +580,30 @@ impl Frame {
 
     fn reset_cmd(&mut self) {
         self.clear_word();
-        self.cmd_pos = true;
-        self.in_shell = false;
-        self.shell_end_flags = false;
-        self.after_wrapper = false;
+        self.cmd_pos = matches!(self.delim, Delim::Top | Delim::CmdSub | Delim::CaseBody);
+        self.wrapper = WrapperKind::None;
+        self.wrapper_end_flags = false;
+        self.used_xargs = false;
+        self.in_find = false;
         self.skip_next_word = false;
     }
 
+    fn keep_word(&self) -> bool {
+        self.cmd_pos
+            || self.in_find
+            || matches!(
+                self.delim,
+                Delim::Cond | Delim::CaseIn | Delim::CasePattern | Delim::CaseBody
+            )
+    }
+
     fn add_word_byte(&mut self, b: u8, quoted: bool) {
-        let is_eq = !quoted && b == b'=' && !self.is_assign_rhs && !self.word_had_quotes && is_valid_ident(&self.word);
-        let keep_word = self.cmd_pos || self.in_shell;
+        let is_eq = !quoted
+            && b == b'='
+            && !self.is_assign_rhs
+            && !self.word_had_quotes
+            && is_valid_assign_lhs(&self.word);
+        let keep_word = self.keep_word();
         self.in_word = true;
         if keep_word {
             self.word.push(b);
@@ -272,13 +616,59 @@ impl Frame {
         self.cmd_pos && !self.is_assign_rhs && self.in_word
     }
 
-    fn finish_word(&mut self) -> bool {
+    fn finish_word(&mut self, stack: &mut Vec<Frame>) -> bool {
         if !self.in_word {
             return false;
         }
         if self.skip_next_word {
             self.clear_word();
             self.skip_next_word = false;
+            return false;
+        }
+        if self.delim == Delim::CaseWord {
+            self.clear_word();
+            self.delim = Delim::CaseIn;
+            return false;
+        }
+        if self.delim == Delim::CaseIn {
+            if !self.word_had_quotes && self.word == b"in" {
+                self.clear_word();
+                self.delim = Delim::CasePattern;
+                return false;
+            }
+            return true;
+        }
+        if self.delim == Delim::CasePattern {
+            if !self.word_had_quotes && self.word == b"esac" {
+                self.clear_word();
+                *self = pop_frame(std::mem::replace(self, Frame::fresh(Delim::Top)), stack);
+                return false;
+            }
+            self.clear_word();
+            return false;
+        }
+        if self.delim == Delim::Cond {
+            if !self.word_had_quotes && self.word == b"]]" {
+                if self.paren_depth > 0 {
+                    return true;
+                }
+                self.clear_word();
+                *self = pop_frame(std::mem::replace(self, Frame::fresh(Delim::Top)), stack);
+                return false;
+            }
+            if !self.word_had_quotes && is_cond_arith_op(&self.word) {
+                return true;
+            }
+            self.clear_word();
+            return false;
+        }
+        if self.delim == Delim::CaseBody
+            && self.cmd_pos
+            && !self.word_had_quotes
+            && self.word == b"esac"
+        {
+            self.clear_word();
+            *self = pop_frame(std::mem::replace(self, Frame::fresh(Delim::Top)), stack);
             return false;
         }
         if self.cmd_pos {
@@ -292,93 +682,89 @@ impl Frame {
             if self.word_has_bracket && !matches!(self.word.as_slice(), b"[" | b"[[") {
                 return true;
             }
-            if !self.word_had_quotes
-                && matches!(
-                    self.word.as_slice(),
-                    b"if" | b"then" | b"elif" | b"else" | b"while" | b"until" | b"do" | b"!" | b"coproc"
-                )
-            {
+            if !self.word_had_quotes && CMD_KEYWORDS.contains(&self.word.as_slice()) {
                 self.clear_word();
+                return false;
+            }
+            if !self.word_had_quotes && self.word == b"[[" {
+                self.clear_word();
+                self.cmd_pos = false;
+                self.wrapper = WrapperKind::None;
+                self.wrapper_end_flags = false;
+                let parent = std::mem::replace(self, Frame::fresh(Delim::Cond));
+                stack.push(parent);
+                return false;
+            }
+            if !self.word_had_quotes && self.word == b"case" {
+                self.clear_word();
+                self.cmd_pos = false;
+                self.wrapper = WrapperKind::None;
+                self.wrapper_end_flags = false;
+                let parent = std::mem::replace(self, Frame::fresh(Delim::CaseWord));
+                stack.push(parent);
                 return false;
             }
             let base = basename_b(&self.word);
-            if matches!(base, b"eval" | b"exec") {
+            if self.word == b"." || OPAQUE_CMDS.contains(&base) {
                 return true;
             }
-            if matches!(
-                base,
-                b"command" | b"builtin" | b"nohup" | b"env" | b"time" | b"nice" | b"sudo" | b"doas" | b"xargs"
-            ) {
-                self.clear_word();
-                self.cmd_pos = true;
-                self.after_wrapper = true;
-                return false;
-            }
-            if self.after_wrapper && self.word.starts_with(b"-") {
-                if self.word == b"-S" || self.word.starts_with(b"--split-string") {
-                    return true;
+            if self.wrapper != WrapperKind::None
+                && !self.wrapper_end_flags
+                && self.word.starts_with(b"-")
+            {
+                if self.word == b"--" {
+                    self.clear_word();
+                    self.cmd_pos = true;
+                    self.wrapper_end_flags = true;
+                    return false;
                 }
-                let skip = matches!(
-                    self.word.as_slice(),
-                    b"-u" | b"-C" | b"-g" | b"-p" | b"-r" | b"-t" | b"-U" | b"-I" | b"-n" | b"-L"
-                );
+                let Some(skip) = check_wrapper_flag(self.wrapper, &self.word) else {
+                    return true;
+                };
                 self.clear_word();
                 self.cmd_pos = true;
-                self.after_wrapper = true;
                 self.skip_next_word = skip;
                 return false;
             }
-            let is_shell = matches!(base, b"sh" | b"bash" | b"dash" | b"zsh" | b"ksh" | b"ash");
+            if self.wrapper == WrapperKind::TimeoutDur {
+                self.clear_word();
+                self.cmd_pos = true;
+                self.wrapper = WrapperKind::Generic;
+                self.wrapper_end_flags = false;
+                return false;
+            }
+            let wk = wrapper_of(base);
+            if wk != WrapperKind::None {
+                self.clear_word();
+                self.cmd_pos = true;
+                self.wrapper = wk;
+                self.wrapper_end_flags = false;
+                self.used_xargs |= wk == WrapperKind::Xargs;
+                return false;
+            }
+            let is_find = base == b"find";
             self.clear_word();
             self.cmd_pos = false;
-            self.after_wrapper = false;
-            if is_shell {
-                self.in_shell = true;
-                self.shell_end_flags = false;
-            }
+            self.wrapper = WrapperKind::None;
+            self.wrapper_end_flags = false;
+            self.in_find |= is_find;
             return false;
         }
-        if self.in_shell && !self.shell_end_flags {
-            if self.word == b"--" {
-                self.clear_word();
-                self.shell_end_flags = true;
-                return false;
-            }
-            if self.word.starts_with(b"--") {
-                let skip = matches!(self.word.as_slice(), b"--rcfile" | b"--init-file");
-                self.clear_word();
-                self.skip_next_word = skip;
-                return false;
-            }
-            if self.word.starts_with(b"-") {
-                if self.word.contains(&b'c') || self.word.contains(&b's') {
-                    return true;
-                }
-                let skip = self.word == b"-o";
-                self.clear_word();
-                self.skip_next_word = skip;
-                return false;
-            }
-            if self.word.starts_with(b"+") {
-                let skip = self.word == b"+o";
-                self.clear_word();
-                self.skip_next_word = skip;
-                return false;
-            }
+        if self.in_find && is_find_exec_flag(&self.word) {
             self.clear_word();
-            self.in_shell = false;
+            self.cmd_pos = true;
             return false;
         }
         self.clear_word();
         false
     }
 
-    fn finish_redirect(&mut self) -> bool {
-        if self.in_word && !self.word_had_quotes && !self.word.is_empty() && self.word.iter().all(u8::is_ascii_digit) {
+    fn finish_redirect(&mut self, stack: &mut Vec<Frame>) -> bool {
+        if self.in_word && !self.word_had_quotes && is_digits_only(&self.word) {
             self.clear_word();
             false
         } else {
-            self.finish_word()
+            self.finish_word(stack)
         }
     }
 }
@@ -386,11 +772,184 @@ impl Frame {
 fn pop_frame(cur: Frame, stack: &mut Vec<Frame>) -> Frame {
     match stack.pop() {
         Some(mut parent) => {
-            parent.in_word |= cur.delim != Delim::Top;
+            parent.in_word |= matches!(
+                cur.delim,
+                Delim::CmdSub | Delim::Arith | Delim::ParamSub { .. }
+            );
             parent
         }
         None => cur,
     }
+}
+
+fn scan_single_quoted(bs: &[u8]) -> Option<(&[u8], usize)> {
+    let pos = bs.iter().position(|&b| b == b'\'')?;
+    Some((&bs[..pos], pos + 1))
+}
+
+fn scan_double_quoted_heredoc(bs: &[u8]) -> Option<(&[u8], usize)> {
+    for (idx, &b) in bs.iter().enumerate() {
+        match b {
+            b'"' => return Some((&bs[..idx], idx + 1)),
+            b'\\' | b'$' | b'`' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_heredoc_delim(bs: &[u8]) -> Option<(Vec<u8>, bool, usize)> {
+    let mut pos = bs.iter().position(|&b| !is_space_b(b)).unwrap_or(bs.len());
+    let mut delim = Vec::new();
+    let mut quoted = false;
+    let mut started = false;
+    while pos < bs.len() {
+        match bs[pos..] {
+            [b'\'', ref rest @ ..] => {
+                let (chunk, adv) = scan_single_quoted(rest)?;
+                delim.extend_from_slice(chunk);
+                quoted = true;
+                started = true;
+                pos += 1 + adv;
+            }
+            [b'"', ref rest @ ..] => {
+                let (chunk, adv) = scan_double_quoted_heredoc(rest)?;
+                delim.extend_from_slice(chunk);
+                quoted = true;
+                started = true;
+                pos += 1 + adv;
+            }
+            [b'\\', b, ..] => {
+                if b == b'\n' || b == b'\r' {
+                    return None;
+                }
+                delim.push(b);
+                quoted = true;
+                started = true;
+                pos += 2;
+            }
+            [b'\\'] | [b'$', ..] | [b'`', ..] => return None,
+            [b'#', ..] => {
+                if !started {
+                    return None;
+                }
+                delim.push(b'#');
+                started = true;
+                pos += 1;
+            }
+            [b, ..] => {
+                if is_space_b(b) || is_sep_b(b) {
+                    break;
+                }
+                delim.push(b);
+                started = true;
+                pos += 1;
+            }
+            [] => break,
+        }
+    }
+    if delim.is_empty() {
+        None
+    } else {
+        Some((delim, quoted, pos))
+    }
+}
+
+fn split_line_count(bs: &[u8]) -> (&[u8], bool, usize) {
+    match bs.iter().position(|&b| b == b'\n') {
+        Some(pos) => (&bs[..pos], true, pos + 1),
+        None => (bs, false, bs.len()),
+    }
+}
+
+fn strip_leading_tabs(bs: &[u8]) -> &[u8] {
+    let pos = bs.iter().position(|&b| b != b'\t').unwrap_or(bs.len());
+    &bs[pos..]
+}
+
+fn unquoted_body_has_opaque(bs: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bs.len() {
+        match bs[i..] {
+            [b'\\', b'\\', ..] => i += 2,
+            [b'\\'] | [b'\\', b'\r'] => return true,
+            [b'\\', _, ..] => i += 2,
+            [b'$', b'(', ..] | [b'$', b'{', ..] | [b'`', ..] => return true,
+            [_, ..] => i += 1,
+            [] => break,
+        }
+    }
+    false
+}
+
+fn consume_heredocs(hs: &[Heredoc], bs: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    for hd in hs {
+        loop {
+            let cur_bs = &bs[offset..];
+            let (line, has_nl, adv) = split_line_count(cur_bs);
+            let cmp = if hd.strip_tabs {
+                strip_leading_tabs(line)
+            } else {
+                line
+            };
+            offset += adv;
+            if cmp == hd.delim.as_slice() {
+                break;
+            }
+            if !has_nl {
+                return None;
+            }
+            if !hd.quoted && unquoted_body_has_opaque(line) {
+                return None;
+            }
+        }
+    }
+    Some(offset)
+}
+
+fn is_safe_array_subscript(bs: &[u8]) -> Option<usize> {
+    match bs {
+        [b'@', b']', ..] | [b'*', b']', ..] => Some(2),
+        [d, ref rest @ ..] if d.is_ascii_digit() => {
+            let digits = rest.iter().position(|&b| !b.is_ascii_digit())?;
+            (rest[digits] == b']').then_some(1 + digits + 1)
+        }
+        _ => None,
+    }
+}
+
+fn handle_open_paren(cur: &mut Frame, stack: &mut Vec<Frame>) -> bool {
+    if cur.in_word
+        && cur.cmd_pos
+        && !cur.is_assign_rhs
+        && matches!(cur.word.last(), Some(b'+' | b'@' | b'!'))
+    {
+        return true;
+    }
+    if cur.in_word && cur.is_assign_rhs && cur.word.last() == Some(&b'=') {
+        cur.clear_word();
+        let parent = std::mem::replace(cur, Frame::fresh(Delim::ArrayAssign));
+        stack.push(parent);
+        return false;
+    }
+    if cur.delim == Delim::CasePattern {
+        if !(!cur.in_word && cur.paren_depth == 0) {
+            cur.clear_word();
+            cur.paren_depth += 1;
+        }
+        return false;
+    }
+    if cur.finish_word(stack) {
+        return true;
+    }
+    if cur.delim == Delim::Cond {
+        cur.paren_depth += 1;
+    } else {
+        cur.reset_cmd();
+        cur.paren_depth += 1;
+    }
+    false
 }
 
 /// コマンド位置に静的断定できない展開・行継続・グロブ・不透明コマンドがあれば true を返す。
@@ -403,7 +962,19 @@ fn is_opaque(bs: &[u8]) -> bool {
             Quote::Comment => match bs[i..] {
                 [b'\n', ..] => {
                     cur.reset_cmd();
+                    cur.quote = Quote::None;
                     i += 1;
+                    if cur.used_xargs && cur.wrapper != WrapperKind::None {
+                        return true;
+                    }
+                    if !cur.pending_heredocs.is_empty() {
+                        let Some(consumed) = consume_heredocs(&cur.pending_heredocs, &bs[i..])
+                        else {
+                            return true;
+                        };
+                        cur.pending_heredocs.clear();
+                        i += consumed;
+                    }
                 }
                 [_, ..] => i += 1,
                 [] => break,
@@ -422,7 +993,7 @@ fn is_opaque(bs: &[u8]) -> bool {
             },
             Quote::AnsiC => match bs[i..] {
                 [b'\\', _, ..] => i += 2,
-                [b'\\'] => i += 1,
+                [b'\\'] => return true,
                 [b'\'', ..] => {
                     cur.quote = Quote::None;
                     cur.in_word = true;
@@ -453,6 +1024,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                     }
                     i += 2;
                 }
+                [b'\\'] => return true,
                 [b'"', ..] => {
                     cur.quote = Quote::None;
                     cur.in_word = true;
@@ -474,21 +1046,25 @@ fn is_opaque(bs: &[u8]) -> bool {
                     cur = Frame::fresh(Delim::CmdSub);
                     i += 2;
                 }
+                [b'$', b'{', ..] => {
+                    if cur.cmd_pos && !cur.is_assign_rhs {
+                        return true;
+                    }
+                    stack.push(cur);
+                    cur = Frame::fresh(Delim::ParamSub { in_double: true });
+                    i += 2;
+                }
                 [b'$', ref rest @ ..] => {
-                    if cur.cmd_pos && !cur.is_assign_rhs && rest.first().is_some_and(|&c| is_dollar_var_char(c)) {
+                    if cur.cmd_pos
+                        && !cur.is_assign_rhs
+                        && rest.first().is_some_and(|&c| is_dollar_var_char(c))
+                    {
                         return true;
                     }
                     cur.add_word_byte(b'$', true);
                     i += 1;
                 }
-                [b'`', ..] => {
-                    if cur.cmd_pos && !cur.is_assign_rhs {
-                        return true;
-                    }
-                    stack.push(cur);
-                    cur = Frame::fresh(Delim::Backtick);
-                    i += 1;
-                }
+                [b'`', ..] => return true,
                 [b, ..] => {
                     cur.add_word_byte(b, true);
                     i += 1;
@@ -506,278 +1082,506 @@ fn is_opaque(bs: &[u8]) -> bool {
                     cur = Frame::fresh(Delim::CmdSub);
                     i += 2;
                 }
-                [b'`', ..] => {
-                    stack.push(cur);
-                    cur = Frame::fresh(Delim::Backtick);
-                    i += 1;
-                }
-                [b'\'', ..] => {
-                    cur.quote = Quote::Single;
-                    i += 1;
-                }
-                [b'"', ..] => {
-                    cur.quote = Quote::Double;
-                    i += 1;
-                }
                 [b'(', ..] => {
                     cur.paren_depth += 1;
                     i += 1;
                 }
-                [b')', b')', ..] if cur.paren_depth == 0 => {
-                    cur = pop_frame(cur, &mut stack);
-                    i += 2;
+                [b')', b')', ..] => {
+                    if cur.paren_depth > 0 {
+                        cur.paren_depth -= 1;
+                        i += 1;
+                    } else {
+                        cur = pop_frame(cur, &mut stack);
+                        i += 2;
+                    }
                 }
                 [b')', ..] => {
                     cur.paren_depth = cur.paren_depth.saturating_sub(1);
                     i += 1;
                 }
-                [_, ..] => i += 1,
-                [] => break,
-            },
-            Quote::None => match bs[i..] {
-                [b'\\', b'\r', b'\n', ..] => {
-                    if cur.is_cmd_word_cont() {
-                        return true;
-                    }
-                    i += 3;
-                }
-                [b'\\', b'\n', ..] => {
-                    if cur.is_cmd_word_cont() {
-                        return true;
-                    }
-                    i += 2;
-                }
-                [b'\\', b, ..] => {
-                    cur.add_word_byte(b, true);
-                    i += 2;
-                }
-                [b'\\'] => i += 1,
-                [b'\'', ..] => {
-                    cur.quote = Quote::Single;
-                    cur.in_word = true;
-                    cur.word_had_quotes = true;
-                    i += 1;
-                }
-                [b'"', ..] => {
-                    cur.quote = Quote::Double;
-                    cur.in_word = true;
-                    cur.word_had_quotes = true;
-                    i += 1;
-                }
-                [b'$', b'(', b'(', ..] => {
-                    if cur.cmd_pos && !cur.is_assign_rhs {
-                        return true;
-                    }
-                    stack.push(cur);
-                    cur = Frame::fresh(Delim::Arith);
-                    i += 3;
-                }
-                [b'$', b'(', ..] => {
-                    if cur.cmd_pos && !cur.is_assign_rhs {
-                        return true;
-                    }
-                    stack.push(cur);
-                    cur = Frame::fresh(Delim::CmdSub);
-                    i += 2;
-                }
-                [b'$', b'\'', ..] => {
-                    if cur.cmd_pos && !cur.is_assign_rhs {
-                        return true;
-                    }
-                    cur.quote = Quote::AnsiC;
-                    cur.in_word = true;
-                    cur.word_had_quotes = true;
-                    i += 2;
-                }
-                [b'$', b'"', ..] => {
-                    if cur.cmd_pos && !cur.is_assign_rhs {
-                        return true;
-                    }
-                    cur.quote = Quote::Double;
-                    cur.in_word = true;
-                    cur.word_had_quotes = true;
-                    i += 2;
-                }
-                [b'$', ref rest @ ..] => {
-                    if cur.cmd_pos && !cur.is_assign_rhs && rest.first().is_some_and(|&c| is_dollar_var_char(c)) {
-                        return true;
-                    }
-                    cur.add_word_byte(b'$', false);
-                    i += 1;
-                }
-                [b'`', ..] => {
-                    if cur.delim == Delim::Backtick {
-                        if cur.finish_word() {
-                            return true;
-                        }
-                        cur = pop_frame(cur, &mut stack);
-                    } else if cur.cmd_pos && !cur.is_assign_rhs {
-                        return true;
-                    } else {
-                        stack.push(cur);
-                        cur = Frame::fresh(Delim::Backtick);
-                    }
-                    i += 1;
-                }
-                [b'#', ..] => {
-                    if !cur.in_word {
-                        cur.quote = Quote::Comment;
-                    } else {
-                        cur.add_word_byte(b'#', false);
-                    }
-                    i += 1;
-                }
-                [b'&', b'>', b'>', ..] => {
-                    if cur.finish_word() {
-                        return true;
-                    }
-                    cur.skip_next_word = true;
-                    i += 3;
-                }
-                [b'&', b'>', ..] => {
-                    if cur.finish_word() {
-                        return true;
-                    }
-                    cur.skip_next_word = true;
-                    i += 2;
-                }
-                [b'&', b'&', ..] => {
-                    if cur.finish_word() {
-                        return true;
-                    }
-                    cur.reset_cmd();
-                    i += 2;
-                }
-                [b'&', ..] => {
-                    if cur.finish_word() {
-                        return true;
-                    }
-                    cur.reset_cmd();
-                    i += 1;
-                }
-                [b'|', b'&', ..] | [b'|', b'|', ..] => {
-                    if cur.finish_word() {
-                        return true;
-                    }
-                    cur.reset_cmd();
-                    i += 2;
-                }
-                [b'|', ..] | [b';', ..] | [b'\n', ..] => {
-                    if cur.finish_word() {
-                        return true;
-                    }
-                    cur.reset_cmd();
-                    i += 1;
-                }
-                [b'<', b'<', b'<', ..] => {
-                    if cur.finish_redirect() || cur.in_shell {
-                        return true;
-                    }
-                    cur.skip_next_word = true;
-                    i += 3;
-                }
-                [b'<', b'<', ..] => {
-                    if cur.finish_redirect() || cur.in_shell {
-                        return true;
-                    }
-                    cur.skip_next_word = true;
-                    i += 2;
-                }
-                [b'<', b'(', ..] | [b'>', b'(', ..] => {
-                    if cur.finish_redirect() || cur.in_shell {
-                        return true;
-                    }
-                    stack.push(cur);
-                    cur = Frame::fresh(Delim::CmdSub);
-                    i += 2;
-                }
-                [b'>', b'>', ..] | [b'>', b'&', ..] | [b'<', b'&', ..] | [b'>', b'|', ..] | [b'<', b'>', ..] => {
-                    if cur.finish_redirect() {
-                        return true;
-                    }
-                    cur.skip_next_word = true;
-                    i += 2;
-                }
-                [b'>', ..] | [b'<', ..] => {
-                    if cur.finish_redirect() {
-                        return true;
-                    }
-                    cur.skip_next_word = true;
-                    i += 1;
-                }
-                [b'(', ..] => {
-                    if cur.in_word
-                        && cur.cmd_pos
-                        && !cur.is_assign_rhs
-                        && matches!(cur.word.as_slice(), b"+" | b"@" | b"!")
+                [b, ..] => {
+                    if matches!(b, b'$' | b'`' | b'\'' | b'"' | b'\\' | b'[') || is_ident_start_b(b)
                     {
                         return true;
                     }
-                    if cur.finish_word() {
-                        return true;
-                    }
-                    cur.reset_cmd();
-                    cur.paren_depth += 1;
-                    i += 1;
-                }
-                [b')', ..] => {
-                    if cur.finish_word() {
-                        return true;
-                    }
-                    if cur.delim == Delim::CmdSub && cur.paren_depth == 0 {
-                        cur = pop_frame(cur, &mut stack);
-                    } else {
-                        cur.reset_cmd();
-                        cur.paren_depth = cur.paren_depth.saturating_sub(1);
-                    }
-                    i += 1;
-                }
-                [b'{', ref rest @ ..] => {
-                    if !cur.in_word && rest.first().is_none_or(|&c| is_space_b(c) || is_sep_b(c) || c == b'}') {
-                        cur.reset_cmd();
-                    } else {
-                        cur.add_word_byte(b'{', false);
-                        cur.word_has_glob |= cur.cmd_pos && !cur.is_assign_rhs;
-                    }
-                    i += 1;
-                }
-                [b'}', ..] => {
-                    if !cur.in_word {
-                        cur.reset_cmd();
-                    } else {
-                        cur.add_word_byte(b'}', false);
-                    }
-                    i += 1;
-                }
-                [b'*', ..] | [b'?', ..] => {
-                    let b = bs[i];
-                    cur.add_word_byte(b, false);
-                    cur.word_has_glob |= cur.cmd_pos && !cur.is_assign_rhs;
-                    i += 1;
-                }
-                [b'[', ..] => {
-                    cur.add_word_byte(b'[', false);
-                    cur.word_has_bracket |= cur.cmd_pos && !cur.is_assign_rhs;
-                    i += 1;
-                }
-                [b, ..] if is_space_b(b) => {
-                    if cur.finish_word() {
-                        return true;
-                    }
-                    i += 1;
-                }
-                [b, ..] => {
-                    cur.add_word_byte(b, false);
                     i += 1;
                 }
                 [] => break,
             },
+            Quote::None => {
+                if let Delim::ParamSub { in_double } = cur.delim {
+                    match bs[i..] {
+                        [b'\\', b'\r', b'\n', ..] => i += 3,
+                        [b'\\', b'\n', ..] | [b'\\', _, ..] => i += 2,
+                        [b'\\'] => return true,
+                        [b'"', ..] => {
+                            cur.quote = Quote::Double;
+                            i += 1;
+                        }
+                        [b'\'', ..] => {
+                            if !in_double {
+                                cur.quote = Quote::Single;
+                            }
+                            i += 1;
+                        }
+                        [b'$', b'\'', ..] => {
+                            cur.quote = Quote::AnsiC;
+                            i += 2;
+                        }
+                        [b'$', b'"', ..] => {
+                            cur.quote = Quote::Double;
+                            i += 2;
+                        }
+                        [b'$', b'(', b'(', ..] => {
+                            stack.push(cur);
+                            cur = Frame::fresh(Delim::Arith);
+                            i += 3;
+                        }
+                        [b'$', b'(', ..] => {
+                            stack.push(cur);
+                            cur = Frame::fresh(Delim::CmdSub);
+                            i += 2;
+                        }
+                        [b'$', b'{', ..] => {
+                            stack.push(cur);
+                            cur = Frame::fresh(Delim::ParamSub { in_double: false });
+                            i += 2;
+                        }
+                        [b'`', ..] | [b'@', b'P', ..] => return true,
+                        [b'{', ..] => {
+                            cur.paren_depth += 1;
+                            i += 1;
+                        }
+                        [b'}', ..] => {
+                            if cur.paren_depth > 0 {
+                                cur.paren_depth -= 1;
+                            } else {
+                                cur = pop_frame(cur, &mut stack);
+                            }
+                            i += 1;
+                        }
+                        [b'[', ref rest @ ..] => {
+                            if !cur.param_seen_op && cur.paren_depth == 0 {
+                                let Some(consumed) = is_safe_array_subscript(rest) else {
+                                    return true;
+                                };
+                                i += 1 + consumed;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        [b, ..] => {
+                            cur.param_seen_op |= matches!(
+                                b,
+                                b':' | b'/' | b'%' | b'^' | b',' | b'-' | b'+' | b'=' | b'?'
+                            ) || (b == b'#' && cur.in_word);
+                            cur.in_word |= is_ident_char_b(b);
+                            i += 1;
+                        }
+                        [] => break,
+                    }
+                    continue;
+                }
+                match bs[i..] {
+                    [b'\\', b'\r', b'\n', ..] => {
+                        if cur.is_cmd_word_cont() {
+                            return true;
+                        }
+                        i += 3;
+                    }
+                    [b'\\', b'\n', ..] => {
+                        if cur.is_cmd_word_cont() {
+                            return true;
+                        }
+                        i += 2;
+                    }
+                    [b'\\', b, ..] => {
+                        cur.add_word_byte(b, true);
+                        i += 2;
+                    }
+                    [b'\\'] => return true,
+                    [b'\'', ..] => {
+                        cur.quote = Quote::Single;
+                        cur.in_word = true;
+                        cur.word_had_quotes = true;
+                        i += 1;
+                    }
+                    [b'"', ..] => {
+                        cur.quote = Quote::Double;
+                        cur.in_word = true;
+                        cur.word_had_quotes = true;
+                        i += 1;
+                    }
+                    [b'$', b'(', b'(', ..] => {
+                        if cur.cmd_pos && !cur.is_assign_rhs {
+                            return true;
+                        }
+                        stack.push(cur);
+                        cur = Frame::fresh(Delim::Arith);
+                        i += 3;
+                    }
+                    [b'$', b'(', ..] => {
+                        if cur.cmd_pos && !cur.is_assign_rhs {
+                            return true;
+                        }
+                        stack.push(cur);
+                        cur = Frame::fresh(Delim::CmdSub);
+                        i += 2;
+                    }
+                    [b'$', b'{', ..] => {
+                        if cur.cmd_pos && !cur.is_assign_rhs {
+                            return true;
+                        }
+                        stack.push(cur);
+                        cur = Frame::fresh(Delim::ParamSub { in_double: false });
+                        i += 2;
+                    }
+                    [b'$', b'\'', ..] => {
+                        if (cur.cmd_pos && !cur.is_assign_rhs) || cur.in_find {
+                            return true;
+                        }
+                        cur.quote = Quote::AnsiC;
+                        cur.in_word = true;
+                        cur.word_had_quotes = true;
+                        i += 2;
+                    }
+                    [b'$', b'"', ..] => {
+                        if cur.cmd_pos && !cur.is_assign_rhs {
+                            return true;
+                        }
+                        cur.quote = Quote::Double;
+                        cur.in_word = true;
+                        cur.word_had_quotes = true;
+                        i += 2;
+                    }
+                    [b'$', ref rest @ ..] => {
+                        if cur.cmd_pos
+                            && !cur.is_assign_rhs
+                            && rest.first().is_some_and(|&c| is_dollar_var_char(c))
+                        {
+                            return true;
+                        }
+                        cur.add_word_byte(b'$', false);
+                        i += 1;
+                    }
+                    [b'`', ..] => return true,
+                    [b'~', ..] => {
+                        if !cur.in_word && cur.cmd_pos && !cur.is_assign_rhs {
+                            return true;
+                        }
+                        cur.add_word_byte(b'~', false);
+                        i += 1;
+                    }
+                    [b'#', ..] => {
+                        if !cur.in_word && cur.delim != Delim::Cond {
+                            cur.quote = Quote::Comment;
+                        } else {
+                            cur.add_word_byte(b'#', false);
+                        }
+                        i += 1;
+                    }
+                    [b';', b';', b'&', ..] => {
+                        if cur.finish_word(&mut stack)
+                            || cur.delim != Delim::CaseBody
+                            || cur.paren_depth > 0
+                            || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                        {
+                            return true;
+                        }
+                        cur.reset_cmd();
+                        cur.delim = Delim::CasePattern;
+                        cur.cmd_pos = false;
+                        i += 3;
+                    }
+                    [b';', b';', ..] | [b';', b'&', ..] => {
+                        if cur.finish_word(&mut stack)
+                            || cur.delim != Delim::CaseBody
+                            || cur.paren_depth > 0
+                            || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                        {
+                            return true;
+                        }
+                        cur.reset_cmd();
+                        cur.delim = Delim::CasePattern;
+                        cur.cmd_pos = false;
+                        i += 2;
+                    }
+                    [b'&', b'>', b'>', ..] => {
+                        if cur.finish_word(&mut stack) {
+                            return true;
+                        }
+                        cur.skip_next_word = true;
+                        i += 3;
+                    }
+                    [b'&', b'>', ..] => {
+                        if cur.finish_word(&mut stack) {
+                            return true;
+                        }
+                        cur.skip_next_word = true;
+                        i += 2;
+                    }
+                    [b'&', b'&', ..] => {
+                        if cur.finish_word(&mut stack)
+                            || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                        {
+                            return true;
+                        }
+                        if cur.delim != Delim::Cond {
+                            cur.reset_cmd();
+                        }
+                        i += 2;
+                    }
+                    [b'&', ..] => {
+                        if cur.finish_word(&mut stack)
+                            || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                        {
+                            return true;
+                        }
+                        cur.reset_cmd();
+                        i += 1;
+                    }
+                    [b'|', b'&', ..] => {
+                        if cur.finish_word(&mut stack)
+                            || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                        {
+                            return true;
+                        }
+                        cur.reset_cmd();
+                        i += 2;
+                    }
+                    [b'|', b'|', ..] => {
+                        if cur.finish_word(&mut stack)
+                            || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                        {
+                            return true;
+                        }
+                        if cur.delim != Delim::Cond {
+                            cur.reset_cmd();
+                        }
+                        i += 2;
+                    }
+                    [b'|', ..] => {
+                        if cur.finish_word(&mut stack)
+                            || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                        {
+                            return true;
+                        }
+                        if cur.delim != Delim::CasePattern {
+                            cur.reset_cmd();
+                        }
+                        i += 1;
+                    }
+                    [b';', ..] => {
+                        if cur.finish_word(&mut stack)
+                            || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                        {
+                            return true;
+                        }
+                        cur.reset_cmd();
+                        i += 1;
+                    }
+                    [b'\n', ..] => {
+                        if cur.finish_word(&mut stack)
+                            || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                        {
+                            return true;
+                        }
+                        cur.reset_cmd();
+                        i += 1;
+                        if !cur.pending_heredocs.is_empty() {
+                            let Some(consumed) = consume_heredocs(&cur.pending_heredocs, &bs[i..])
+                            else {
+                                return true;
+                            };
+                            cur.pending_heredocs.clear();
+                            i += consumed;
+                        }
+                    }
+                    [b'<', b'<', b'<', ..] => {
+                        if cur.finish_redirect(&mut stack)
+                            || matches!(cur.delim, Delim::Cond | Delim::CasePattern)
+                        {
+                            return true;
+                        }
+                        cur.skip_next_word = true;
+                        i += 3;
+                    }
+                    [b'<', b'<', b'-', ref rest @ ..] => {
+                        if cur.finish_redirect(&mut stack)
+                            || matches!(cur.delim, Delim::Cond | Delim::CasePattern)
+                        {
+                            return true;
+                        }
+                        let Some((delim, quoted, consumed)) = parse_heredoc_delim(rest) else {
+                            return true;
+                        };
+                        cur.pending_heredocs.push(Heredoc {
+                            delim,
+                            strip_tabs: true,
+                            quoted,
+                        });
+                        i += 3 + consumed;
+                    }
+                    [b'<', b'<', ref rest @ ..] => {
+                        if cur.finish_redirect(&mut stack)
+                            || matches!(cur.delim, Delim::Cond | Delim::CasePattern)
+                        {
+                            return true;
+                        }
+                        let Some((delim, quoted, consumed)) = parse_heredoc_delim(rest) else {
+                            return true;
+                        };
+                        cur.pending_heredocs.push(Heredoc {
+                            delim,
+                            strip_tabs: false,
+                            quoted,
+                        });
+                        i += 2 + consumed;
+                    }
+                    [b'<', b'(', ..] | [b'>', b'(', ..] => {
+                        if cur.is_assign_rhs {
+                            stack.push(cur);
+                            cur = Frame::fresh(Delim::CmdSub);
+                        } else {
+                            if cur.finish_redirect(&mut stack) {
+                                return true;
+                            }
+                            let parent = std::mem::replace(&mut cur, Frame::fresh(Delim::CmdSub));
+                            stack.push(parent);
+                        }
+                        i += 2;
+                    }
+                    [b'>', b'>', ..]
+                    | [b'>', b'&', ..]
+                    | [b'<', b'&', ..]
+                    | [b'>', b'|', ..]
+                    | [b'<', b'>', ..] => {
+                        if cur.finish_redirect(&mut stack) {
+                            return true;
+                        }
+                        cur.skip_next_word = true;
+                        i += 2;
+                    }
+                    [b'>', ..] | [b'<', ..] => {
+                        if cur.finish_redirect(&mut stack) {
+                            return true;
+                        }
+                        cur.skip_next_word = true;
+                        i += 1;
+                    }
+                    [b'(', b'(', ..] => {
+                        if !cur.in_word && cur.cmd_pos {
+                            stack.push(cur);
+                            cur = Frame::fresh(Delim::Arith);
+                            i += 2;
+                        } else {
+                            if handle_open_paren(&mut cur, &mut stack) {
+                                return true;
+                            }
+                            i += 1;
+                        }
+                    }
+                    [b'(', ..] => {
+                        if handle_open_paren(&mut cur, &mut stack) {
+                            return true;
+                        }
+                        i += 1;
+                    }
+                    [b')', ..] => {
+                        if cur.finish_word(&mut stack) {
+                            return true;
+                        }
+                        if cur.delim == Delim::CasePattern {
+                            if cur.paren_depth > 0 {
+                                cur.paren_depth -= 1;
+                            } else {
+                                cur.clear_word();
+                                cur.delim = Delim::CaseBody;
+                                cur.cmd_pos = true;
+                            }
+                        } else if cur.delim == Delim::ArrayAssign && cur.paren_depth == 0 {
+                            cur = pop_frame(cur, &mut stack);
+                        } else if cur.delim == Delim::CmdSub && cur.paren_depth == 0 {
+                            if !cur.pending_heredocs.is_empty()
+                                || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                            {
+                                return true;
+                            }
+                            cur = pop_frame(cur, &mut stack);
+                        } else if cur.delim == Delim::Cond {
+                            cur.paren_depth = cur.paren_depth.saturating_sub(1);
+                        } else if cur.paren_depth == 0 {
+                            return true;
+                        } else {
+                            cur.reset_cmd();
+                            cur.paren_depth -= 1;
+                        }
+                        i += 1;
+                    }
+                    [b'{', ref rest @ ..] => {
+                        if !cur.in_word
+                            && cur.cmd_pos
+                            && rest.first().is_none_or(|&c| is_space_b(c) || c == b'\n')
+                        {
+                            cur.reset_cmd();
+                        } else {
+                            cur.add_word_byte(b'{', false);
+                            cur.word_has_glob |= cur.cmd_pos && !cur.is_assign_rhs;
+                        }
+                        i += 1;
+                    }
+                    [b'}', ..] => {
+                        if !cur.in_word && cur.cmd_pos {
+                            cur.reset_cmd();
+                        } else {
+                            cur.add_word_byte(b'}', false);
+                        }
+                        i += 1;
+                    }
+                    [b'*', ..] | [b'?', ..] => {
+                        let b = bs[i];
+                        cur.add_word_byte(b, false);
+                        cur.word_has_glob |= cur.cmd_pos && !cur.is_assign_rhs;
+                        i += 1;
+                    }
+                    [b'[', ..] => {
+                        cur.add_word_byte(b'[', false);
+                        cur.word_has_bracket |= cur.cmd_pos && !cur.is_assign_rhs;
+                        i += 1;
+                    }
+                    [b, ..] if is_space_b(b) => {
+                        if cur.finish_word(&mut stack) {
+                            return true;
+                        }
+                        i += 1;
+                    }
+                    [b, ..] => {
+                        cur.add_word_byte(b, false);
+                        i += 1;
+                    }
+                    [] => break,
+                }
+            }
         }
     }
     match cur.quote {
-        Quote::Comment => cur.delim != Delim::Top,
-        _ if cur.delim == Delim::Arith => true,
-        _ => cur.delim != Delim::Top || cur.finish_word(),
+        Quote::Comment => {
+            cur.delim != Delim::Top
+                || cur.paren_depth > 0
+                || !cur.pending_heredocs.is_empty()
+                || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+        }
+        Quote::Single | Quote::AnsiC | Quote::Double => true,
+        Quote::None => match cur.delim {
+            Delim::Arith | Delim::ParamSub { .. } => true,
+            _ => {
+                cur.finish_word(&mut stack)
+                    || cur.delim != Delim::Top
+                    || cur.paren_depth > 0
+                    || !cur.pending_heredocs.is_empty()
+                    || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+            }
+        },
     }
 }
 
@@ -794,7 +1598,10 @@ fn select(entries: Vec<Entry>, input: &[u8]) -> Vec<Entry> {
     }
     let stripped = strip_command(&raw);
     let texts = [raw.as_str(), stripped.as_str()];
-    entries.into_iter().filter(|e| triggered(e, &texts)).collect()
+    entries
+        .into_iter()
+        .filter(|e| triggered(e, &texts))
+        .collect()
 }
 
 struct Outcome {
@@ -807,8 +1614,11 @@ struct Outcome {
 
 // 親が子を起動できないときの返り値。黙って通すと secret の検査等が fail-open になる
 fn deny(reason: String) -> Option<String> {
-    Some(json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
-        "permissionDecision": "deny", "permissionDecisionReason": reason}}).to_string())
+    Some(
+        json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+        "permissionDecision": "deny", "permissionDecisionReason": reason}})
+        .to_string(),
+    )
 }
 
 // panic (catch_unwind で deny 化) や早期 return でも secret を含みうる stdin 一時領域を残さないため Drop で削除する
@@ -1060,7 +1870,10 @@ where
     let tmp_path = std::env::temp_dir().join(format!(
         "bash-gates.{}.{}",
         std::process::id(),
-        SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
     ));
     let stdin_path = tmp_path.join("in");
     let Some(tmp) = TempDir::create(tmp_path.clone()) else {
@@ -1098,7 +1911,6 @@ where
 {
     // 親環境で SIGCHLD が SIG_IGN 等だとゾンビ保持が無効化されるため、子起動前に SIG_DFL へ戻す
     reset_sigchld_to_default();
-
     let (tx, rx) = mpsc::channel();
     let start = Instant::now();
     let mut pending: Vec<(usize, Arc<ChildSlot>, Instant)> = Vec::new();
@@ -1215,7 +2027,10 @@ where
             // 子の非 0・timeout は素通りが契約だが、起動すらできないのは親の故障なので deny
             if unspawned[i] {
                 return Some(Outcome {
-                    reason: format!("bash-gates: {} を起動できない。ファイルの有無と実行権を確認すること", hooks.join(&e.command).display()),
+                    reason: format!(
+                        "bash-gates: {} を起動できない。ファイルの有無と実行権を確認すること",
+                        hooks.join(&e.command).display()
+                    ),
                     name,
                     decision: Some("deny".into()),
                     ctx: None,
@@ -1231,9 +2046,15 @@ where
                     sys: None,
                 }),
                 0 => {
-                    let v: Value = serde_json::from_slice(&fs::read(tmp.join(format!("{i}.out"))).ok()?).ok()?;
+                    let v: Value =
+                        serde_json::from_slice(&fs::read(tmp.join(format!("{i}.out"))).ok()?)
+                            .ok()?;
                     let h = v.get("hookSpecificOutput");
-                    let s = |o: Option<&Value>, k: &str| o.and_then(|o| o.get(k)).and_then(Value::as_str).map(String::from);
+                    let s = |o: Option<&Value>, k: &str| {
+                        o.and_then(|o| o.get(k))
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                    };
                     Some(Outcome {
                         name,
                         decision: s(h, "permissionDecision"),
@@ -1267,10 +2088,22 @@ fn joined(xs: &[&Outcome]) -> String {
 
 fn merge(outcomes: Vec<Option<Outcome>>) -> Option<String> {
     let rs: Vec<Outcome> = outcomes.into_iter().flatten().collect();
-    let pick = |d: &str| rs.iter().filter(|r| r.decision.as_deref() == Some(d)).collect::<Vec<_>>();
+    let pick = |d: &str| {
+        rs.iter()
+            .filter(|r| r.decision.as_deref() == Some(d))
+            .collect::<Vec<_>>()
+    };
     let (deny, ask) = (pick("deny"), pick("ask"));
-    let ctx = rs.iter().filter_map(|r| r.ctx.as_deref()).collect::<Vec<_>>().join("\n\n");
-    let sys = rs.iter().filter_map(|r| r.sys.as_deref()).collect::<Vec<_>>().join("\n\n");
+    let ctx = rs
+        .iter()
+        .filter_map(|r| r.ctx.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let sys = rs
+        .iter()
+        .filter_map(|r| r.sys.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n\n");
 
     let mut h = json!({"hookEventName": "PreToolUse"});
     if !deny.is_empty() {
@@ -1299,8 +2132,13 @@ mod tests {
     use super::*;
 
     fn bytes(t: &str) -> Vec<u8> {
-        let h = t.strip_prefix('=').unwrap_or_else(|| panic!("バイト列の field が = で始まらない: {t}"));
-        (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
+        let h = t
+            .strip_prefix('=')
+            .unwrap_or_else(|| panic!("バイト列の field が = で始まらない: {t}"));
+        (0..h.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+            .collect()
     }
     fn text(t: &str) -> String {
         String::from_utf8(bytes(t)).unwrap()
@@ -1312,11 +2150,22 @@ mod tests {
     // 1 行を Rust の関数に掛け、Lean の結果と同じなら true
     fn agrees(line: &str) -> bool {
         let mut it = line.split(' ');
-        let mut next = || it.next().unwrap_or_else(|| panic!("field が足りない: {line}"));
+        let mut next = || {
+            it.next()
+                .unwrap_or_else(|| panic!("field が足りない: {line}"))
+        };
         match next() {
             "h" => {
                 let (s, w) = (bytes(next()), bytes(next()));
                 has_word(&s, &w) == (next() == "1")
+            }
+            "o" => {
+                let raw = bytes(next());
+                is_opaque(&raw) == (next() == "1")
+            }
+            "s" => {
+                let raw = text(next());
+                strip_command(&raw).into_bytes() == bytes(next())
             }
             "t" => {
                 let nw: usize = next().parse().unwrap();
@@ -1333,7 +2182,8 @@ mod tests {
                     substrings: substrings.clone(),
                 };
                 let input = serde_json::to_vec(&json!({"tool_input": {"command": raw}})).unwrap();
-                triggered(&entry(), &[raw.as_str()]) == trig && (select(vec![entry()], &input).len() == 1) == sel
+                triggered(&entry(), &[raw.as_str()]) == trig
+                    && (select(vec![entry()], &input).len() == 1) == sel
             }
             "m" => {
                 let n: usize = next().parse().unwrap();
@@ -1353,13 +2203,23 @@ mod tests {
                 let nonempty = |s: String| (!s.is_empty()).then_some(s);
                 let want = match next() {
                     "-" => None,
-                    _ => Some((opt(next()), opt(next()), nonempty(text(next())), nonempty(text(next())))),
+                    _ => Some((
+                        opt(next()),
+                        opt(next()),
+                        nonempty(text(next())),
+                        nonempty(text(next())),
+                    )),
                 };
                 let got = merge(os).map(|s| {
                     let v: Value = serde_json::from_str(&s).unwrap();
                     let h = &v["hookSpecificOutput"];
                     let f = |x: &Value| x.as_str().map(String::from);
-                    (f(&h["permissionDecision"]), f(&h["permissionDecisionReason"]), f(&h["additionalContext"]), f(&v["systemMessage"]))
+                    (
+                        f(&h["permissionDecision"]),
+                        f(&h["permissionDecisionReason"]),
+                        f(&h["additionalContext"]),
+                        f(&v["systemMessage"]),
+                    )
                 });
                 got == want
             }
@@ -1370,9 +2230,17 @@ mod tests {
     fn check(table: &str) {
         let lines: Vec<&str> = table.lines().collect();
         let bad: Vec<&&str> = lines.iter().filter(|l| !agrees(l)).collect();
-        eprintln!("突き合わせ: {} 件中 {} 件一致", lines.len(), lines.len() - bad.len());
+        eprintln!(
+            "突き合わせ: {} 件中 {} 件一致",
+            lines.len(),
+            lines.len() - bad.len()
+        );
         assert!(!lines.is_empty(), "表が空");
-        assert!(bad.is_empty(), "Lean と不一致の行 (先頭 5 件):\n{:#?}", &bad[..bad.len().min(5)]);
+        assert!(
+            bad.is_empty(),
+            "Lean と不一致の行 (先頭 5 件):\n{:#?}",
+            &bad[..bad.len().min(5)]
+        );
     }
 
     #[test]
@@ -1970,21 +2838,142 @@ mod tests {
             "sh -c \"gh pr merge 1\"",
             "bash -c \"git commit\"",
             "echo $(g$()h pr merge 1)",
+            // M1: parser desync
+            "echo $(case x in x) g$()h pr merge 1;; esac)",
+            "cat <<EOF\n'\nEOF\ng$()h pr merge 1",
+            "cat <<EOF\n' $(g$()h pr merge 1)\nEOF",
+            "echo \"${x:-\"'\"}\" ; g$()h pr merge 1",
+            "echo \"${x:-\" #\"}\"; g$()h pr merge 1",
+            "echo `g\\$()h pr merge 1`",
+            "echo `echo \\`g$()h pr merge 1\\``",
+            "echo \"`echo \\\"'\\\"`\"; g$()h pr merge 1; echo '`\"'",
+            "echo $(( ${x/\\'/0} + 0 )); g$()h pr merge 1 # '))",
+            "cat 'unclosed",
+            "cat \"unclosed",
+            "cat $'unclosed",
+            // M2: comment newline reset
+            "# comment\ng$()h pr merge 1",
+            "true # c\ng$()h pr merge 1",
+            // M3: shell & indirect execution
+            "echo 'g$()h pr merge 1' | bash",
+            "printf '\\x67h pr merge 1\\n' | sh",
+            "<<< 'g$()h pr merge 1' sh",
+            "< <(echo 'g$()h pr merge 1') bash",
+            "bash /dev/stdin <<< 'g$()h pr merge 1'",
+            "BASH_ENV=<(echo 'g$()h pr merge 1') bash /dev/null",
+            "bash $'-c' 'g$()h pr merge 1'",
+            "sh -$'\\x63' 'g$()h pr merge 1'",
+            "f=-c; bash $f 'g$()h pr merge 1'",
+            "bash $(echo -c) 'g$()h pr merge 1'",
+            "bash -eo pipefail -c 'g$()h pr merge 1'",
+            "bash -O extglob -c 'g$()h pr merge 1'",
+            "bash +O extglob -c 'g$()h pr merge 1'",
+            "bash -lo errexit -c 'g$()h pr merge 1'",
+            "source <(echo 'g$()h pr merge 1')",
+            ". <(echo 'g$()h pr merge 1')",
+            "'.' <(echo 'g$()h pr merge 1')",
+            "trap 'g$()h pr merge 1' EXIT",
+            "alias x='g$()h'; x pr merge 1",
+            "mapfile -t -c 1 -C 'g$()h pr merge 1 #' <<< x",
+            "readarray -t -c 1 -C 'g$()h pr merge 1 #' <<< x",
+            "x='a[$(g$()h pr merge 1)]'; : $((x))",
+            "x='a[$(g$()h pr merge 1)]'; (( x ))",
+            "x='a[$(g$()h pr merge 1)]'; [[ $x -eq 0 ]]",
+            "x='$(g$()h pr merge 1)'; : \"${x@P}\"",
+            "a='a[$(g$()h)]'; echo ${arr[$a]}",
+            // M4: wrappers & command position
+            "command -p sh -c 'g$()h pr merge 1'",
+            "command -p /usr/bin/g[h] pr merge 1",
+            "time -p sh -c 'g$()h pr merge 1'",
+            "echo 1 | xargs -r sh -c 'g$()h pr merge 1'",
+            "echo 1 | xargs -P 1 g$()h pr merge 1",
+            "printf '\\x67h pr merge 1\\n' | xargs env",
+            "echo 'gh' | xargs -I{} {} pr merge 1",
+            "env -S'g${U}h pr merge 1'",
+            "env -vS 'g${U}h pr merge 1'",
+            "env --chdir /tmp g$()h pr merge 1",
+            "env --unset FOO g$()h pr merge 1",
+            "timeout 10 g$()h pr merge 1",
+            "setsid g$()h pr merge 1",
+            "stdbuf -oL g$()h pr merge 1",
+            "find . -maxdepth 0 -exec g$()h pr merge 1 \\;",
+            "find . $'-exec' g$()h pr merge 1 \\;",
+            "find . \"-exec\" g$()h pr merge 1 \\;",
+            "FOO+=bar g$()h pr merge 1",
+            "/usr/bin/g@(h) pr merge 1",
+            "coproc myname if g$()h pr merge 1; then :; fi",
+            "HOME=$(type -P g$()h); ~ pr merge 1",
+            // M5: trailing backslash
+            "\\",
+            "eval\\",
+            "exec\\",
+            "env -S\\",
+            "[\\",
+            "[[\\",
         ];
         for cmd in bypass_cases {
-            assert_eq!(selected_names(cmd), all, "expected all entries for opaque command: {cmd:?}");
+            assert_eq!(
+                selected_names(cmd),
+                all,
+                "expected all entries for opaque command: {cmd:?}"
+            );
         }
     }
 
     #[test]
     fn select_controls_preserve_selective_dispatch() {
-        assert_eq!(selected_names("gh pr merge 1 -R owner/repo"), vec!["gh-gate.sh"]);
+        assert_eq!(
+            selected_names("gh pr merge 1 -R owner/repo"),
+            vec!["gh-gate.sh"]
+        );
         assert_eq!(selected_names("git commit -m msg"), vec!["git-gate.sh"]);
         assert!(selected_names("ls -la").is_empty());
         assert!(selected_names("echo $HOME").is_empty());
         assert!(selected_names("echo $(date)").is_empty());
         assert!(selected_names("[ -f foo ] && ls").is_empty());
-        assert_eq!(selected_names("git status && \\\n  git diff"), vec!["git-gate.sh"]);
+        assert_eq!(
+            selected_names("git status && \\\n  git diff"),
+            vec!["git-gate.sh"]
+        );
+        assert!(selected_names("# only comment").is_empty());
+        assert_eq!(selected_names("env -u FOO git status"), vec!["git-gate.sh"]);
+        assert_eq!(selected_names("time -p git status"), vec!["git-gate.sh"]);
+        assert!(selected_names("find . -name '*.rs'").is_empty());
+        assert_eq!(
+            selected_names("git commit -m \"$(cat <<'EOF'\nfix: don't break\nEOF\n)\""),
+            vec!["git-gate.sh"]
+        );
+        assert_eq!(
+            selected_names("git commit -F - <<'EOF'\nfeat: demo\n\n* item 1\nEOF"),
+            vec!["git-gate.sh"]
+        );
+        assert_eq!(
+            selected_names("gh pr create --body \"$(cat <<'EOF'\n## Summary\n* change 1\nEOF\n)\""),
+            vec!["gh-gate.sh"]
+        );
+        assert!(selected_names("cat <<'EOF' > /tmp/x\n$HOME/bin\nEOF").is_empty());
+        assert!(selected_names("cat <<'EOF'\neval is dangerous\nEOF").is_empty());
+        assert!(selected_names("cat <<EOF\nhello $HOME\nEOF").is_empty());
+        assert!(selected_names("cat <<-'EOF'\n\t\thello\n\tEOF").is_empty());
+        assert!(selected_names("[[ -n \"$a\" && \"$b\" == \"c\" ]] && echo ok").is_empty());
+        assert!(selected_names("[[ ( -n \"$a\" && -n \"$b\" ) ]] && echo ok").is_empty());
+        assert!(selected_names("[[ (( -n \"$a\" )) ]] && echo ok").is_empty());
+        assert_eq!(
+            selected_names("[[ ( -n \"$a\" ]] && echo ok"),
+            vec!["gh-gate.sh", "git-gate.sh", "sub-gate.sh"]
+        );
+        assert!(
+            selected_names("case \"$x\" in\n  *.rs) echo rust ;;\n  *) echo other ;;\nesac")
+                .is_empty()
+        );
+        assert!(selected_names("case x in (a|b) echo ok ;; esac").is_empty());
+        assert!(selected_names("arr=($x); echo ok").is_empty());
+        assert!(selected_names("arr=(*.txt); echo ok").is_empty());
+        assert!(selected_names("a[0]=1; echo \"${a[0]}\"").is_empty());
+        assert!(selected_names("(( 1 + 1 )) && echo ok").is_empty());
+        assert!(selected_names("echo $'hello\\nworld'").is_empty());
+        assert!(selected_names("echo $((1+1))#foo").is_empty());
+        assert!(selected_names("echo ${x}#foo").is_empty());
     }
 
     #[test]
@@ -1995,9 +2984,11 @@ mod tests {
             "sub-gate.sh".to_string(),
         ];
         assert!(selected_names("").is_empty());
-        assert!(selected_names(";;; && || \n").is_empty());
+        assert!(selected_names(": ; : && : || :\n").is_empty());
+        assert_eq!(selected_names(";;; && || \n"), all);
         assert_eq!(selected_names("$x"), all);
         assert_eq!(selected_names("true; g$()h pr merge 1"), all);
+        assert_eq!(selected_names("(echo hi"), all);
 
         assert_eq!(strip_command("g\\\nh pr merge 1"), "gh pr merge 1");
         assert_eq!(strip_command("g\\\r\nh pr merge 1"), "gh pr merge 1");

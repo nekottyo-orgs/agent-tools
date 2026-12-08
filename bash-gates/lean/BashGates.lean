@@ -55,7 +55,7 @@ def strip : Bytes → Bytes
   | 39 :: rest => strip rest
   | b :: rest => b :: strip rest
 
-private def asciiBytes (s : String) : Bytes := s.toUTF8.toList
+private def asciiBytes (s : String) : Bytes := s.toList.map (fun c => UInt8.ofNat c.toNat)
 
 private def isSpaceB (b : UInt8) : Bool := b == 32 || b == 9
 
@@ -76,6 +76,18 @@ private def isValidIdent : Bytes → Bool
 
 private def isDigitsOnly (bs : Bytes) : Bool := !bs.isEmpty && bs.all isDigitB
 
+private def isValidAssignLhs (bs : Bytes) : Bool :=
+  let core := if bs.getLast? == some 43 then bs.dropLast else bs
+  if core.getLast? == some 93 then
+    let inner := core.dropLast
+    let prefixPart := inner.takeWhile (· != 91)
+    let afterBracket := inner.dropWhile (· != 91)
+    match afterBracket with
+    | 91 :: digits => isValidIdent prefixPart && isDigitsOnly digits
+    | _ => false
+  else
+    isValidIdent core
+
 private def isDollarVarChar (b : UInt8) : Bool :=
   isIdentCharB b || b == 64 || b == 42 || b == 35 || b == 63 ||
   b == 36 || b == 33 || b == 45 || b == 123
@@ -84,24 +96,149 @@ private def basenameB (bs : Bytes) : Bytes :=
   bs.foldl (fun acc b => if b == 47 then [] else acc ++ [b]) []
 
 private def cmdKeywords : List Bytes :=
-  ["if", "then", "elif", "else", "while", "until", "do", "!", "coproc"].map asciiBytes
+  ["if", "then", "elif", "else", "while", "until", "do", "!"].map asciiBytes
 
-private def opaqueCmds : List Bytes := ["eval", "exec"].map asciiBytes
+private def opaqueCmds : List Bytes :=
+  ["eval", "exec", "source", "trap", "alias", "mapfile", "readarray", "coproc", "let",
+   "sh", "bash", "dash", "zsh", "ksh", "ash", "rbash", "busybox"].map asciiBytes
 
-private def shellCmds : List Bytes := ["sh", "bash", "dash", "zsh", "ksh", "ash"].map asciiBytes
+inductive WrapperKind where
+  | none | generic | command | builtin | nohup | setsid | time
+  | env | nice | stdbuf | sudo | doas | timeoutDur | xargs
+deriving Repr, DecidableEq
 
-private def wrapperCmds : List Bytes :=
-  ["command", "builtin", "nohup", "env", "time", "nice", "sudo", "doas", "xargs"].map asciiBytes
+private def wrapperOf : Bytes → WrapperKind
+  | bs =>
+    if bs == asciiBytes "command" then .command
+    else if bs == asciiBytes "builtin" then .builtin
+    else if bs == asciiBytes "nohup" then .nohup
+    else if bs == asciiBytes "setsid" then .setsid
+    else if bs == asciiBytes "time" then .time
+    else if bs == asciiBytes "env" then .env
+    else if bs == asciiBytes "nice" then .nice
+    else if bs == asciiBytes "stdbuf" then .stdbuf
+    else if bs == asciiBytes "sudo" then .sudo
+    else if bs == asciiBytes "doas" then .doas
+    else if bs == asciiBytes "timeout" then .timeoutDur
+    else if bs == asciiBytes "xargs" then .xargs
+    else .none
 
-private def wrapperArgFlags : List Bytes :=
-  ["-u", "-C", "-g", "-p", "-r", "-t", "-U", "-I", "-n", "-L"].map asciiBytes
+private def startsWithB (bs pre : Bytes) : Bool :=
+  bs.take pre.length == pre
+
+private def checkWrapperFlag (w : WrapperKind) (flag : Bytes) : Option Bool :=
+  match w with
+  | .command =>
+    if flag.length > 1 && (flag.drop 1).all (fun b => b == 112 || b == 118 || b == 86) then some false
+    else none
+  | .time =>
+    if flag == asciiBytes "-p" then some false else none
+  | .builtin | .nohup | .generic | .none => none
+  | .setsid =>
+    if flag == asciiBytes "-w" || flag == asciiBytes "--wait" then some false else none
+  | .nice =>
+    if flag == asciiBytes "-n" || flag == asciiBytes "--adjustment" then some true
+    else if startsWithB flag (asciiBytes "-n") && flag.length > 2 then some false
+    else if startsWithB flag (asciiBytes "--adjustment=") then some false
+    else if isDigitsOnly (flag.drop 1) then some false
+    else none
+  | .stdbuf =>
+    if flag == asciiBytes "-i" || flag == asciiBytes "-o" || flag == asciiBytes "-e" ||
+       flag == asciiBytes "--input" || flag == asciiBytes "--output" || flag == asciiBytes "--error" then some true
+    else if (startsWithB flag (asciiBytes "-i") || startsWithB flag (asciiBytes "-o") ||
+             startsWithB flag (asciiBytes "-e")) && flag.length > 2 then some false
+    else if startsWithB flag (asciiBytes "--input=") || startsWithB flag (asciiBytes "--output=") ||
+            startsWithB flag (asciiBytes "--error=") then some false
+    else none
+  | .env =>
+    if startsWithB flag (asciiBytes "--") then
+      if flag == asciiBytes "--unset" || flag == asciiBytes "--chdir" || flag == asciiBytes "--argv0" then some true
+      else if flag == asciiBytes "--ignore-environment" || flag == asciiBytes "--null" || flag == asciiBytes "--debug" ||
+              startsWithB flag (asciiBytes "--unset=") || startsWithB flag (asciiBytes "--chdir=") ||
+              startsWithB flag (asciiBytes "--argv0=") then some false
+      else none
+    else if flag.contains 83 then none -- 'S' (-S / -vS / -iS etc.)
+    else if flag == asciiBytes "-u" || flag == asciiBytes "-C" || flag == asciiBytes "-a" then some true
+    else if (startsWithB flag (asciiBytes "-u") || startsWithB flag (asciiBytes "-C") ||
+             startsWithB flag (asciiBytes "-a")) && flag.length > 2 then some false
+    else if flag.length > 1 && (flag.drop 1).all (fun b => b == 105 || b == 48 || b == 118) then some false
+    else none
+  | .sudo =>
+    if flag == asciiBytes "-u" || flag == asciiBytes "-g" || flag == asciiBytes "-C" ||
+       flag == asciiBytes "-D" || flag == asciiBytes "-h" || flag == asciiBytes "-p" ||
+       flag == asciiBytes "-r" || flag == asciiBytes "-t" || flag == asciiBytes "-T" ||
+       flag == asciiBytes "-U" || flag == asciiBytes "--user" || flag == asciiBytes "--group" ||
+       flag == asciiBytes "--chdir" || flag == asciiBytes "--host" || flag == asciiBytes "--prompt" ||
+       flag == asciiBytes "--role" || flag == asciiBytes "--type" || flag == asciiBytes "--command-timeout" ||
+       flag == asciiBytes "--other-user" then some true
+    else if flag == asciiBytes "-n" || flag == asciiBytes "-E" || flag == asciiBytes "-H" ||
+            flag == asciiBytes "-b" || flag == asciiBytes "-k" || flag == asciiBytes "-K" ||
+            flag == asciiBytes "-P" || flag == asciiBytes "-S" || flag == asciiBytes "-v" ||
+            flag == asciiBytes "-A" || flag == asciiBytes "--preserve-env" || flag == asciiBytes "--set-home" ||
+            flag == asciiBytes "--non-interactive" || flag == asciiBytes "--background" ||
+            flag == asciiBytes "--stdin" || flag == asciiBytes "--validate" || flag == asciiBytes "--askpass" ||
+            startsWithB flag (asciiBytes "--user=") || startsWithB flag (asciiBytes "--group=") ||
+            startsWithB flag (asciiBytes "--chdir=") || startsWithB flag (asciiBytes "--host=") ||
+            startsWithB flag (asciiBytes "--prompt=") || startsWithB flag (asciiBytes "--role=") ||
+            startsWithB flag (asciiBytes "--type=") || startsWithB flag (asciiBytes "--command-timeout=") ||
+            startsWithB flag (asciiBytes "--other-user=") then some false
+    else none
+  | .doas =>
+    if flag == asciiBytes "-u" || flag == asciiBytes "-C" then some true
+    else if flag == asciiBytes "-n" then some false
+    else none
+  | .timeoutDur =>
+    if flag == asciiBytes "-k" || flag == asciiBytes "--kill-after" ||
+       flag == asciiBytes "-s" || flag == asciiBytes "--signal" then some true
+    else if (startsWithB flag (asciiBytes "-k") || startsWithB flag (asciiBytes "-s")) && flag.length > 2 then some false
+    else if flag == asciiBytes "--preserve-status" || flag == asciiBytes "--foreground" ||
+            flag == asciiBytes "-v" || flag == asciiBytes "--verbose" ||
+            startsWithB flag (asciiBytes "--kill-after=") || startsWithB flag (asciiBytes "--signal=") then some false
+    else none
+  | .xargs =>
+    if flag == asciiBytes "-a" || flag == asciiBytes "-d" || flag == asciiBytes "-E" ||
+       flag == asciiBytes "-e" || flag == asciiBytes "-I" || flag == asciiBytes "-L" ||
+       flag == asciiBytes "-n" || flag == asciiBytes "-P" || flag == asciiBytes "-s" ||
+       flag == asciiBytes "-J" || flag == asciiBytes "--arg-file" || flag == asciiBytes "--delimiter" ||
+       flag == asciiBytes "--eof" || flag == asciiBytes "--replace" || flag == asciiBytes "--max-lines" ||
+       flag == asciiBytes "--max-args" || flag == asciiBytes "--max-procs" || flag == asciiBytes "--max-chars" then some true
+    else if flag == asciiBytes "-0" || flag == asciiBytes "--null" || flag == asciiBytes "-p" ||
+            flag == asciiBytes "--interactive" || flag == asciiBytes "-r" || flag == asciiBytes "--no-run-if-empty" ||
+            flag == asciiBytes "-t" || flag == asciiBytes "--verbose" || flag == asciiBytes "-x" ||
+            flag == asciiBytes "--exit" || flag == asciiBytes "--show-limits" ||
+            ((startsWithB flag (asciiBytes "-I") || startsWithB flag (asciiBytes "-n") ||
+              startsWithB flag (asciiBytes "-P") || startsWithB flag (asciiBytes "-L") ||
+              startsWithB flag (asciiBytes "-s") || startsWithB flag (asciiBytes "-d") ||
+              startsWithB flag (asciiBytes "-E") || startsWithB flag (asciiBytes "-a")) && flag.length > 2) ||
+            startsWithB flag (asciiBytes "--arg-file=") || startsWithB flag (asciiBytes "--delimiter=") ||
+            startsWithB flag (asciiBytes "--eof=") || startsWithB flag (asciiBytes "--replace=") ||
+            startsWithB flag (asciiBytes "--max-lines=") || startsWithB flag (asciiBytes "--max-args=") ||
+            startsWithB flag (asciiBytes "--max-procs=") || startsWithB flag (asciiBytes "--max-chars=") then some false
+    else none
+
+private def findCmdBytes : Bytes := asciiBytes "find"
+
+private def isFindExecFlag (w : Bytes) : Bool :=
+  w == asciiBytes "-exec" || w == asciiBytes "-execdir" ||
+  w == asciiBytes "-ok" || w == asciiBytes "-okdir"
+
+private def isCondArithOp (w : Bytes) : Bool :=
+  w == asciiBytes "-eq" || w == asciiBytes "-ne" || w == asciiBytes "-lt" ||
+  w == asciiBytes "-le" || w == asciiBytes "-gt" || w == asciiBytes "-ge"
+
+structure Heredoc where
+  delim : Bytes
+  stripTabs : Bool
+  quoted : Bool
+deriving Repr, DecidableEq
 
 inductive Quote where
   | none | single | ansiC | double | comment
 deriving Repr, DecidableEq
 
 inductive Delim where
-  | top | cmdSub | backtick | arith
+  | top | cmdSub | arith | paramSub (inDouble : Bool) | arrayAssign | cond
+  | caseWord | caseIn | casePattern | caseBody
 deriving Repr, DecidableEq
 
 structure Frame where
@@ -109,9 +246,11 @@ structure Frame where
   quote : Quote
   parenDepth : Nat
   cmdPos : Bool
-  inShell : Bool
-  shellEndFlags : Bool
-  afterWrapper : Bool
+  wrapper : WrapperKind
+  wrapperEndFlags : Bool
+  usedXargs : Bool
+  inFind : Bool
+  paramSeenOp : Bool
   skipNextWord : Bool
   inWord : Bool
   word : Bytes
@@ -119,13 +258,18 @@ structure Frame where
   isAssignRhs : Bool
   wordHasGlob : Bool
   wordHasBracket : Bool
+  pendingHeredocs : List Heredoc
 deriving Repr, DecidableEq
 
 private def Frame.fresh (d : Delim) : Frame :=
-  { delim := d, quote := .none, parenDepth := 0, cmdPos := d != .arith,
-    inShell := false, shellEndFlags := false, afterWrapper := false, skipNextWord := false,
+  let isCmd := match d with
+    | .top | .cmdSub | .caseBody => true
+    | _ => false
+  { delim := d, quote := .none, parenDepth := 0, cmdPos := isCmd,
+    wrapper := .none, wrapperEndFlags := false, usedXargs := false, inFind := false,
+    paramSeenOp := false, skipNextWord := false,
     inWord := false, word := [], wordHadQuotes := false, isAssignRhs := false,
-    wordHasGlob := false, wordHasBracket := false }
+    wordHasGlob := false, wordHasBracket := false, pendingHeredocs := [] }
 
 private def Frame.clearWord (f : Frame) : Frame :=
   { f with
@@ -134,301 +278,582 @@ private def Frame.clearWord (f : Frame) : Frame :=
 
 private def Frame.resetCmd (f : Frame) : Frame :=
   let c := f.clearWord
+  let isCmd := match f.delim with
+    | .top | .cmdSub | .caseBody => true
+    | _ => false
   { c with
-    cmdPos := true, inShell := false, shellEndFlags := false,
-    afterWrapper := false, skipNextWord := false }
+    cmdPos := isCmd, wrapper := .none, wrapperEndFlags := false,
+    usedXargs := false, inFind := false, skipNextWord := false }
+
+private def Frame.keepWord (f : Frame) : Bool :=
+  f.cmdPos || f.inFind || f.delim == .cond ||
+  f.delim == .caseIn || f.delim == .casePattern || f.delim == .caseBody
 
 private def Frame.addWordByte (f : Frame) (b : UInt8) (quoted : Bool) : Frame :=
-  let isEq := !quoted && b == 61 && !f.isAssignRhs && !f.wordHadQuotes && isValidIdent f.word
-  let keepWord := f.cmdPos || f.inShell
+  let isEq := !quoted && b == 61 && !f.isAssignRhs && !f.wordHadQuotes && isValidAssignLhs f.word
   { f with
     inWord := true
-    word := if keepWord then f.word ++ [b] else f.word
+    word := if f.keepWord then f.word ++ [b] else f.word
     wordHadQuotes := f.wordHadQuotes || quoted
     isAssignRhs := f.isAssignRhs || isEq }
-
-private def finishWord (f : Frame) : Bool × Frame :=
-  if !f.inWord then (false, f)
-  else if f.skipNextWord then
-    let c := f.clearWord
-    (false, { c with skipNextWord := false })
-  else if f.cmdPos then
-    if f.isAssignRhs then
-      (false, f.clearWord)
-    else if f.wordHasGlob then
-      (true, f)
-    else if f.wordHasBracket && f.word != asciiBytes "[" && f.word != asciiBytes "[[" then
-      (true, f)
-    else if !f.wordHadQuotes && cmdKeywords.contains f.word then
-      (false, f.clearWord)
-    else
-      let base := basenameB f.word
-      let c := f.clearWord
-      if opaqueCmds.contains base then
-        (true, f)
-      else if wrapperCmds.contains base then
-        (false, { c with cmdPos := true, afterWrapper := true })
-      else if f.afterWrapper && f.word.head? == some 45 then
-        if f.word == asciiBytes "-S" || f.word.take 14 == asciiBytes "--split-string" then
-          (true, f)
-        else
-          (false, { c with
-            cmdPos := true, afterWrapper := true,
-            skipNextWord := wrapperArgFlags.contains f.word })
-      else if shellCmds.contains base then
-        (false, { c with
-          cmdPos := false, afterWrapper := false,
-          inShell := true, shellEndFlags := false })
-      else
-        (false, { c with cmdPos := false, afterWrapper := false })
-  else if f.inShell && !f.shellEndFlags then
-    let c := f.clearWord
-    if f.word == asciiBytes "--" then
-      (false, { c with shellEndFlags := true })
-    else if f.word.take 2 == asciiBytes "--" then
-      let skip := f.word == asciiBytes "--rcfile" || f.word == asciiBytes "--init-file"
-      (false, { c with skipNextWord := skip })
-    else if f.word.head? == some 45 then
-      if f.word.contains 99 || f.word.contains 115 then
-        (true, f)
-      else
-        (false, { c with skipNextWord := f.word == asciiBytes "-o" })
-    else if f.word.head? == some 43 then
-      (false, { c with skipNextWord := f.word == asciiBytes "+o" })
-    else
-      (false, { c with inShell := false })
-  else
-    (false, f.clearWord)
-
-private def finishRedirect (f : Frame) : Bool × Frame :=
-  if f.inWord && !f.wordHadQuotes && isDigitsOnly f.word then
-    (false, f.clearWord)
-  else
-    finishWord f
 
 private def popFrame (cur : Frame) (stack : List Frame) : Frame × List Frame :=
   match stack with
   | parent :: outer =>
-    ({ parent with inWord := parent.inWord || cur.delim != .top }, outer)
+    let isExp := match cur.delim with
+      | .cmdSub | .arith | .paramSub _ => true
+      | _ => false
+    ({ parent with inWord := parent.inWord || isExp }, outer)
   | [] => (cur, [])
+
+private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List Frame :=
+  if !f.inWord then (false, f, stack)
+  else if f.skipNextWord then
+    let c := f.clearWord
+    (false, { c with skipNextWord := false }, stack)
+  else if f.delim == .caseWord then
+    (false, { f.clearWord with delim := .caseIn }, stack)
+  else if f.delim == .caseIn then
+    if !f.wordHadQuotes && f.word == asciiBytes "in" then
+      (false, { f.clearWord with delim := .casePattern }, stack)
+    else
+      (true, f, stack)
+  else if f.delim == .casePattern then
+    if !f.wordHadQuotes && f.word == asciiBytes "esac" then
+      let (next, outer) := popFrame f.clearWord stack
+      (false, next, outer)
+    else
+      (false, f.clearWord, stack)
+  else if f.delim == .cond then
+    if !f.wordHadQuotes && f.word == asciiBytes "]]" then
+      if f.parenDepth > 0 then (true, f, stack)
+      else
+        let (next, outer) := popFrame f.clearWord stack
+        (false, next, outer)
+    else if !f.wordHadQuotes && isCondArithOp f.word then
+      (true, f, stack)
+    else
+      (false, f.clearWord, stack)
+  else if f.delim == .caseBody && f.cmdPos && !f.wordHadQuotes && f.word == asciiBytes "esac" then
+    let (next, outer) := popFrame f.clearWord stack
+    (false, next, outer)
+  else if f.cmdPos then
+    if f.isAssignRhs then
+      (false, f.clearWord, stack)
+    else if f.wordHasGlob then
+      (true, f, stack)
+    else if f.wordHasBracket && f.word != asciiBytes "[" && f.word != asciiBytes "[[" then
+      (true, f, stack)
+    else if !f.wordHadQuotes && f.word == asciiBytes "[[" then
+      let parent := { f.clearWord with cmdPos := false, wrapper := .none, wrapperEndFlags := false }
+      (false, Frame.fresh .cond, parent :: stack)
+    else if !f.wordHadQuotes && f.word == asciiBytes "case" then
+      let parent := { f.clearWord with cmdPos := false, wrapper := .none, wrapperEndFlags := false }
+      (false, Frame.fresh .caseWord, parent :: stack)
+    else if !f.wordHadQuotes && cmdKeywords.contains f.word then
+      (false, f.clearWord, stack)
+    else
+      let base := basenameB f.word
+      let c := f.clearWord
+      if f.word == asciiBytes "." || opaqueCmds.contains base then
+        (true, f, stack)
+      else if f.wrapper != .none && !f.wrapperEndFlags && f.word.head? == some 45 then
+        if f.word == asciiBytes "--" then
+          (false, { c with cmdPos := true, wrapperEndFlags := true }, stack)
+        else
+          match checkWrapperFlag f.wrapper f.word with
+          | none => (true, f, stack)
+          | some skip => (false, { c with cmdPos := true, skipNextWord := skip }, stack)
+      else if f.wrapper == .timeoutDur then
+        (false, { c with cmdPos := true, wrapper := .generic, wrapperEndFlags := false }, stack)
+      else
+        let wk := wrapperOf base
+        if wk != .none then
+          (false, { c with cmdPos := true, wrapper := wk, wrapperEndFlags := false,
+                           usedXargs := f.usedXargs || wk == .xargs }, stack)
+        else
+          (false, { c with cmdPos := false, wrapper := .none, wrapperEndFlags := false,
+                           inFind := f.inFind || base == findCmdBytes }, stack)
+  else if f.inFind && isFindExecFlag f.word then
+    (false, { f.clearWord with cmdPos := true }, stack)
+  else
+    (false, f.clearWord, stack)
+
+private def finishRedirect (f : Frame) (stack : List Frame) : Bool × Frame × List Frame :=
+  if f.inWord && !f.wordHadQuotes && isDigitsOnly f.word then
+    (false, f.clearWord, stack)
+  else
+    finishWord f stack
 
 private def optMatches (p : UInt8 → Bool) : Option UInt8 → Bool
   | some b => p b
   | none => false
 
-private def isOpaqueGo (cur : Frame) (stack : List Frame) (bs : Bytes) : Bool :=
-    match cur.quote with
-    | .comment =>
-      match bs with
-      | [] => cur.delim != .top
-      | 10 :: rest => isOpaqueGo cur.resetCmd stack rest
-      | _ :: rest => isOpaqueGo cur stack rest
-    | .single =>
-      match bs with
-      | [] => cur.delim != .top || (finishWord cur).1
-      | 39 :: rest => isOpaqueGo { cur with quote := .none, inWord := true } stack rest
-      | b :: rest => isOpaqueGo (cur.addWordByte b true) stack rest
-    | .ansiC =>
-      match bs with
-      | [] => cur.delim != .top || (finishWord cur).1
-      | 92 :: _ :: rest => isOpaqueGo cur stack rest
-      | 92 :: [] => cur.delim != .top || (finishWord cur).1
-      | 39 :: rest => isOpaqueGo { cur with quote := .none, inWord := true } stack rest
-      | _ :: rest => isOpaqueGo cur stack rest
-    | .double =>
-      match bs with
-      | [] => cur.delim != .top || (finishWord cur).1
-      | 92 :: 13 :: 10 :: rest =>
-        if cur.cmdPos && !cur.isAssignRhs && cur.inWord then true
-        else isOpaqueGo cur stack rest
-      | 92 :: 10 :: rest =>
-        if cur.cmdPos && !cur.isAssignRhs && cur.inWord then true
-        else isOpaqueGo cur stack rest
-      | 92 :: b :: rest =>
-        if b == 34 || b == 92 || b == 36 || b == 96 then
-          isOpaqueGo (cur.addWordByte b true) stack rest
-        else
-          isOpaqueGo ((cur.addWordByte 92 true).addWordByte b true) stack rest
-      | 34 :: rest => isOpaqueGo { cur with quote := .none, inWord := true } stack rest
-      | 36 :: 40 :: 40 :: rest =>
-        if cur.cmdPos && !cur.isAssignRhs then true
-        else isOpaqueGo (Frame.fresh .arith) (cur :: stack) rest
-      | 36 :: 40 :: rest =>
-        if cur.cmdPos && !cur.isAssignRhs then true
-        else isOpaqueGo (Frame.fresh .cmdSub) (cur :: stack) rest
-      | 36 :: rest =>
-        if cur.cmdPos && !cur.isAssignRhs && optMatches isDollarVarChar rest.head? then true
-        else isOpaqueGo (cur.addWordByte 36 true) stack rest
-      | 96 :: rest =>
-        if cur.cmdPos && !cur.isAssignRhs then true
-        else isOpaqueGo (Frame.fresh .backtick) (cur :: stack) rest
-      | b :: rest => isOpaqueGo (cur.addWordByte b true) stack rest
-    | .none =>
-      if cur.delim == .arith then
-        match bs with
-        | [] => true
-        | 36 :: 40 :: 40 :: rest => isOpaqueGo (Frame.fresh .arith) (cur :: stack) rest
-        | 36 :: 40 :: rest => isOpaqueGo (Frame.fresh .cmdSub) (cur :: stack) rest
-        | 96 :: rest => isOpaqueGo (Frame.fresh .backtick) (cur :: stack) rest
-        | 39 :: rest => isOpaqueGo { cur with quote := .single } stack rest
-        | 34 :: rest => isOpaqueGo { cur with quote := .double } stack rest
-        | 40 :: rest => isOpaqueGo { cur with parenDepth := cur.parenDepth + 1 } stack rest
-        | 41 :: 41 :: rest =>
-          if cur.parenDepth > 0 then
-            isOpaqueGo { cur with parenDepth := cur.parenDepth - 1 } stack (41 :: rest)
-          else
-            let (next, outer) := popFrame cur stack
-            isOpaqueGo next outer rest
-        | 41 :: rest =>
-          if cur.parenDepth > 0 then
-            isOpaqueGo { cur with parenDepth := cur.parenDepth - 1 } stack rest
-          else
-            isOpaqueGo cur stack rest
-        | _ :: rest => isOpaqueGo cur stack rest
+private def scanSingleQuoted (n : Nat) (acc : Bytes) : Bytes → Option (Bytes × Nat)
+  | [] => none
+  | 39 :: _ => some (acc, n + 1)
+  | b :: rest => scanSingleQuoted (n + 1) (acc ++ [b]) rest
+
+private def scanDoubleQuotedHeredoc (n : Nat) (acc : Bytes) : Bytes → Option (Bytes × Nat)
+  | [] => none
+  | 34 :: _ => some (acc, n + 1)
+  | 92 :: _ => none
+  | 36 :: _ => none
+  | 96 :: _ => none
+  | b :: rest => scanDoubleQuotedHeredoc (n + 1) (acc ++ [b]) rest
+
+private def parseHeredocDelimGo (fuel n : Nat) (delim : Bytes) (quoted started : Bool) (bs : Bytes) :
+    Option (Bytes × Bool × Nat) :=
+  match fuel with
+  | 0 => none
+  | fuel + 1 =>
+    match bs with
+    | [] => if delim.isEmpty then none else some (delim, quoted, n)
+    | 39 :: rest =>
+      match scanSingleQuoted (n + 1) [] rest with
+      | none => none
+      | some (chunk, n') =>
+        parseHeredocDelimGo fuel n' (delim ++ chunk) true true (rest.drop (n' - (n + 1)))
+    | 34 :: rest =>
+      match scanDoubleQuotedHeredoc (n + 1) [] rest with
+      | none => none
+      | some (chunk, n') =>
+        parseHeredocDelimGo fuel n' (delim ++ chunk) true true (rest.drop (n' - (n + 1)))
+    | 92 :: b :: rest =>
+      if b == 10 || b == 13 then none
+      else parseHeredocDelimGo fuel (n + 2) (delim ++ [b]) true true rest
+    | 92 :: [] => none
+    | 36 :: _ => none
+    | 96 :: _ => none
+    | 35 :: rest =>
+      if !started then none
+      else parseHeredocDelimGo fuel (n + 1) (delim ++ [35]) quoted true rest
+    | b :: rest =>
+      if isSpaceB b || isSepB b then
+        if delim.isEmpty then none else some (delim, quoted, n)
       else
-        match bs with
-        | [] => cur.delim != .top || (finishWord cur).1
-        | 92 :: 13 :: 10 :: rest =>
-          if cur.cmdPos && !cur.isAssignRhs && cur.inWord then true
-          else isOpaqueGo cur stack rest
-        | 92 :: 10 :: rest =>
-          if cur.cmdPos && !cur.isAssignRhs && cur.inWord then true
-          else isOpaqueGo cur stack rest
-        | 92 :: b :: rest => isOpaqueGo (cur.addWordByte b true) stack rest
-        | 39 :: rest =>
-          isOpaqueGo { cur with quote := .single, inWord := true, wordHadQuotes := true } stack rest
-        | 34 :: rest =>
-          isOpaqueGo { cur with quote := .double, inWord := true, wordHadQuotes := true } stack rest
-        | 36 :: 40 :: 40 :: rest =>
-          if cur.cmdPos && !cur.isAssignRhs then true
-          else isOpaqueGo (Frame.fresh .arith) (cur :: stack) rest
-        | 36 :: 40 :: rest =>
-          if cur.cmdPos && !cur.isAssignRhs then true
-          else isOpaqueGo (Frame.fresh .cmdSub) (cur :: stack) rest
-        | 36 :: 39 :: rest =>
-          if cur.cmdPos && !cur.isAssignRhs then true
-          else isOpaqueGo { cur with quote := .ansiC, inWord := true, wordHadQuotes := true } stack rest
-        | 36 :: 34 :: rest =>
-          if cur.cmdPos && !cur.isAssignRhs then true
-          else isOpaqueGo { cur with quote := .double, inWord := true, wordHadQuotes := true } stack rest
-        | 36 :: rest =>
-          if cur.cmdPos && !cur.isAssignRhs && optMatches isDollarVarChar rest.head? then true
-          else isOpaqueGo (cur.addWordByte 36 false) stack rest
-        | 96 :: rest =>
-          if cur.delim == .backtick then
-            let (op, cur') := finishWord cur
-            if op then true
-            else
-              let (next, outer) := popFrame cur' stack
-              isOpaqueGo next outer rest
-          else if cur.cmdPos && !cur.isAssignRhs then true
-          else isOpaqueGo (Frame.fresh .backtick) (cur :: stack) rest
-        | 35 :: rest =>
-          if !cur.inWord then isOpaqueGo { cur with quote := .comment } stack rest
-          else isOpaqueGo (cur.addWordByte 35 false) stack rest
-        | 38 :: 62 :: 62 :: rest =>
-          let (op, cur') := finishWord cur
-          if op then true else isOpaqueGo { cur' with skipNextWord := true } stack rest
-        | 38 :: 62 :: rest =>
-          let (op, cur') := finishWord cur
-          if op then true else isOpaqueGo { cur' with skipNextWord := true } stack rest
-        | 38 :: 38 :: rest =>
-          let (op, cur') := finishWord cur
-          if op then true else isOpaqueGo cur'.resetCmd stack rest
-        | 38 :: rest =>
-          let (op, cur') := finishWord cur
-          if op then true else isOpaqueGo cur'.resetCmd stack rest
-        | 124 :: 38 :: rest =>
-          let (op, cur') := finishWord cur
-          if op then true else isOpaqueGo cur'.resetCmd stack rest
-        | 124 :: 124 :: rest =>
-          let (op, cur') := finishWord cur
-          if op then true else isOpaqueGo cur'.resetCmd stack rest
-        | 124 :: rest =>
-          let (op, cur') := finishWord cur
-          if op then true else isOpaqueGo cur'.resetCmd stack rest
-        | 59 :: rest =>
-          let (op, cur') := finishWord cur
-          if op then true else isOpaqueGo cur'.resetCmd stack rest
-        | 10 :: rest =>
-          let (op, cur') := finishWord cur
-          if op then true else isOpaqueGo cur'.resetCmd stack rest
-        | 60 :: 60 :: 60 :: rest =>
-          let (op, cur') := finishRedirect cur
-          if op || cur'.inShell then true else isOpaqueGo { cur' with skipNextWord := true } stack rest
-        | 60 :: 60 :: rest =>
-          let (op, cur') := finishRedirect cur
-          if op || cur'.inShell then true else isOpaqueGo { cur' with skipNextWord := true } stack rest
-        | 60 :: 40 :: rest =>
-          let (op, cur') := finishRedirect cur
-          if op || cur'.inShell then true else isOpaqueGo (Frame.fresh .cmdSub) (cur' :: stack) rest
-        | 62 :: 40 :: rest =>
-          let (op, cur') := finishRedirect cur
-          if op || cur'.inShell then true else isOpaqueGo (Frame.fresh .cmdSub) (cur' :: stack) rest
-        | 62 :: 62 :: rest =>
-          let (op, cur') := finishRedirect cur
-          if op then true else isOpaqueGo { cur' with skipNextWord := true } stack rest
-        | 62 :: 38 :: rest =>
-          let (op, cur') := finishRedirect cur
-          if op then true else isOpaqueGo { cur' with skipNextWord := true } stack rest
-        | 60 :: 38 :: rest =>
-          let (op, cur') := finishRedirect cur
-          if op then true else isOpaqueGo { cur' with skipNextWord := true } stack rest
-        | 62 :: 124 :: rest =>
-          let (op, cur') := finishRedirect cur
-          if op then true else isOpaqueGo { cur' with skipNextWord := true } stack rest
-        | 60 :: 62 :: rest =>
-          let (op, cur') := finishRedirect cur
-          if op then true else isOpaqueGo { cur' with skipNextWord := true } stack rest
-        | 62 :: rest =>
-          let (op, cur') := finishRedirect cur
-          if op then true else isOpaqueGo { cur' with skipNextWord := true } stack rest
-        | 60 :: rest =>
-          let (op, cur') := finishRedirect cur
-          if op then true else isOpaqueGo { cur' with skipNextWord := true } stack rest
-        | 40 :: rest =>
-          if cur.inWord && cur.cmdPos && !cur.isAssignRhs &&
-              (cur.word == [43] || cur.word == [64] || cur.word == [33]) then true
-          else
-            let (op, cur') := finishWord cur
-            if op then true else isOpaqueGo { cur'.resetCmd with parenDepth := cur'.parenDepth + 1 } stack rest
-        | 41 :: rest =>
-          let (op, cur') := finishWord cur
-          if op then true
-          else if cur'.delim == .cmdSub && cur'.parenDepth == 0 then
-            let (next, outer) := popFrame cur' stack
-            isOpaqueGo next outer rest
-          else
-            isOpaqueGo { cur'.resetCmd with parenDepth := cur'.parenDepth - 1 } stack rest
-        | 123 :: rest =>
-          if !cur.inWord && (rest.isEmpty || optMatches (fun c => isSpaceB c || isSepB c || c == 125) rest.head?) then
-            isOpaqueGo cur.resetCmd stack rest
-          else
-            let cur' := cur.addWordByte 123 false
-            isOpaqueGo { cur' with wordHasGlob := cur'.wordHasGlob || (cur'.cmdPos && !cur'.isAssignRhs) } stack rest
-        | 125 :: rest =>
-          if !cur.inWord then isOpaqueGo cur.resetCmd stack rest
-          else isOpaqueGo (cur.addWordByte 125 false) stack rest
-        | 42 :: rest =>
-          let cur' := cur.addWordByte 42 false
-          isOpaqueGo { cur' with wordHasGlob := cur'.wordHasGlob || (cur'.cmdPos && !cur'.isAssignRhs) } stack rest
-        | 63 :: rest =>
-          let cur' := cur.addWordByte 63 false
-          isOpaqueGo { cur' with wordHasGlob := cur'.wordHasGlob || (cur'.cmdPos && !cur'.isAssignRhs) } stack rest
-        | 91 :: rest =>
-          let cur' := cur.addWordByte 91 false
-          isOpaqueGo { cur' with wordHasBracket := cur'.wordHasBracket || (cur'.cmdPos && !cur'.isAssignRhs) } stack rest
-        | b :: rest =>
-          if isSpaceB b then
-            let (op, cur') := finishWord cur
-            if op then true else isOpaqueGo cur' stack rest
-          else
-            isOpaqueGo (cur.addWordByte b false) stack rest
-termination_by bs.length
+        parseHeredocDelimGo fuel (n + 1) (delim ++ [b]) quoted true rest
+
+private def skipSpacesCount (n : Nat) : Bytes → Nat × Bytes
+  | 32 :: rest | 9 :: rest => skipSpacesCount (n + 1) rest
+  | bs => (n, bs)
+
+private def parseHeredocDelim (bs : Bytes) : Option (Bytes × Bool × Nat) :=
+  let (sp, rest) := skipSpacesCount 0 bs
+  parseHeredocDelimGo (rest.length + 1) sp [] false false rest
+
+private def splitLineCount (n : Nat) (acc : Bytes) : Bytes → Bytes × Bool × Nat
+  | [] => (acc, false, n)
+  | 10 :: _ => (acc, true, n + 1)
+  | b :: rest => splitLineCount (n + 1) (acc ++ [b]) rest
+
+private def stripLeadingTabs : Bytes → Bytes
+  | 9 :: rest => stripLeadingTabs rest
+  | bs => bs
+
+private def unquotedBodyHasOpaque : Bytes → Bool
+  | [] => false
+  | 92 :: 92 :: rest => unquotedBodyHasOpaque rest
+  | [92] => true
+  | 92 :: 13 :: [] => true
+  | 92 :: _ :: rest => unquotedBodyHasOpaque rest
+  | 36 :: 40 :: _ => true
+  | 36 :: 123 :: _ => true
+  | 96 :: _ => true
+  | _ :: rest => unquotedBodyHasOpaque rest
+
+private def consumeOneHeredoc (fuel n : Nat) (hd : Heredoc) (bs : Bytes) : Option Nat :=
+  match fuel with
+  | 0 => none
+  | fuel + 1 =>
+    let (line, hasNl, nextN) := splitLineCount n [] bs
+    let cmp := if hd.stripTabs then stripLeadingTabs line else line
+    if cmp == hd.delim then some nextN
+    else if !hasNl then none
+    else if !hd.quoted && unquotedBodyHasOpaque line then none
+    else consumeOneHeredoc fuel nextN hd (bs.drop (nextN - n))
+
+private def consumeHeredocsGo (n : Nat) (hs : List Heredoc) (bs : Bytes) : Option Nat :=
+  match hs with
+  | [] => some n
+  | hd :: restHs =>
+    match consumeOneHeredoc (bs.length + 1) n hd bs with
+    | none => none
+    | some nextN => consumeHeredocsGo nextN restHs (bs.drop (nextN - n))
+
+private def consumeHeredocs (hs : List Heredoc) (bs : Bytes) : Option Nat :=
+  consumeHeredocsGo 0 hs bs
+
+private def skipDigitsBracket (n : Nat) : Bytes → Option Nat
+  | 93 :: _ => some (n + 1)
+  | c :: r => if isDigitB c then skipDigitsBracket (n + 1) r else none
+  | [] => none
+
+private def isSafeArraySubscript : Bytes → Option Nat
+  | 64 :: 93 :: _ => some 2
+  | 42 :: 93 :: _ => some 2
+  | d :: rest => if isDigitB d then skipDigitsBracket 1 rest else none
+  | [] => none
+
+private abbrev StepRes := Sum Bool (Frame × List Frame × Bytes)
+
+private def stepComment (cur : Frame) (stack : List Frame) : Bytes → StepRes
+  | [] => .inl (cur.delim != .top || cur.parenDepth > 0 || !cur.pendingHeredocs.isEmpty || (cur.usedXargs && cur.wrapper != .none))
+  | b :: rest =>
+    if b == 10 then
+      let next := { cur.resetCmd with quote := .none }
+      if next.usedXargs && next.wrapper != .none then .inl true
+      else if next.pendingHeredocs.isEmpty then .inr (next, stack, rest)
+      else match consumeHeredocs next.pendingHeredocs rest with
+        | none => .inl true
+        | some consumed => .inr ({ next with pendingHeredocs := [] }, stack, rest.drop consumed)
+    else .inr (cur, stack, rest)
+
+private def stepSingle (cur : Frame) (stack : List Frame) : Bytes → StepRes
+  | [] => .inl true
+  | b :: rest =>
+    if b == 39 then .inr ({ cur with quote := .none, inWord := true }, stack, rest)
+    else .inr (cur.addWordByte b true, stack, rest)
+
+private def stepAnsiC (cur : Frame) (stack : List Frame) : Bytes → StepRes
+  | [] => .inl true
+  | 92 :: _ :: rest => .inr (cur, stack, rest)
+  | 92 :: [] => .inl true
+  | 39 :: rest => .inr ({ cur with quote := .none, inWord := true }, stack, rest)
+  | _ :: rest => .inr (cur, stack, rest)
+
+private def stepDouble (cur : Frame) (stack : List Frame) : Bytes → StepRes
+  | [] => .inl true
+  | 92 :: 13 :: 10 :: rest =>
+    if cur.cmdPos && !cur.isAssignRhs && cur.inWord then .inl true
+    else .inr (cur, stack, rest)
+  | 92 :: 10 :: rest =>
+    if cur.cmdPos && !cur.isAssignRhs && cur.inWord then .inl true
+    else .inr (cur, stack, rest)
+  | 92 :: b :: rest =>
+    if b == 34 || b == 92 || b == 36 || b == 96 then
+      .inr (cur.addWordByte b true, stack, rest)
+    else
+      .inr ((cur.addWordByte 92 true).addWordByte b true, stack, rest)
+  | 92 :: [] => .inl true
+  | 34 :: rest => .inr ({ cur with quote := .none, inWord := true }, stack, rest)
+  | 36 :: 40 :: 40 :: rest =>
+    if cur.cmdPos && !cur.isAssignRhs then .inl true
+    else .inr (Frame.fresh .arith, cur :: stack, rest)
+  | 36 :: 40 :: rest =>
+    if cur.cmdPos && !cur.isAssignRhs then .inl true
+    else .inr (Frame.fresh .cmdSub, cur :: stack, rest)
+  | 36 :: 123 :: rest =>
+    if cur.cmdPos && !cur.isAssignRhs then .inl true
+    else .inr (Frame.fresh (.paramSub true), cur :: stack, rest)
+  | 36 :: rest =>
+    if cur.cmdPos && !cur.isAssignRhs && optMatches isDollarVarChar rest.head? then .inl true
+    else .inr (cur.addWordByte 36 true, stack, rest)
+  | 96 :: _ => .inl true
+  | b :: rest => .inr (cur.addWordByte b true, stack, rest)
+
+private def stepArith (cur : Frame) (stack : List Frame) : Bytes → StepRes
+  | [] => .inl true
+  | 36 :: 40 :: 40 :: rest => .inr (Frame.fresh .arith, cur :: stack, rest)
+  | 36 :: 40 :: rest => .inr (Frame.fresh .cmdSub, cur :: stack, rest)
+  | 40 :: rest => .inr ({ cur with parenDepth := cur.parenDepth + 1 }, stack, rest)
+  | 41 :: 41 :: rest =>
+    if cur.parenDepth > 0 then
+      .inr ({ cur with parenDepth := cur.parenDepth - 1 }, stack, 41 :: rest)
+    else
+      let (next, outer) := popFrame cur stack
+      .inr (next, outer, rest)
+  | 41 :: rest =>
+    if cur.parenDepth > 0 then
+      .inr ({ cur with parenDepth := cur.parenDepth - 1 }, stack, rest)
+    else
+      .inr (cur, stack, rest)
+  | b :: rest =>
+    if b == 36 || b == 96 || b == 39 || b == 34 || b == 92 || b == 91 || isIdentStartB b then .inl true
+    else .inr (cur, stack, rest)
+
+private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : Bytes → StepRes
+  | [] => .inl true
+  | 92 :: 13 :: 10 :: rest => .inr (cur, stack, rest)
+  | 92 :: 10 :: rest => .inr (cur, stack, rest)
+  | 92 :: _ :: rest => .inr (cur, stack, rest)
+  | 92 :: [] => .inl true
+  | 34 :: rest => .inr ({ cur with quote := .double }, stack, rest)
+  | 39 :: rest =>
+    if !inDouble then .inr ({ cur with quote := .single }, stack, rest)
+    else .inr (cur, stack, rest)
+  | 36 :: 39 :: rest => .inr ({ cur with quote := .ansiC }, stack, rest)
+  | 36 :: 34 :: rest => .inr ({ cur with quote := .double }, stack, rest)
+  | 36 :: 40 :: 40 :: rest => .inr (Frame.fresh .arith, cur :: stack, rest)
+  | 36 :: 40 :: rest => .inr (Frame.fresh .cmdSub, cur :: stack, rest)
+  | 36 :: 123 :: rest => .inr (Frame.fresh (.paramSub false), cur :: stack, rest)
+  | 96 :: _ => .inl true
+  | 64 :: 80 :: _ => .inl true
+  | 123 :: rest => .inr ({ cur with parenDepth := cur.parenDepth + 1 }, stack, rest)
+  | 125 :: rest =>
+    if cur.parenDepth > 0 then .inr ({ cur with parenDepth := cur.parenDepth - 1 }, stack, rest)
+    else
+      let (next, outer) := popFrame cur stack
+      .inr (next, outer, rest)
+  | 91 :: rest =>
+    if !cur.paramSeenOp && cur.parenDepth == 0 then
+      match isSafeArraySubscript rest with
+      | none => .inl true
+      | some consumed => .inr (cur, stack, rest.drop consumed)
+    else .inr (cur, stack, rest)
+  | b :: rest =>
+    let seenOp := cur.paramSeenOp || b == 58 || b == 47 || b == 37 || b == 94 ||
+                  b == 44 || b == 45 || b == 43 || b == 61 || b == 63 || (b == 35 && cur.inWord)
+    let inW := cur.inWord || isIdentCharB b
+    .inr ({ cur with paramSeenOp := seenOp, inWord := inW }, stack, rest)
+
+private def stepOpenParen (cur : Frame) (stack : List Frame) (rest : Bytes) : StepRes :=
+  if cur.inWord && cur.cmdPos && !cur.isAssignRhs &&
+      (cur.word.getLast? == some 43 || cur.word.getLast? == some 64 || cur.word.getLast? == some 33) then .inl true
+  else if cur.inWord && cur.isAssignRhs && cur.word.getLast? == some 61 then
+    .inr (Frame.fresh .arrayAssign, cur.clearWord :: stack, rest)
+  else if cur.delim == .casePattern then
+    if !cur.inWord && cur.parenDepth == 0 then .inr (cur, stack, rest)
+    else .inr ({ cur.clearWord with parenDepth := cur.parenDepth + 1 }, stack, rest)
+  else if cur.delim == .cond then
+    let (op, cur', stack') := finishWord cur stack
+    if op then .inl true else .inr ({ cur' with parenDepth := cur'.parenDepth + 1 }, stack', rest)
+  else
+    let (op, cur', stack') := finishWord cur stack
+    if op then .inl true else .inr ({ cur'.resetCmd with parenDepth := cur'.parenDepth + 1 }, stack', rest)
+
+private def stepNone (cur : Frame) (stack : List Frame) : Bytes → StepRes
+  | [] =>
+    let (op, cur', _) := finishWord cur stack
+    .inl (op || cur'.delim != .top || cur'.parenDepth > 0 || !cur'.pendingHeredocs.isEmpty || (cur'.usedXargs && cur'.wrapper != .none))
+  | 92 :: 13 :: 10 :: rest =>
+    if cur.cmdPos && !cur.isAssignRhs && cur.inWord then .inl true
+    else .inr (cur, stack, rest)
+  | 92 :: 10 :: rest =>
+    if cur.cmdPos && !cur.isAssignRhs && cur.inWord then .inl true
+    else .inr (cur, stack, rest)
+  | 92 :: b :: rest => .inr (cur.addWordByte b true, stack, rest)
+  | 92 :: [] => .inl true
+  | 39 :: rest =>
+    .inr ({ cur with quote := .single, inWord := true, wordHadQuotes := true }, stack, rest)
+  | 34 :: rest =>
+    .inr ({ cur with quote := .double, inWord := true, wordHadQuotes := true }, stack, rest)
+  | 36 :: 40 :: 40 :: rest =>
+    if cur.cmdPos && !cur.isAssignRhs then .inl true
+    else .inr (Frame.fresh .arith, cur :: stack, rest)
+  | 36 :: 40 :: rest =>
+    if cur.cmdPos && !cur.isAssignRhs then .inl true
+    else .inr (Frame.fresh .cmdSub, cur :: stack, rest)
+  | 36 :: 123 :: rest =>
+    if cur.cmdPos && !cur.isAssignRhs then .inl true
+    else .inr (Frame.fresh (.paramSub false), cur :: stack, rest)
+  | 36 :: 39 :: rest =>
+    if (cur.cmdPos && !cur.isAssignRhs) || cur.inFind then .inl true
+    else .inr ({ cur with quote := .ansiC, inWord := true, wordHadQuotes := true }, stack, rest)
+  | 36 :: 34 :: rest =>
+    if cur.cmdPos && !cur.isAssignRhs then .inl true
+    else .inr ({ cur with quote := .double, inWord := true, wordHadQuotes := true }, stack, rest)
+  | 36 :: rest =>
+    if cur.cmdPos && !cur.isAssignRhs && optMatches isDollarVarChar rest.head? then .inl true
+    else .inr (cur.addWordByte 36 false, stack, rest)
+  | 96 :: _ => .inl true
+  | 126 :: rest =>
+    if !cur.inWord && cur.cmdPos && !cur.isAssignRhs then .inl true
+    else .inr (cur.addWordByte 126 false, stack, rest)
+  | 35 :: rest =>
+    if !cur.inWord && cur.delim != .cond then .inr ({ cur with quote := .comment }, stack, rest)
+    else .inr (cur.addWordByte 35 false, stack, rest)
+  | 59 :: 59 :: 38 :: rest =>
+    let (op, cur', stack') := finishWord cur stack
+    if op || cur'.delim != .caseBody || cur'.parenDepth > 0 || (cur'.usedXargs && cur'.wrapper != .none) then .inl true
+    else
+      let c := cur'.clearWord
+      .inr ({ c with delim := .casePattern, cmdPos := false, wrapper := .none,
+                      wrapperEndFlags := false, usedXargs := false, inFind := false,
+                      skipNextWord := false }, stack', rest)
+  | 59 :: 59 :: rest =>
+    let (op, cur', stack') := finishWord cur stack
+    if op || cur'.delim != .caseBody || cur'.parenDepth > 0 || (cur'.usedXargs && cur'.wrapper != .none) then .inl true
+    else
+      let c := cur'.clearWord
+      .inr ({ c with delim := .casePattern, cmdPos := false, wrapper := .none,
+                      wrapperEndFlags := false, usedXargs := false, inFind := false,
+                      skipNextWord := false }, stack', rest)
+  | 59 :: 38 :: rest =>
+    let (op, cur', stack') := finishWord cur stack
+    if op || cur'.delim != .caseBody || cur'.parenDepth > 0 || (cur'.usedXargs && cur'.wrapper != .none) then .inl true
+    else
+      let c := cur'.clearWord
+      .inr ({ c with delim := .casePattern, cmdPos := false, wrapper := .none,
+                      wrapperEndFlags := false, usedXargs := false, inFind := false,
+                      skipNextWord := false }, stack', rest)
+  | 38 :: 62 :: 62 :: rest =>
+    let (op, cur', stack') := finishWord cur stack
+    if op then .inl true else .inr ({ cur' with skipNextWord := true }, stack', rest)
+  | 38 :: 62 :: rest =>
+    let (op, cur', stack') := finishWord cur stack
+    if op then .inl true else .inr ({ cur' with skipNextWord := true }, stack', rest)
+  | 38 :: 38 :: rest =>
+    let (op, cur', stack') := finishWord cur stack
+    if op || (cur'.usedXargs && cur'.wrapper != .none) then .inl true
+    else if cur'.delim == .cond then .inr (cur', stack', rest)
+    else .inr (cur'.resetCmd, stack', rest)
+  | 38 :: rest =>
+    let (op, cur', stack') := finishWord cur stack
+    if op || (cur'.usedXargs && cur'.wrapper != .none) then .inl true
+    else .inr (cur'.resetCmd, stack', rest)
+  | 124 :: 38 :: rest =>
+    let (op, cur', stack') := finishWord cur stack
+    if op || (cur'.usedXargs && cur'.wrapper != .none) then .inl true
+    else .inr (cur'.resetCmd, stack', rest)
+  | 124 :: 124 :: rest =>
+    let (op, cur', stack') := finishWord cur stack
+    if op || (cur'.usedXargs && cur'.wrapper != .none) then .inl true
+    else if cur'.delim == .cond then .inr (cur', stack', rest)
+    else .inr (cur'.resetCmd, stack', rest)
+  | 124 :: rest =>
+    let (op, cur', stack') := finishWord cur stack
+    if op || (cur'.usedXargs && cur'.wrapper != .none) then .inl true
+    else if cur'.delim == .casePattern then .inr (cur', stack', rest)
+    else .inr (cur'.resetCmd, stack', rest)
+  | 59 :: rest =>
+    let (op, cur', stack') := finishWord cur stack
+    if op || (cur'.usedXargs && cur'.wrapper != .none) then .inl true
+    else .inr (cur'.resetCmd, stack', rest)
+  | 10 :: rest =>
+    let (op, cur', stack') := finishWord cur stack
+    if op || (cur'.usedXargs && cur'.wrapper != .none) then .inl true
+    else
+      let next := cur'.resetCmd
+      if next.pendingHeredocs.isEmpty then .inr (next, stack', rest)
+      else match consumeHeredocs next.pendingHeredocs rest with
+        | none => .inl true
+        | some consumed => .inr ({ next with pendingHeredocs := [] }, stack', rest.drop consumed)
+  | 60 :: 60 :: 60 :: rest =>
+    let (op, cur', stack') := finishRedirect cur stack
+    if op || cur'.delim == .cond || cur'.delim == .casePattern then .inl true
+    else .inr ({ cur' with skipNextWord := true }, stack', rest)
+  | 60 :: 60 :: 45 :: rest =>
+    let (op, cur', stack') := finishRedirect cur stack
+    if op || cur'.delim == .cond || cur'.delim == .casePattern then .inl true
+    else match parseHeredocDelim rest with
+      | none => .inl true
+      | some (delim, quoted, consumed) =>
+        let hd : Heredoc := ⟨delim, true, quoted⟩
+        .inr ({ cur' with pendingHeredocs := cur'.pendingHeredocs ++ [hd] }, stack', rest.drop consumed)
+  | 60 :: 60 :: rest =>
+    let (op, cur', stack') := finishRedirect cur stack
+    if op || cur'.delim == .cond || cur'.delim == .casePattern then .inl true
+    else match parseHeredocDelim rest with
+      | none => .inl true
+      | some (delim, quoted, consumed) =>
+        let hd : Heredoc := ⟨delim, false, quoted⟩
+        .inr ({ cur' with pendingHeredocs := cur'.pendingHeredocs ++ [hd] }, stack', rest.drop consumed)
+  | 60 :: 40 :: rest =>
+    if cur.isAssignRhs then .inr (Frame.fresh .cmdSub, cur :: stack, rest)
+    else
+      let (op, cur', stack') := finishRedirect cur stack
+      if op then .inl true else .inr (Frame.fresh .cmdSub, cur' :: stack', rest)
+  | 62 :: 40 :: rest =>
+    if cur.isAssignRhs then .inr (Frame.fresh .cmdSub, cur :: stack, rest)
+    else
+      let (op, cur', stack') := finishRedirect cur stack
+      if op then .inl true else .inr (Frame.fresh .cmdSub, cur' :: stack', rest)
+  | 62 :: 62 :: rest =>
+    let (op, cur', stack') := finishRedirect cur stack
+    if op then .inl true else .inr ({ cur' with skipNextWord := true }, stack', rest)
+  | 62 :: 38 :: rest =>
+    let (op, cur', stack') := finishRedirect cur stack
+    if op then .inl true else .inr ({ cur' with skipNextWord := true }, stack', rest)
+  | 60 :: 38 :: rest =>
+    let (op, cur', stack') := finishRedirect cur stack
+    if op then .inl true else .inr ({ cur' with skipNextWord := true }, stack', rest)
+  | 62 :: 124 :: rest =>
+    let (op, cur', stack') := finishRedirect cur stack
+    if op then .inl true else .inr ({ cur' with skipNextWord := true }, stack', rest)
+  | 60 :: 62 :: rest =>
+    let (op, cur', stack') := finishRedirect cur stack
+    if op then .inl true else .inr ({ cur' with skipNextWord := true }, stack', rest)
+  | 62 :: rest =>
+    let (op, cur', stack') := finishRedirect cur stack
+    if op then .inl true else .inr ({ cur' with skipNextWord := true }, stack', rest)
+  | 60 :: rest =>
+    let (op, cur', stack') := finishRedirect cur stack
+    if op then .inl true else .inr ({ cur' with skipNextWord := true }, stack', rest)
+  | 40 :: 40 :: rest =>
+    if !cur.inWord && cur.cmdPos then
+      .inr (Frame.fresh .arith, cur :: stack, rest)
+    else
+      stepOpenParen cur stack (40 :: rest)
+  | 40 :: rest =>
+    stepOpenParen cur stack rest
+  | 41 :: rest =>
+    let (op, cur', stack') := finishWord cur stack
+    if op then .inl true
+    else if cur'.delim == .casePattern then
+      if cur'.parenDepth > 0 then .inr ({ cur' with parenDepth := cur'.parenDepth - 1 }, stack', rest)
+      else
+        let c := cur'.clearWord
+        .inr ({ c with delim := .caseBody, cmdPos := true }, stack', rest)
+    else if cur'.delim == .arrayAssign && cur'.parenDepth == 0 then
+      let (next, outer) := popFrame cur' stack'
+      .inr (next, outer, rest)
+    else if cur'.delim == .cmdSub && cur'.parenDepth == 0 then
+      if !cur'.pendingHeredocs.isEmpty || (cur'.usedXargs && cur'.wrapper != .none) then .inl true
+      else
+        let (next, outer) := popFrame cur' stack'
+        .inr (next, outer, rest)
+    else if cur'.delim == .cond then
+      .inr ({ cur' with parenDepth := cur'.parenDepth - 1 }, stack', rest)
+    else if cur'.parenDepth == 0 then .inl true
+    else .inr ({ cur'.resetCmd with parenDepth := cur'.parenDepth - 1 }, stack', rest)
+  | 123 :: rest =>
+    if !cur.inWord && cur.cmdPos && (rest.isEmpty || optMatches (fun c => isSpaceB c || c == 10) rest.head?) then
+      .inr (cur.resetCmd, stack, rest)
+    else
+      let cur' := cur.addWordByte 123 false
+      .inr ({ cur' with wordHasGlob := cur'.wordHasGlob || (cur'.cmdPos && !cur'.isAssignRhs) }, stack, rest)
+  | 125 :: rest =>
+    if !cur.inWord && cur.cmdPos then .inr (cur.resetCmd, stack, rest)
+    else .inr (cur.addWordByte 125 false, stack, rest)
+  | 42 :: rest =>
+    let cur' := cur.addWordByte 42 false
+    .inr ({ cur' with wordHasGlob := cur'.wordHasGlob || (cur'.cmdPos && !cur'.isAssignRhs) }, stack, rest)
+  | 63 :: rest =>
+    let cur' := cur.addWordByte 63 false
+    .inr ({ cur' with wordHasGlob := cur'.wordHasGlob || (cur'.cmdPos && !cur'.isAssignRhs) }, stack, rest)
+  | 91 :: rest =>
+    let cur' := cur.addWordByte 91 false
+    .inr ({ cur' with wordHasBracket := cur'.wordHasBracket || (cur'.cmdPos && !cur'.isAssignRhs) }, stack, rest)
+  | b :: rest =>
+    if isSpaceB b then
+      let (op, cur', stack') := finishWord cur stack
+      if op then .inl true else .inr (cur', stack', rest)
+    else
+      .inr (cur.addWordByte b false, stack, rest)
+
+private def stepOpaque (cur : Frame) (stack : List Frame) (bs : Bytes) : StepRes :=
+  match cur.quote with
+  | .comment => stepComment cur stack bs
+  | .single => stepSingle cur stack bs
+  | .ansiC => stepAnsiC cur stack bs
+  | .double => stepDouble cur stack bs
+  | .none =>
+    match cur.delim with
+    | .arith => stepArith cur stack bs
+    | .paramSub inDouble => stepParamSub inDouble cur stack bs
+    | _ => stepNone cur stack bs
+
+private def isOpaqueGo : Nat → Frame → List Frame → Bytes → Bool
+  | 0, _, _, _ => true
+  | fuel + 1, cur, stack, bs =>
+    match stepOpaque cur stack bs with
+    | .inl b => b
+    | .inr (cur', stack', rest') => isOpaqueGo fuel cur' stack' rest'
 
 /-- コマンド位置に静的断定できない展開・行継続・グロブ・不透明コマンドがあれば true -/
 def isOpaque (raw : Bytes) : Bool :=
-  isOpaqueGo (Frame.fresh .top) [] raw
+  isOpaqueGo (raw.length + 1) (Frame.fresh .top) [] raw
 
 /-- command が文字列でなければ (none) 全員を起動する。文字列でもコマンド位置が不透明なら全員を起動する -/
 def select (es : List Entry) : Option Bytes → List Entry
@@ -474,6 +899,185 @@ def merge (os : List (Option Outcome)) : Option Out :=
   else some ⟨none, none, ctx, sys⟩
 
 /-! ## 性質 -/
+
+/-- S-strip: strip 後のバイト列は `\` `"` `'` を一切含まない -/
+theorem strip_no_quotes_or_escape (bs : Bytes) :
+    92 ∉ strip bs ∧ 34 ∉ strip bs ∧ 39 ∉ strip bs := by
+  induction bs using strip.induct with
+  | case1 => simp [strip]
+  | case2 rest ih | case3 rest ih | case4 rest ih => simp [strip]; exact ih
+  | case5 rest _ _ _ ih => simp [strip]; exact ih
+  | case6 rest ih | case7 rest ih => simp [strip]; exact ih
+  | case8 b rest _ _ _ h4 h5 h6 ih =>
+    simp only [strip, List.mem_cons, not_or]
+    exact ⟨⟨fun he => h4 he.symm, ih.1⟩,
+           ⟨fun he => h5 he.symm, ih.2.1⟩,
+           ⟨fun he => h6 he.symm, ih.2.2⟩⟩
+
+/-- S-empty: 空コマンドは不透明でない -/
+theorem isOpaque_empty : isOpaque [] = false := by decide
+
+/-- S-bs: EOF 直前の単独バックスラッシュは fail-closed (true) -/
+theorem isOpaque_trailing_bs : isOpaque [92] = true := by decide
+
+/-- S-eval: eval は不透明 (true) -/
+theorem isOpaque_eval : isOpaque [101, 118, 97, 108] = true := by decide
+
+private theorem stepSingle_len (cur : Frame) (stack : List Frame) (bs : Bytes)
+    {cur' stack' rest'} (h : stepSingle cur stack bs = .inr (cur', stack', rest')) :
+    rest'.length < bs.length := by
+  unfold stepSingle at h
+  split at h <;> repeat (first | (cases h <;> simp) | split at h)
+
+private theorem stepComment_len (cur : Frame) (stack : List Frame) (bs : Bytes)
+    {cur' stack' rest'} (h : stepComment cur stack bs = .inr (cur', stack', rest')) :
+    rest'.length < bs.length := by
+  unfold stepComment at h
+  split at h <;> try dsimp only at h
+  all_goals repeat (first | (cases h <;> simp [List.length_drop] <;> omega) | split at h)
+
+private theorem stepAnsiC_len (cur : Frame) (stack : List Frame) (bs : Bytes)
+    {cur' stack' rest'} (h : stepAnsiC cur stack bs = .inr (cur', stack', rest')) :
+    rest'.length < bs.length := by
+  unfold stepAnsiC at h
+  split at h <;> cases h <;> simp <;> omega
+
+private theorem stepDouble_len (cur : Frame) (stack : List Frame) (bs : Bytes)
+    {cur' stack' rest'} (h : stepDouble cur stack bs = .inr (cur', stack', rest')) :
+    rest'.length < bs.length := by
+  unfold stepDouble at h
+  split at h <;> repeat (first | (cases h <;> simp <;> omega) | split at h)
+
+private theorem stepArith_len (cur : Frame) (stack : List Frame) (bs : Bytes)
+    {cur' stack' rest'} (h : stepArith cur stack bs = .inr (cur', stack', rest')) :
+    rest'.length < bs.length := by
+  unfold stepArith at h
+  split at h <;> repeat (first | (cases h <;> simp <;> omega) | split at h)
+
+private theorem stepParamSub_len (inDouble : Bool) (cur : Frame) (stack : List Frame) (bs : Bytes)
+    {cur' stack' rest'} (h : stepParamSub inDouble cur stack bs = .inr (cur', stack', rest')) :
+    rest'.length < bs.length := by
+  unfold stepParamSub at h
+  split at h <;> repeat (first | (cases h <;> simp [List.length_drop] <;> omega) | split at h)
+
+private theorem stepOpenParen_len (cur : Frame) (stack : List Frame) (rest : Bytes)
+    {cur' stack' rest'} (h : stepOpenParen cur stack rest = .inr (cur', stack', rest')) :
+    rest'.length ≤ rest.length := by
+  unfold stepOpenParen at h
+  dsimp only at h
+  repeat (first | (cases h <;> simp <;> omega) | split at h)
+
+private theorem stepNone_len (cur : Frame) (stack : List Frame) (bs : Bytes)
+    {cur' stack' rest'} (h : stepNone cur stack bs = .inr (cur', stack', rest')) :
+    rest'.length < bs.length := by
+  unfold stepNone at h
+  split at h <;> try dsimp only at h
+  all_goals repeat (first
+    | (cases h <;> simp [List.length_drop] <;> omega)
+    | (have := stepOpenParen_len _ _ _ h; simp at *; omega)
+    | split at h)
+
+private theorem stepOpaque_len (cur : Frame) (stack : List Frame) (bs : Bytes)
+    {cur' stack' rest'} (h : stepOpaque cur stack bs = .inr (cur', stack', rest')) :
+    rest'.length < bs.length := by
+  unfold stepOpaque at h
+  cases hq : cur.quote with
+  | comment => rw [hq] at h; exact stepComment_len _ _ _ h
+  | single => rw [hq] at h; exact stepSingle_len _ _ _ h
+  | ansiC => rw [hq] at h; exact stepAnsiC_len _ _ _ h
+  | double => rw [hq] at h; exact stepDouble_len _ _ _ h
+  | none =>
+    rw [hq] at h
+    cases hd : cur.delim with
+    | arith => rw [hd] at h; exact stepArith_len _ _ _ h
+    | paramSub inDouble => rw [hd] at h; exact stepParamSub_len _ _ _ _ h
+    | _ => rw [hd] at h; exact stepNone_len _ _ _ h
+
+private theorem isOpaqueGo_fuel_irrel (f1 : Nat) :
+    ∀ (f2 : Nat) cur stack bs, bs.length < f1 → bs.length < f2 →
+      isOpaqueGo f1 cur stack bs = isOpaqueGo f2 cur stack bs := by
+  induction f1 with
+  | zero => intro _ _ _ bs h1; omega
+  | succ f1 ih =>
+    intro f2 cur stack bs h1 h2
+    cases f2 with
+    | zero => omega
+    | succ f2 =>
+      unfold isOpaqueGo
+      cases hs : stepOpaque cur stack bs with
+      | inl b => rfl
+      | inr nxt =>
+        obtain ⟨cur', stack', rest'⟩ := nxt
+        have hlt := stepOpaque_len cur stack bs hs
+        exact ih f2 cur' stack' rest' (by omega) (by omega)
+
+/-- S-single: 閉じないシングルクォートは fail-closed (true) -/
+private theorem isOpaqueGo_unclosed_single (fuel : Nat) :
+    ∀ (f : Frame) (stack : List Frame) (bs : Bytes),
+      f.quote = .single → 39 ∉ bs → isOpaqueGo fuel f stack bs = true := by
+  induction fuel with
+  | zero => intro _ _ _ _ _; rfl
+  | succ fuel ih =>
+    intro f stack bs hf h
+    cases bs with
+    | nil => simp [isOpaqueGo, stepOpaque, stepSingle, hf]
+    | cons b rest =>
+      have hb : b ≠ 39 := fun he => h (he ▸ List.mem_cons_self)
+      have hrest : 39 ∉ rest := fun hm => h (List.mem_cons_of_mem b hm)
+      have hq : (f.addWordByte b true).quote = .single := by simp [Frame.addWordByte, hf]
+      have hstep : stepOpaque f stack (b :: rest) = .inr (f.addWordByte b true, stack, rest) := by
+        simp [stepOpaque, hf, stepSingle, hb]
+      simp only [isOpaqueGo, hstep]
+      exact ih (f.addWordByte b true) stack rest hq hrest
+
+theorem isOpaque_unclosed_single (bs : Bytes) (h : 39 ∉ bs) : isOpaque (39 :: bs) = true := by
+  unfold isOpaque
+  have hstep : stepOpaque (Frame.fresh .top) [] (39 :: bs) =
+      .inr ({ Frame.fresh .top with quote := .single, inWord := true, wordHadQuotes := true }, [], bs) := by
+    rfl
+  simp only [List.length_cons, isOpaqueGo, hstep]
+  exact isOpaqueGo_unclosed_single (bs.length + 1) _ [] bs rfl h
+
+/-- S-comment: `# ... \n` のコメント行は改行で確実に `.none` に戻り、後続の判定に影響しない -/
+private theorem isOpaqueGo_comment_skip (fuel : Nat) (f : Frame) (stack : List Frame)
+    (cmt rest : Bytes) (hq : f.quote = .comment) (h : ∀ b ∈ cmt, b ≠ 10)
+    (hfuel : (cmt ++ 10 :: rest).length < fuel) :
+    isOpaqueGo fuel f stack (cmt ++ 10 :: rest) =
+      isOpaqueGo (fuel - cmt.length) f stack (10 :: rest) := by
+  induction cmt generalizing fuel with
+  | nil => simp
+  | cons b cs ih =>
+    cases fuel with
+    | zero => simp at hfuel
+    | succ fuel =>
+      have hb : b ≠ 10 := h b List.mem_cons_self
+      have hcs : ∀ x ∈ cs, x ≠ 10 := fun x hx => h x (List.mem_cons_of_mem b hx)
+      have hstep : stepOpaque f stack (b :: (cs ++ 10 :: rest)) = .inr (f, stack, cs ++ 10 :: rest) := by
+        simp [stepOpaque, hq, stepComment, hb]
+      simp only [List.cons_append, List.length_cons]
+      conv => lhs; unfold isOpaqueGo; rw [hstep]
+      dsimp only
+      have hsub : fuel + 1 - (cs.length + 1) = fuel - cs.length := by omega
+      rw [hsub]
+      exact ih fuel hcs (by simp only [List.length_append, List.length_cons] at hfuel ⊢; omega)
+
+theorem isOpaque_comment_line (cmt rest : Bytes) (h : ∀ b ∈ cmt, b ≠ 10) :
+    isOpaque (35 :: cmt ++ 10 :: rest) = isOpaque rest := by
+  unfold isOpaque
+  simp only [List.cons_append, List.length_cons]
+  have hstep1 : stepOpaque (Frame.fresh .top) [] (35 :: (cmt ++ 10 :: rest)) =
+      .inr ({ Frame.fresh .top with quote := .comment }, [], cmt ++ 10 :: rest) := by
+    rfl
+  conv => lhs; unfold isOpaqueGo; rw [hstep1]; dsimp only
+  have hlen : (cmt ++ 10 :: rest).length + 1 = cmt.length + rest.length + 2 := by
+    simp [List.length_append]; omega
+  rw [hlen, isOpaqueGo_comment_skip (cmt.length + rest.length + 2) _ [] cmt rest rfl h (by simp [List.length_append]; omega)]
+  have hsub : cmt.length + rest.length + 2 - cmt.length = rest.length + 2 := by omega
+  rw [hsub]
+  have hstep2 : stepOpaque { Frame.fresh .top with quote := .comment } [] (10 :: rest) =
+      .inr (Frame.fresh .top, [], rest) := by
+    rfl
+  conv => lhs; unfold isOpaqueGo; rw [hstep2]; dsimp only
 
 /-- T1: has_word は「前後が語を作らない文字か端である w の出現がある」と同値 -/
 theorem hasWord_spec (s w : Bytes) :
@@ -705,6 +1309,12 @@ theorem merge_none (os : List (Option Outcome)) :
 end BashGates
 
 -- 証明が sorry や native_decide に頼っていないことの確認 (propext / Classical.choice / Quot.sound だけが出る)
+#print axioms BashGates.strip_no_quotes_or_escape
+#print axioms BashGates.isOpaque_empty
+#print axioms BashGates.isOpaque_trailing_bs
+#print axioms BashGates.isOpaque_eval
+#print axioms BashGates.isOpaque_unclosed_single
+#print axioms BashGates.isOpaque_comment_line
 #print axioms BashGates.hasWord_spec
 #print axioms BashGates.select_none
 #print axioms BashGates.select_sublist

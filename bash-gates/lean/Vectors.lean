@@ -6,6 +6,8 @@
   文字列のまま書くと quote・改行・多バイト文字の扱いが Lean と Rust のパーサで違いうるので、
   比べたいのは関数だけになるようバイト列で渡す。
   - `h <s> <w> <hasWord>`
+  - `o <raw> <isOpaque>`
+  - `s <raw> <strip>`
   - `t <語の数> <語…> <部分文字列の数> <部分文字列…> <raw> <triggered e [raw]> <select [e] (some raw) が e を選ぶか>`
   - `m <子の数> <子…> <結果>`。子は `-` か `o <name> <decision> <reason> <ctx> <sys>`、
     結果は `-` か `r <decision> <reason> <ctx> <sys>`
@@ -74,6 +76,10 @@ def splitQuoted (w : String) : List String :=
 
 def hLine (s w : Bytes) : String := s!"h {hex s} {hex w} {bit (hasWord s w)}"
 
+def oLine (r : Bytes) : String := s!"o {hex r} {bit (isOpaque r)}"
+
+def sLine (r : Bytes) : String := s!"s {hex r} {hex (strip r)}"
+
 def tLine (e : Entry) (raw : String) : String :=
   let r := bytesOf raw
   " ".intercalate (["t", toString e.words.length] ++ e.words.map hex ++
@@ -94,8 +100,11 @@ def lcg (s : Nat) : Nat := (s * 1103515245 + 12345) % 2147483648
 
 /-- 乱数で組む文字列の部品。sample の語の文字を多めに入れて、偶然の一致も起きるようにする -/
 def alphabet : List String :=
-  ["g", "i", "t", "h", "c", "d", "e", "r", "a", "s", " ", " ", "\n", "_", ".", "-", "\\", "\"", "'",
-   "/", "あ", ";", "|", "0", "S", "K", "P", "O", "git", "gh", "cd", "svc", "_SKIP", "lock"]
+  ["g", "i", "t", "h", "c", "d", "e", "r", "a", "s", " ", " ", "\n", "\r", "\t", "_", ".", "-", "\\", "\"", "'",
+   "/", "あ", ";", "|", "0", "S", "K", "P", "O", "$", "(", ")", "`", "{", "}", "[", "]", "*", "?", "<", ">",
+   "&", "#", "=", "+", "@", "!", "~", "git", "gh", "cd", "svc", "_SKIP", "lock",
+   "eval", "exec", "sh", "bash", "env", "xargs", "command", "find", "-exec", "case", "in", "esac",
+   "[[", "]]", "<<", "<<-", "<<<", "<(", "$(", "$((", "${", "$'", ";;"]
 
 def vectors : List String := Id.run do
   let mut out : Array String := #[]
@@ -152,9 +161,109 @@ def vectors : List String := Id.run do
     "echo $(g$()h pr merge 1)",
     "[ -f foo ] && ls",
     "git status && \\\n  git diff",
-    "echo g\\\nh"
+    "echo g\\\nh",
+    -- M1: parser desync
+    "echo $(case x in x) g$()h pr merge 1;; esac)",
+    "cat <<EOF\n'\nEOF\ng$()h pr merge 1",
+    "cat <<EOF\n' $(g$()h pr merge 1)\nEOF",
+    "echo \"${x:-\\\"'\\\"}\" ; g$()h pr merge 1",
+    "echo \"${x:-\\\" #\\\"}\"; g$()h pr merge 1",
+    "echo `g\\$()h pr merge 1`",
+    "echo `echo \\`g$()h pr merge 1\\``",
+    "echo $(( ${x/\\'/0} + 0 )); g$()h pr merge 1 # '))",
+    "cat 'unclosed",
+    "cat \"unclosed",
+    "cat $'unclosed",
+    -- M2: comment newline reset
+    "# comment\ng$()h pr merge 1",
+    "true # c\ng$()h pr merge 1",
+    "# only comment",
+    -- M3: shell & indirect execution
+    "echo 'g$()h pr merge 1' | bash",
+    "printf '\\x67h pr merge 1\\n' | sh",
+    "<<< 'g$()h pr merge 1' sh",
+    "< <(echo 'g$()h pr merge 1') bash",
+    "bash /dev/stdin <<< 'g$()h pr merge 1'",
+    "BASH_ENV=<(echo 'g$()h pr merge 1') bash /dev/null",
+    "bash $'-c' 'g$()h pr merge 1'",
+    "f=-c; bash $f 'g$()h pr merge 1'",
+    "bash -eo pipefail -c 'g$()h pr merge 1'",
+    "bash -O extglob -c 'g$()h pr merge 1'",
+    "source <(echo 'g$()h pr merge 1')",
+    ". <(echo 'g$()h pr merge 1')",
+    "trap 'g$()h pr merge 1' EXIT",
+    "alias x='g$()h'; x pr merge 1",
+    "mapfile -t -c 1 -C 'g$()h pr merge 1 #' <<< x",
+    "x='a[$(g$()h pr merge 1)]'; : $((x))",
+    "x='a[$(g$()h pr merge 1)]'; (( x ))",
+    "x='a[$(g$()h pr merge 1)]'; [[ $x -eq 0 ]]",
+    "x='$(g$()h pr merge 1)'; : \"${x@P}\"",
+    "a='a[$(g$()h)]'; echo ${arr[$a]}",
+    -- M4: wrappers & cmdpos
+    "command -p sh -c 'g$()h pr merge 1'",
+    "command -p /usr/bin/g[h] pr merge 1",
+    "time -p sh -c 'g$()h pr merge 1'",
+    "echo 1 | xargs -r sh -c 'g$()h pr merge 1'",
+    "echo 1 | xargs -P 1 g$()h pr merge 1",
+    "printf '\\x67h pr merge 1\\n' | xargs env",
+    "echo 'gh' | xargs -I{} {} pr merge 1",
+    "env -S'g${U}h pr merge 1'",
+    "env -vS 'g${U}h pr merge 1'",
+    "env --chdir /tmp g$()h pr merge 1",
+    "env --unset FOO g$()h pr merge 1",
+    "env -u FOO git status",
+    "timeout 10 g$()h pr merge 1",
+    "setsid g$()h pr merge 1",
+    "stdbuf -oL g$()h pr merge 1",
+    "find . -maxdepth 0 -exec g$()h pr merge 1 \\;",
+    "find . -name '*.rs'",
+    "FOO+=bar g$()h pr merge 1",
+    "/usr/bin/g@(h) pr merge 1",
+    "coproc myname if g$()h pr merge 1; then :; fi",
+    "HOME=$(type -P g$()h); ~ pr merge 1",
+    -- M5: trailing backslash
+    "\\",
+    "eval\\",
+    "exec\\",
+    "env -S\\",
+    "[\\",
+    "[[\\",
+    -- S1: selective controls
+    "git commit -m \"$(cat <<'EOF'\nfix: don't break\nEOF\n)\"",
+    "git commit -F - <<'EOF'\nfeat: demo\n\n* item 1\nEOF",
+    "gh pr create --body \"$(cat <<'EOF'\n## Summary\n* change 1\nEOF\n)\"",
+    "cat <<'EOF' > /tmp/x\n$HOME/bin\nEOF",
+    "cat <<'EOF'\neval is dangerous\nEOF",
+    "cat <<EOF\nhello $HOME\nEOF",
+    "cat <<-'EOF'\n\t\thello\n\tEOF",
+    "[[ -n \"$a\" && \"$b\" == \"c\" ]] && echo ok",
+    "case \"$x\" in\n  *.rs) echo rust ;;\n  *) echo other ;;\nesac",
+    "case x in (a|b) echo ok ;; esac",
+    "arr=($x); echo ok",
+    "arr=(*.txt); echo ok",
+    "a[0]=1; echo \"${a[0]}\"",
+    "(( 1 + 1 )) && echo ok",
+    "echo $'hello\\nworld'",
+    -- Extra edge cases
+    "'.' <(echo 'g$()h pr merge 1')",
+    "find . $'-exec' g$()h pr merge 1 \\;",
+    "find . \"-exec\" g$()h pr merge 1 \\;",
+    "time -p git status",
+    "echo $((1+1))#foo",
+    "echo ${x}#foo",
+    "[[ ( -n \"$a\" && -n \"$b\" ) ]] && echo ok",
+    "[[ ( -n \"$a\" ]] && echo ok",
+    "[[ (( -n \"$a\" )) ]] && echo ok",
+    "sh -$'\\x63' 'g$()h pr merge 1'",
+    "bash $(echo -c) 'g$()h pr merge 1'",
+    "bash +O extglob -c 'g$()h pr merge 1'",
+    "bash -lo errexit -c 'g$()h pr merge 1'",
+    "readarray -t -c 1 -C 'g$()h pr merge 1 #' <<< x",
+    "echo \"`echo \\\"'\\\"`\"; g$()h pr merge 1; echo '`\"'"
   ]
   for c in bgCmds do
+    out := out.push (oLine (bytesOf c))
+    out := out.push (sLine (bytesOf c))
     for e in [entry "post-check" ["gh"] [], entry "commit-check" ["git"] [], entry "path-guard" [] ["SUB_SKIP"]] do
       out := out.push (tLine e c)
   -- 乱数
@@ -173,6 +282,8 @@ def vectors : List String := Id.run do
       rng := lcg rng
       w := w ++ alphabet[(rng / 65536) % alphabet.length]!
     out := out.push (hLine (bytesOf s) (bytesOf w))
+    out := out.push (oLine (bytesOf s))
+    out := out.push (sLine (bytesOf s))
     rng := lcg rng
     out := out.push (tLine entries[(rng / 65536) % entries.length]! s)
   -- has_word は任意のバイト列も受けるので、UTF-8 として正しくない列も混ぜる
