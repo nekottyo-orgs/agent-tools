@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.2.4](https://github.com/nekottyo-orgs/agent-tools/compare/bash-gates/v0.2.3...bash-gates/v0.2.4) - 2026-12-08
+
+### Changes
+- fix(bash-gates): 子 gate の異常を fail-close 既定にし、manifest 検証を追加 (BG-3, BG-5) by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/110
+
 ## [v0.2.3](https://github.com/nekottyo-orgs/agent-tools/compare/bash-gates/v0.2.2...bash-gates/v0.2.3) - 2026-12-07
 
 ### Changes

@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.1.5](https://github.com/nekottyo-orgs/agent-tools/compare/secret-scan/v0.1.4...secret-scan/v0.1.5) - 2026-12-08
+
+### Changes
+- fix(secret-scan): fix SS-8/9/10/11/13 local detection and path gaps by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/111
+
 ## [v0.1.4](https://github.com/nekottyo-orgs/agent-tools/compare/secret-scan/v0.1.3...secret-scan/v0.1.4) - 2026-12-07
 
 ### Changes

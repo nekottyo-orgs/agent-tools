@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.2.7](https://github.com/nekottyo-orgs/agent-tools/compare/inbox-core/v0.2.6...inbox-core/v0.2.7) - 2026-12-08
+
+### Changes
+- chore(release): 公開に失敗した場合の扱いを tagpr 設定に残す by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/120
+
 ## [v0.2.6](https://github.com/nekottyo/agent-tools/compare/inbox-core/v0.2.5...inbox-core/v0.2.6) - 2026-11-23
 
 ### Changes
