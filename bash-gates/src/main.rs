@@ -842,8 +842,9 @@ impl Frame {
             {
                 return true;
             }
+            // `..` は bash の連番展開 (`-{e..e}xec` が `-exec` になる)。`,` と同じく展開で語が変わる印として扱う
             if self.word_has_brace
-                && self.word.contains(&b',')
+                && (self.word.contains(&b',') || self.word.windows(2).any(|w| w == b".."))
                 && (self.word.starts_with(b"-")
                     || self.word.windows(2).any(|w| w == b"{-" || w == b",-")
                     || has_empty_brace_hyphen
@@ -3443,6 +3444,8 @@ mod tests {
             "find . -maxdepth 0 ! -name {x,}-exec sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
             "find . -maxdepth 0 ! -name {,}-exec sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
             "find . -maxdepth 0 ! -name {a,}-execdir sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            "find . -maxdepth 0 -{e..e}xec sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            "find . -maxdepth 0 -{a..z}xec sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
             "HOME=-exec; find . -maxdepth 0 ! -name {a,~} sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
             "OLDPWD=-exec; find . -maxdepth 0 ! -name {a,~-} sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
             "PWD=-exec; find . -maxdepth 0 ! -name {a,~+} sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
@@ -3571,6 +3574,7 @@ mod tests {
         assert!(selected_names("find ~+0/dir -type f").is_empty());
         assert!(selected_names("find ~user -type f").is_empty());
         assert!(selected_names("find src/{a,b}-test -type f").is_empty());
+        assert!(selected_names("find src/{1..3} -type f").is_empty());
         assert!(selected_names("find ~/{a,b} -type f").is_empty());
         assert!(selected_names("find . -maxdepth 0 -exec echo --file={} \\;").is_empty());
         assert!(selected_names("find . -maxdepth 0 -exec echo -f={} \\;").is_empty());

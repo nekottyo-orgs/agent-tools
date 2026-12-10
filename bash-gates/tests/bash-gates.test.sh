@@ -307,6 +307,8 @@ for c in \
   'find . -maxdepth 0 ! -name {x,}-exec sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
   'find . -maxdepth 0 ! -name {,}-exec sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
   'find . -maxdepth 0 ! -name {a,}-execdir sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'find . -maxdepth 0 -{e..e}xec sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'find . -maxdepth 0 -{a..z}xec sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
   'HOME=-exec; find . -maxdepth 0 ! -name {a,~} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
   'OLDPWD=-exec; find . -maxdepth 0 ! -name {a,~-} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
   'PWD=-exec; find . -maxdepth 0 ! -name {a,~+} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
@@ -371,6 +373,7 @@ for c in \
   'find ~+0/dir -type f' \
   'find ~user -type f' \
   'find src/{a,b}-test -type f' \
+  'find src/{1..3} -type f' \
   'find ~/{a,b} -type f' \
   'find . -maxdepth 0 -exec echo --file={} \;' \
   'find . -maxdepth 0 -exec echo -f={} \;' \

@@ -1,6 +1,6 @@
 /-
-目的: bash-gates/src/main.rs の判定部 (has_word / triggered / select) と合成部
-      (joined / merge) を写したモデルと、その性質の証明。
+目的: bash-gates/src/main.rs の判定部 (has_word / is_opaque / strip_quotes / strip_command / triggered / select) と
+      合成部 (joined / merge) を写したモデルと、その性質の証明。コマンド位置の走査器 (is_opaque) も写している。
 
 範囲 (why):
   - 証明の対象はこのモデル。Rust との一致は main.rs の #[cfg(test)] が、Vectors.lean の
@@ -415,7 +415,7 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
     else if !f.wordHadQuotes &&
         (f.word == asciiBytes "~" || f.word == asciiBytes "~-" || f.word == asciiBytes "~+" || isTildeStack) then
       (true, f, stack)
-    else if f.wordHasBrace && containsB f.word [44] &&
+    else if f.wordHasBrace && (containsB f.word [44] || containsB f.word [46, 46]) &&
         (startsWithB f.word (asciiBytes "-") || containsB f.word (asciiBytes "{-") ||
          containsB f.word (asciiBytes ",-") || hasEmptyBraceHyphen || hasBraceTilde) then
       (true, f, stack)
