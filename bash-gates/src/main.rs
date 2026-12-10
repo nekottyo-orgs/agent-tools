@@ -827,6 +827,14 @@ impl Frame {
                     return true;
                 };
                 if self.wrapper == WrapperKind::Xargs {
+                    // 置換文字列は 1 本しか持たない。2 本目の指定 (`xargs -I X xargs -I Y X ...` の内側の xargs) で上書きすると、外側 X の記録が消えて X がコマンド位置に来ても見逃す
+                    let w = self.word.as_slice();
+                    let sets_repl = matches!(w, b"-I" | b"-J" | b"--replace")
+                        || w.starts_with(b"--replace=")
+                        || w.starts_with(b"-I");
+                    if sets_repl && !self.repl.is_empty() {
+                        return true;
+                    }
                     match self.word.as_slice() {
                         b"-I" | b"-J" => self.repl_next = true,
                         b"--replace" => self.repl = b"{}".to_vec(),

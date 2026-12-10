@@ -404,15 +404,22 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
           match checkWrapperFlag f.wrapper f.word with
           | none => (true, f, stack)
           | some skip =>
-            let c' :=
-              if f.wrapper == .xargs then
-                if f.word == asciiBytes "-I" || f.word == asciiBytes "-J" then { c with replNext := true }
-                else if f.word == asciiBytes "--replace" then { c with repl := asciiBytes "{}" }
-                else if startsWithB f.word (asciiBytes "--replace=") then { c with repl := f.word.drop 10 }
-                else if startsWithB f.word (asciiBytes "-I") then { c with repl := f.word.drop 2 }
+            -- Rust の sets_repl。置換文字列は 1 本しか持たないので、2 本目の指定は opaque にする
+            let setsRepl :=
+              f.word == asciiBytes "-I" || f.word == asciiBytes "-J" || f.word == asciiBytes "--replace" ||
+              startsWithB f.word (asciiBytes "--replace=") || startsWithB f.word (asciiBytes "-I")
+            if f.wrapper == .xargs && setsRepl && !f.repl.isEmpty then
+              (true, f, stack)
+            else
+              let c' :=
+                if f.wrapper == .xargs then
+                  if f.word == asciiBytes "-I" || f.word == asciiBytes "-J" then { c with replNext := true }
+                  else if f.word == asciiBytes "--replace" then { c with repl := asciiBytes "{}" }
+                  else if startsWithB f.word (asciiBytes "--replace=") then { c with repl := f.word.drop 10 }
+                  else if startsWithB f.word (asciiBytes "-I") then { c with repl := f.word.drop 2 }
+                  else c
                 else c
-              else c
-            (false, { c' with cmdPos := true, skipWrapperArg := skip }, stack)
+              (false, { c' with cmdPos := true, skipWrapperArg := skip }, stack)
       else if f.wrapper == .timeoutDur then
         (false, { c with cmdPos := true, wrapper := .generic, wrapperEndFlags := false }, stack)
       else if f.wrapper != .none && f.word.contains 61 then
