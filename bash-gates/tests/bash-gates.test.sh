@@ -221,6 +221,8 @@ for c in \
   'c=$(echo gh); $c pr merge 1 -R owner/repo' \
   $'g\\\nh pr merge 1 -R owner/repo' \
   $'g\\\r\nh pr merge 1 -R owner/repo' \
+  $'pri\\\nntf ok' \
+  $'"pri\\\nntf" ok' \
   'eval "gh pr merge 1"' \
   'exec gh pr merge 1' \
   'sh -c "gh pr merge 1"' \
@@ -377,7 +379,10 @@ for c in \
   'find ~/{a,b} -type f' \
   'find . -maxdepth 0 -exec echo --file={} \;' \
   'find . -maxdepth 0 -exec echo -f={} \;' \
-  'find . -maxdepth 0 -exec echo -I{} \;'
+  'find . -maxdepth 0 -exec echo -I{} \;' \
+  $'>out\\\n.txt printf ok' \
+  $'>"out\\\n.txt" printf ok' \
+  $'2>/dev/n\\\null printf ok'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"

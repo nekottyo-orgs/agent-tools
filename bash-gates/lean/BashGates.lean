@@ -571,10 +571,10 @@ private def stepAnsiC (cur : Frame) (stack : List Frame) : Bytes → StepRes
 private def stepDouble (cur : Frame) (stack : List Frame) : Bytes → StepRes
   | [] => .inl true
   | 92 :: 13 :: 10 :: rest =>
-    if cur.cmdPos && !cur.isAssignRhs && cur.inWord then .inl true
+    if cur.cmdPos && !cur.isAssignRhs && !cur.skipRedirWord && cur.inWord then .inl true
     else .inr (cur, stack, rest)
   | 92 :: 10 :: rest =>
-    if cur.cmdPos && !cur.isAssignRhs && cur.inWord then .inl true
+    if cur.cmdPos && !cur.isAssignRhs && !cur.skipRedirWord && cur.inWord then .inl true
     else .inr (cur, stack, rest)
   | 92 :: b :: rest =>
     if b == 34 || b == 92 || b == 36 || b == 96 then
@@ -694,10 +694,10 @@ private def stepNone (cur : Frame) (stack : List Frame) : Bytes → StepRes
     let (op, cur', _) := finishWord cur stack
     .inl (op || cur'.delim != .top || cur'.parenDepth > 0 || !cur'.pendingHeredocs.isEmpty || (cur'.usedXargs && cur'.wrapper != .none))
   | 92 :: 13 :: 10 :: rest =>
-    if cur.cmdPos && !cur.isAssignRhs && cur.inWord then .inl true
+    if cur.cmdPos && !cur.isAssignRhs && !cur.skipRedirWord && cur.inWord then .inl true
     else .inr (cur, stack, rest)
   | 92 :: 10 :: rest =>
-    if cur.cmdPos && !cur.isAssignRhs && cur.inWord then .inl true
+    if cur.cmdPos && !cur.isAssignRhs && !cur.skipRedirWord && cur.inWord then .inl true
     else .inr (cur, stack, rest)
   | 92 :: b :: rest => .inr (cur.addWordByte b true, stack, rest)
   | 92 :: [] => .inl true

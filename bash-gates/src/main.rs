@@ -655,8 +655,9 @@ impl Frame {
         self.is_assign_rhs |= is_eq;
     }
 
+    // リダイレクト対象語 (skip_redir_word) は、行継続を挟んでもコマンドにならないので除く。コマンド語側の継続は引き続き opaque
     fn is_cmd_word_cont(&self) -> bool {
-        self.cmd_pos && !self.is_assign_rhs && self.in_word
+        self.cmd_pos && !self.is_assign_rhs && !self.skip_redir_word && self.in_word
     }
 
     fn finish_word(&mut self, stack: &mut Vec<Frame>) -> bool {
@@ -3303,6 +3304,9 @@ mod tests {
             "c=$(echo gh); $c pr merge 1 -R owner/repo",
             "g\\\nh pr merge 1 -R owner/repo",
             "g\\\r\nh pr merge 1 -R owner/repo",
+            // コマンド語内の継続は、きっかけ語が無くても opaque のまま (リダイレクト対象語内とは区別する)
+            "pri\\\nntf ok",
+            "\"pri\\\nntf\" ok",
             "eval \"gh pr merge 1\"",
             "exec gh pr merge 1",
             "sh -c \"gh pr merge 1\"",
@@ -3579,6 +3583,10 @@ mod tests {
         assert!(selected_names("find . -maxdepth 0 -exec echo --file={} \\;").is_empty());
         assert!(selected_names("find . -maxdepth 0 -exec echo -f={} \\;").is_empty());
         assert!(selected_names("find . -maxdepth 0 -exec echo -I{} \\;").is_empty());
+        // リダイレクト対象語内の行継続はコマンドにならないので透明
+        assert!(selected_names(">out\\\n.txt printf ok").is_empty());
+        assert!(selected_names(">\"out\\\n.txt\" printf ok").is_empty());
+        assert!(selected_names("2>/dev/n\\\null printf ok").is_empty());
     }
 
     #[test]
