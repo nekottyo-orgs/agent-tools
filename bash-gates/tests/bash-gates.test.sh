@@ -321,7 +321,13 @@ for c in \
   'xargs --replace=CMD env CMD -c '\''g$(:)h pr merge 1'\''' \
   'xargs -ICMD env CMD -c '\''g$(:)h pr merge 1'\''' \
   'xargs -J CMD env CMD -c '\''g$(:)h pr merge 1'\''' \
-  'xargs -I X find . -maxdepth 0 -exec X {} \;'
+  'xargs -I X find . -maxdepth 0 -exec X {} \;' \
+  'env -u {FOO,sh,-c} '\''g$(:)h pr merge 1'\''' \
+  'sudo -u {root,sh,-c} '\''g$(:)h pr merge 1'\''' \
+  'env -u {a..b} '\''g$(:)h pr merge 1'\''' \
+  'env -u A=$(echo A sh -c) '\''g$(:)h pr merge 1'\''' \
+  'env -u * '\''g$(:)h pr merge 1'\''' \
+  'env -u [a] '\''g$(:)h pr merge 1'\'''
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -392,7 +398,11 @@ for c in \
   'xargs -I % echo %' \
   'xargs -I {} echo {}' \
   'xargs -I % sudo cp % x' \
-  'xargs -I R env FOO=R echo R'
+  'xargs -I R env FOO=R echo R' \
+  'env -u FOO echo hi' \
+  'env -u A=b echo ok' \
+  'sudo -u user ls' \
+  'timeout -k 5 10 echo hi'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"

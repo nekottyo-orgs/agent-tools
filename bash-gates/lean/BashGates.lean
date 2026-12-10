@@ -311,7 +311,7 @@ private def Frame.keepWord (f : Frame) : Bool :=
   f.delim == .caseIn || f.delim == .casePattern || f.delim == .caseBody
 
 private def Frame.addWordByte (f : Frame) (b : UInt8) (quoted : Bool) : Frame :=
-  let isEq := !quoted && b == 61 && !f.isAssignRhs && !f.wordHadQuotes && isValidAssignLhs f.word
+  let isEq := !quoted && b == 61 && !f.isAssignRhs && !f.wordHadQuotes && !f.skipWrapperArg && isValidAssignLhs f.word
   { f with
     inWord := true
     word := if f.keepWord then f.word ++ [b] else f.word
@@ -327,14 +327,21 @@ private def popFrame (cur : Frame) (stack : List Frame) : Frame × List Frame :=
     ({ parent with inWord := parent.inWord || isExp }, outer)
   | [] => (cur, [])
 
+/-- Rust の skip_word_may_expand。wrapper のオプション引数が展開で複数語や別の語になりうるか (引用符は区別しない) -/
+private def skipWordMayExpand (w : Bytes) : Bool :=
+  w.any (fun b => b == 42 || b == 63 || b == 91) ||
+  (w.contains 123 && (w.contains 44 || containsB w [46, 46]))
+
 private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List Frame :=
   if !f.inWord then (false, f, stack)
   else if f.skipRedirWord then
     let c := f.clearWord
     (false, { c with skipRedirWord := false }, stack)
   else if f.skipWrapperArg then
-    let c := f.clearWord
-    (false, { c with skipWrapperArg := false, repl := if f.replNext then f.word else f.repl, replNext := false }, stack)
+    if skipWordMayExpand f.word then (true, f, stack)
+    else
+      let c := f.clearWord
+      (false, { c with skipWrapperArg := false, repl := if f.replNext then f.word else f.repl, replNext := false }, stack)
   else if f.delim == .caseWord then
     (false, { f.clearWord with delim := .caseIn }, stack)
   else if f.delim == .caseIn then

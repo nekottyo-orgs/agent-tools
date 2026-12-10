@@ -408,7 +408,18 @@ def vectors : List String := Id.run do
     "xargs -I {} echo {}",
     "xargs -I % sudo cp % x",
     "xargs -I R env FOO=R echo R",
-    "xargs -I % gh pr list %"
+    "xargs -I % gh pr list %",
+    "env -u {FOO,sh,-c} 'g$(:)h pr merge 1'",
+    "sudo -u {root,sh,-c} 'g$(:)h pr merge 1'",
+    "env -u {a..b} 'g$(:)h pr merge 1'",
+    "env -u A=$(echo A sh -c) 'g$(:)h pr merge 1'",
+    "env -u * 'g$(:)h pr merge 1'",
+    "env -u [a] 'g$(:)h pr merge 1'",
+    "env -u FOO echo hi",
+    "env -u A=b echo ok",
+    "sudo -u user ls",
+    "timeout -k 5 10 echo hi",
+    "env -u FOO gh pr list"
   ]
   for c in bgCmds do
     out := out.push (oLine (bytesOf c))

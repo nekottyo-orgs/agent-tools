@@ -526,6 +526,12 @@ fn check_wrapper_flag(w: WrapperKind, flag: &[u8]) -> Option<bool> {
     }
 }
 
+// wrapper のオプション引数 (skip 語) が展開で複数語や別の語になりうるか。引用符の内外は区別せず倒す (過剰起動は許容)。`{}` は展開されないので含めない
+fn skip_word_may_expand(w: &[u8]) -> bool {
+    w.iter().any(|&b| matches!(b, b'*' | b'?' | b'['))
+        || (w.contains(&b'{') && (w.contains(&b',') || w.windows(2).any(|p| p == b"..")))
+}
+
 fn is_find_exec_flag(w: &[u8]) -> bool {
     matches!(w, b"-exec" | b"-execdir" | b"-ok" | b"-okdir")
 }
@@ -659,6 +665,8 @@ impl Frame {
             && b == b'='
             && !self.is_assign_rhs
             && !self.word_had_quotes
+            // wrapper のオプション引数は代入語ではない (`env -u A=$(…)` は引数位置の展開で語分割される)
+            && !self.skip_wrapper_arg
             && is_valid_assign_lhs(&self.word);
         let keep_word = self.keep_word();
         self.in_word = true;
@@ -684,6 +692,10 @@ impl Frame {
             return false;
         }
         if self.skip_wrapper_arg {
+            // オプション引数も展開で argv の数が変わる (`env -u {FOO,sh,-c}` は `-u FOO sh -c`)。数が変わると後続語がずれる
+            if skip_word_may_expand(&self.word) {
+                return true;
+            }
             if self.repl_next {
                 self.repl = std::mem::take(&mut self.word);
                 self.repl_next = false;
@@ -3492,6 +3504,12 @@ mod tests {
             "xargs -ICMD env CMD -c 'g$(:)h pr merge 1'",
             "xargs -J CMD env CMD -c 'g$(:)h pr merge 1'",
             "xargs -I X find . -maxdepth 0 -exec X {} \\;",
+            "env -u {FOO,sh,-c} 'g$(:)h pr merge 1'",
+            "sudo -u {root,sh,-c} 'g$(:)h pr merge 1'",
+            "env -u {a..b} 'g$(:)h pr merge 1'",
+            "env -u A=$(echo A sh -c) 'g$(:)h pr merge 1'",
+            "env -u * 'g$(:)h pr merge 1'",
+            "env -u [a] 'g$(:)h pr merge 1'",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -3563,6 +3581,12 @@ mod tests {
         assert!(selected_names("echo 1 | xargs --replace=R echo ok").is_empty());
         assert!(selected_names("echo 1 | xargs -E END echo ok").is_empty());
         assert!(selected_names("echo 1 | xargs -I R echo R").is_empty());
+        // wrapper のオプション引数が展開で argv の数を変えうる形は fail-closed、普通の引数は透明のまま
+        assert!(selected_names("env -u FOO echo hi").is_empty());
+        assert!(selected_names("env -u A=b echo ok").is_empty());
+        assert!(selected_names("sudo -u user ls").is_empty());
+        assert!(selected_names("timeout -k 5 10 echo hi").is_empty());
+        assert_eq!(selected_names("env -u FOO gh pr list"), vec!["gh-gate.sh"]);
         // xargs の置換文字列がコマンド位置に来る形は fail-closed、置換文字列を引数に使うだけの形は透明のまま
         assert!(selected_names("xargs -I % echo %").is_empty());
         assert!(selected_names("xargs -I {} echo {}").is_empty());
