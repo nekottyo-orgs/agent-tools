@@ -415,6 +415,8 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
             (false, { c' with cmdPos := true, skipWrapperArg := skip }, stack)
       else if f.wrapper == .timeoutDur then
         (false, { c with cmdPos := true, wrapper := .generic, wrapperEndFlags := false }, stack)
+      else if f.wrapper != .none && f.word.contains 61 then
+        (false, { c with cmdPos := true }, stack)
       else
         let wk := wrapperOf base
         if wk != .none then

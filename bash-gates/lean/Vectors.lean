@@ -435,7 +435,19 @@ def vectors : List String := Id.run do
     "if [ -f x ]; then git status; fi",
     "time ((1)) && echo ok",
     "f() ((1)); f",
-    "while read l; do echo $l; done < in"
+    "while read l; do echo $l; done < in",
+    "env 'FOO=bar' sh -c 'g$()h pr merge 1'",
+    "sudo 'A=b' sh -c 'g$()h pr merge 1'",
+    "env \"FOO=bar\" sh -c 'g$()h pr merge 1'",
+    "env FOO\\=bar sh -c 'g$()h pr merge 1'",
+    "env 1=2 sh -c 'g$()h pr merge 1'",
+    "env -- 'A=b' sh -c 'g$()h pr merge 1'",
+    "env 'A=b' g$()h pr merge 1",
+    "env 'A=b' echo ok",
+    "env A=b gh pr list",
+    "env 'A=b' gh pr list",
+    "sudo -u root echo a=b",
+    "timeout 5 echo a=b"
   ]
   for c in bgCmds do
     out := out.push (oLine (bytesOf c))

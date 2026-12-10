@@ -847,6 +847,12 @@ impl Frame {
                 self.wrapper_end_flags = false;
                 return false;
             }
+            // wrapper の後ろの `=` を含む語は、クォートされていても env / sudo が代入として読む (シェルの代入ではないので is_assign_rhs にならない)。コマンド位置を次の語へ続ける
+            if self.wrapper != WrapperKind::None && self.word.contains(&b'=') {
+                self.clear_word();
+                self.cmd_pos = true;
+                return false;
+            }
             let wk = wrapper_of(base);
             if wk != WrapperKind::None {
                 self.clear_word();
@@ -3528,6 +3534,13 @@ mod tests {
             "x='a[$(g$(:)h pr merge 1)]'; time((x))",
             "x='a[$(g$(:)h pr merge 1)]'; time -p((x))",
             "x='a[$(g$(:)h pr merge 1)]'; time for((x;0;0)); do :; done",
+            "env 'FOO=bar' sh -c 'g$()h pr merge 1'",
+            "sudo 'A=b' sh -c 'g$()h pr merge 1'",
+            "env \"FOO=bar\" sh -c 'g$()h pr merge 1'",
+            "env FOO\\=bar sh -c 'g$()h pr merge 1'",
+            "env 1=2 sh -c 'g$()h pr merge 1'",
+            "env -- 'A=b' sh -c 'g$()h pr merge 1'",
+            "env 'A=b' g$()h pr merge 1",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -3599,6 +3612,12 @@ mod tests {
         assert!(selected_names("echo 1 | xargs --replace=R echo ok").is_empty());
         assert!(selected_names("echo 1 | xargs -E END echo ok").is_empty());
         assert!(selected_names("echo 1 | xargs -I R echo R").is_empty());
+        // wrapper の後ろの = を含む語 (クォート済みの代入) はコマンド位置を続けて fail-closed、コマンド後の引数の = は透明のまま
+        assert!(selected_names("env 'A=b' echo ok").is_empty());
+        assert_eq!(selected_names("env A=b gh pr list"), vec!["gh-gate.sh"]);
+        assert_eq!(selected_names("env 'A=b' gh pr list"), vec!["gh-gate.sh"]);
+        assert!(selected_names("sudo -u root echo a=b").is_empty());
+        assert!(selected_names("timeout 5 echo a=b").is_empty());
         // 語に直結する `((` と for の後ろの `((` (算術 for など) は opaque、普通の for / if / while / 算術コマンドは透明のまま
         assert!(selected_names("for f in a b; do echo $f; done").is_empty());
         assert_eq!(selected_names("for i in 1 2; do git status; done"), vec!["git-gate.sh"]);

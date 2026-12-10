@@ -336,7 +336,14 @@ for c in \
   'x='\''a[$(g$(:)h pr merge 1)]'\''; while((x)); do break; done' \
   'x='\''a[$(g$(:)h pr merge 1)]'\''; time((x))' \
   'x='\''a[$(g$(:)h pr merge 1)]'\''; time -p((x))' \
-  'x='\''a[$(g$(:)h pr merge 1)]'\''; time for((x;0;0)); do :; done'
+  'x='\''a[$(g$(:)h pr merge 1)]'\''; time for((x;0;0)); do :; done' \
+  'env '\''FOO=bar'\'' sh -c '\''g$()h pr merge 1'\''' \
+  'sudo '\''A=b'\'' sh -c '\''g$()h pr merge 1'\''' \
+  'env "FOO=bar" sh -c '\''g$()h pr merge 1'\''' \
+  'env FOO\=bar sh -c '\''g$()h pr merge 1'\''' \
+  'env 1=2 sh -c '\''g$()h pr merge 1'\''' \
+  'env -- '\''A=b'\'' sh -c '\''g$()h pr merge 1'\''' \
+  'env '\''A=b'\'' g$()h pr merge 1'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -416,7 +423,10 @@ for c in \
   'if ((1)); then echo ok; fi' \
   'time ((1)) && echo ok' \
   'f() ((1)); f' \
-  'while read l; do echo $l; done < in'
+  'while read l; do echo $l; done < in' \
+  'env '\''A=b'\'' echo ok' \
+  'sudo -u root echo a=b' \
+  'timeout 5 echo a=b'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"
