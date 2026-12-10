@@ -576,6 +576,10 @@ struct Frame {
     param_arith: bool,
     skip_redir_word: bool,
     skip_wrapper_arg: bool,
+    // xargs の置換文字列 (-I / -J / --replace)。その語がコマンド位置に来るとコマンド名・オプションが実行時に入れ替わる
+    repl: Vec<u8>,
+    // 次の skip 語が置換文字列
+    repl_next: bool,
     expect_func_name: bool,
     in_word: bool,
     word: Vec<u8>,
@@ -603,6 +607,8 @@ impl Frame {
             param_arith: false,
             skip_redir_word: false,
             skip_wrapper_arg: false,
+            repl: Vec::new(),
+            repl_next: false,
             expect_func_name: false,
             in_word: false,
             word: Vec::new(),
@@ -634,6 +640,8 @@ impl Frame {
         self.in_find = false;
         self.skip_redir_word = false;
         self.skip_wrapper_arg = false;
+        self.repl.clear();
+        self.repl_next = false;
         self.expect_func_name = false;
     }
 
@@ -676,6 +684,10 @@ impl Frame {
             return false;
         }
         if self.skip_wrapper_arg {
+            if self.repl_next {
+                self.repl = std::mem::take(&mut self.word);
+                self.repl_next = false;
+            }
             self.clear_word();
             self.skip_wrapper_arg = false;
             return false;
@@ -748,6 +760,10 @@ impl Frame {
             if self.word_has_bracket && !matches!(self.word.as_slice(), b"[" | b"[[") {
                 return true;
             }
+            // xargs の置換文字列を含む語がコマンド位置にあると、入力次第でコマンド名やオプションが変わる
+            if !self.repl.is_empty() && self.word.windows(self.repl.len()).any(|w| w == self.repl) {
+                return true;
+            }
             if !self.word_had_quotes && CMD_KEYWORDS.contains(&self.word.as_slice()) {
                 self.clear_word();
                 return false;
@@ -798,6 +814,15 @@ impl Frame {
                 let Some(skip) = check_wrapper_flag(self.wrapper, &self.word) else {
                     return true;
                 };
+                if self.wrapper == WrapperKind::Xargs {
+                    match self.word.as_slice() {
+                        b"-I" | b"-J" => self.repl_next = true,
+                        b"--replace" => self.repl = b"{}".to_vec(),
+                        w if w.starts_with(b"--replace=") => self.repl = w[10..].to_vec(),
+                        w if w.starts_with(b"-I") => self.repl = w[2..].to_vec(),
+                        _ => {}
+                    }
+                }
                 self.clear_word();
                 self.cmd_pos = true;
                 self.skip_wrapper_arg = skip;
@@ -3461,6 +3486,12 @@ mod tests {
             "PWD=-exec; find . -maxdepth 0 ! -name {a,~+} sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
             "HOME=-exec; find . -maxdepth 0 ! -name ~{a,} sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
             "HOME=-exec; find . -maxdepth 0 ! -name {a,}~ sh /dev/fd/3 \\; 3<<< 'g$()h pr merge 1'",
+            "xargs -I CMD env CMD -c 'g$(:)h pr merge 1'",
+            "xargs -I CMD CMD -c 'g$(:)h pr merge 1'",
+            "xargs --replace=CMD env CMD -c 'g$(:)h pr merge 1'",
+            "xargs -ICMD env CMD -c 'g$(:)h pr merge 1'",
+            "xargs -J CMD env CMD -c 'g$(:)h pr merge 1'",
+            "xargs -I X find . -maxdepth 0 -exec X {} \\;",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -3532,6 +3563,12 @@ mod tests {
         assert!(selected_names("echo 1 | xargs --replace=R echo ok").is_empty());
         assert!(selected_names("echo 1 | xargs -E END echo ok").is_empty());
         assert!(selected_names("echo 1 | xargs -I R echo R").is_empty());
+        // xargs の置換文字列がコマンド位置に来る形は fail-closed、置換文字列を引数に使うだけの形は透明のまま
+        assert!(selected_names("xargs -I % echo %").is_empty());
+        assert!(selected_names("xargs -I {} echo {}").is_empty());
+        assert!(selected_names("xargs -I % sudo cp % x").is_empty());
+        assert!(selected_names("xargs -I R env FOO=R echo R").is_empty());
+        assert_eq!(selected_names("xargs -I % gh pr list %"), vec!["gh-gate.sh"]);
         assert!(selected_names("echo 1 | xargs -IR echo R").is_empty());
         assert!(selected_names(">\"$DEST\" echo ok").is_empty());
         assert!(selected_names(">$DEST echo ok").is_empty());

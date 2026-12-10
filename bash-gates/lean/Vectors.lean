@@ -397,7 +397,18 @@ def vectors : List String := Id.run do
     "a[]=1 printf ok",
     "]=]=]=]= printf ok",
     "find ]=]=]=]= -type f",
-    "find a-=x=x=x -type f"
+    "find a-=x=x=x -type f",
+    "xargs -I CMD env CMD -c 'g$(:)h pr merge 1'",
+    "xargs -I CMD CMD -c 'g$(:)h pr merge 1'",
+    "xargs --replace=CMD env CMD -c 'g$(:)h pr merge 1'",
+    "xargs -ICMD env CMD -c 'g$(:)h pr merge 1'",
+    "xargs -J CMD env CMD -c 'g$(:)h pr merge 1'",
+    "xargs -I X find . -maxdepth 0 -exec X {} \\;",
+    "xargs -I % echo %",
+    "xargs -I {} echo {}",
+    "xargs -I % sudo cp % x",
+    "xargs -I R env FOO=R echo R",
+    "xargs -I % gh pr list %"
   ]
   for c in bgCmds do
     out := out.push (oLine (bytesOf c))

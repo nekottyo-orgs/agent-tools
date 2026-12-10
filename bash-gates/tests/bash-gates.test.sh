@@ -315,7 +315,13 @@ for c in \
   'OLDPWD=-exec; find . -maxdepth 0 ! -name {a,~-} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
   'PWD=-exec; find . -maxdepth 0 ! -name {a,~+} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
   'HOME=-exec; find . -maxdepth 0 ! -name ~{a,} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
-  'HOME=-exec; find . -maxdepth 0 ! -name {a,}~ sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\'''
+  'HOME=-exec; find . -maxdepth 0 ! -name {a,}~ sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'xargs -I CMD env CMD -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I CMD CMD -c '\''g$(:)h pr merge 1'\''' \
+  'xargs --replace=CMD env CMD -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -ICMD env CMD -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -J CMD env CMD -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I X find . -maxdepth 0 -exec X {} \;'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -382,7 +388,11 @@ for c in \
   'find . -maxdepth 0 -exec echo -I{} \;' \
   $'>out\\\n.txt printf ok' \
   $'>"out\\\n.txt" printf ok' \
-  $'2>/dev/n\\\null printf ok'
+  $'2>/dev/n\\\null printf ok' \
+  'xargs -I % echo %' \
+  'xargs -I {} echo {}' \
+  'xargs -I % sudo cp % x' \
+  'xargs -I R env FOO=R echo R'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"

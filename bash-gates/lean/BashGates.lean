@@ -267,6 +267,8 @@ structure Frame where
   paramArith : Bool
   skipRedirWord : Bool
   skipWrapperArg : Bool
+  repl : Bytes
+  replNext : Bool
   expectFuncName : Bool
   inWord : Bool
   word : Bytes
@@ -285,6 +287,7 @@ private def Frame.fresh (d : Delim) : Frame :=
   { delim := d, quote := .none, parenDepth := 0, cmdPos := isCmd,
     wrapper := .none, wrapperEndFlags := false, usedXargs := false, inFind := false,
     paramSeenOp := false, paramArith := false, skipRedirWord := false, skipWrapperArg := false,
+    repl := [], replNext := false,
     expectFuncName := false, inWord := false, word := [], wordHadQuotes := false, isAssignRhs := false,
     wordHasGlob := false, wordHasBracket := false, wordHasBrace := false, pendingHeredocs := [] }
 
@@ -301,7 +304,7 @@ private def Frame.resetCmd (f : Frame) : Frame :=
   { c with
     cmdPos := isCmd, wrapper := .none, wrapperEndFlags := false,
     usedXargs := false, inFind := false, skipRedirWord := false, skipWrapperArg := false,
-    expectFuncName := false }
+    repl := [], replNext := false, expectFuncName := false }
 
 private def Frame.keepWord (f : Frame) : Bool :=
   f.cmdPos || f.inFind || f.delim == .cond ||
@@ -331,7 +334,7 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
     (false, { c with skipRedirWord := false }, stack)
   else if f.skipWrapperArg then
     let c := f.clearWord
-    (false, { c with skipWrapperArg := false }, stack)
+    (false, { c with skipWrapperArg := false, repl := if f.replNext then f.word else f.repl, replNext := false }, stack)
   else if f.delim == .caseWord then
     (false, { f.clearWord with delim := .caseIn }, stack)
   else if f.delim == .caseIn then
@@ -370,6 +373,8 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
       (true, f, stack)
     else if f.wordHasBracket && f.word != asciiBytes "[" && f.word != asciiBytes "[[" then
       (true, f, stack)
+    else if !f.repl.isEmpty && containsB f.word f.repl then
+      (true, f, stack)
     else if !f.wordHadQuotes && f.word == asciiBytes "[[" then
       let parent := { f.clearWord with cmdPos := false, wrapper := .none, wrapperEndFlags := false }
       (false, Frame.fresh .cond, parent :: stack)
@@ -391,7 +396,16 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
         else
           match checkWrapperFlag f.wrapper f.word with
           | none => (true, f, stack)
-          | some skip => (false, { c with cmdPos := true, skipWrapperArg := skip }, stack)
+          | some skip =>
+            let c' :=
+              if f.wrapper == .xargs then
+                if f.word == asciiBytes "-I" || f.word == asciiBytes "-J" then { c with replNext := true }
+                else if f.word == asciiBytes "--replace" then { c with repl := asciiBytes "{}" }
+                else if startsWithB f.word (asciiBytes "--replace=") then { c with repl := f.word.drop 10 }
+                else if startsWithB f.word (asciiBytes "-I") then { c with repl := f.word.drop 2 }
+                else c
+              else c
+            (false, { c' with cmdPos := true, skipWrapperArg := skip }, stack)
       else if f.wrapper == .timeoutDur then
         (false, { c with cmdPos := true, wrapper := .generic, wrapperEndFlags := false }, stack)
       else
