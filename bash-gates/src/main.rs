@@ -3557,6 +3557,18 @@ mod tests {
             "env 1=2 sh -c 'g$()h pr merge 1'",
             "env -- 'A=b' sh -c 'g$()h pr merge 1'",
             "env 'A=b' g$()h pr merge 1",
+            "xargs --replace env {} -c 'g$(:)h pr merge 1'",
+            "xargs -I X xargs -I Y X -c 'g$(:)h pr merge 1'",
+            "xargs -I X xargs -a /dev/null -I Y X -c 'g$(:)h pr merge 1'",
+            "xargs -I X env xargs -I Y X -c 'g$(:)h pr merge 1'",
+            "xargs -I X xargs --replace=Y X -c 'g$(:)h pr merge 1'",
+            "xargs -I X xargs -IY X -c 'g$(:)h pr merge 1'",
+            "xargs -I R env R=x echo",
+            "xargs -I R sudo R=x echo",
+            "xargs -I A=B env A=B echo",
+            "env -u ? 'g$(:)h pr merge 1'",
+            "echo $(for ((x;0;0)); do :; done)",
+            "case x in x) for ((x;0;0)); do :; done;; esac",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -3655,6 +3667,10 @@ mod tests {
         assert!(selected_names("xargs -I R env FOO=R echo R").is_empty());
         assert_eq!(selected_names("xargs -I % gh pr list %"), vec!["gh-gate.sh"]);
         assert!(selected_names("echo 1 | xargs -IR echo R").is_empty());
+        // xargs の 2 本目の置換指定・代入形の語の判定を広げても、置換文字列を引数に使うだけの形と置換指定を伴わない内側の xargs は透明のまま
+        assert!(selected_names("xargs -I X xargs -n 1 echo X").is_empty());
+        assert!(selected_names("xargs -I {} find {} -name x").is_empty());
+        assert!(selected_names("xargs -I R env FOO=R echo").is_empty());
         assert!(selected_names(">\"$DEST\" echo ok").is_empty());
         assert!(selected_names(">$DEST echo ok").is_empty());
         assert_eq!(selected_names(">\"$DEST\" git status"), vec!["git-gate.sh"]);

@@ -447,7 +447,22 @@ def vectors : List String := Id.run do
     "env A=b gh pr list",
     "env 'A=b' gh pr list",
     "sudo -u root echo a=b",
-    "timeout 5 echo a=b"
+    "timeout 5 echo a=b",
+    "xargs --replace env {} -c 'g$(:)h pr merge 1'",
+    "xargs -I X xargs -I Y X -c 'g$(:)h pr merge 1'",
+    "xargs -I X xargs -a /dev/null -I Y X -c 'g$(:)h pr merge 1'",
+    "xargs -I X env xargs -I Y X -c 'g$(:)h pr merge 1'",
+    "xargs -I X xargs --replace=Y X -c 'g$(:)h pr merge 1'",
+    "xargs -I X xargs -IY X -c 'g$(:)h pr merge 1'",
+    "xargs -I R env R=x echo",
+    "xargs -I R sudo R=x echo",
+    "xargs -I A=B env A=B echo",
+    "env -u ? 'g$(:)h pr merge 1'",
+    "echo $(for ((x;0;0)); do :; done)",
+    "case x in x) for ((x;0;0)); do :; done;; esac",
+    "xargs -I X xargs -n 1 echo X",
+    "xargs -I {} find {} -name x",
+    "xargs -I R env FOO=R echo"
   ]
   for c in bgCmds do
     out := out.push (oLine (bytesOf c))

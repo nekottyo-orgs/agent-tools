@@ -343,7 +343,19 @@ for c in \
   'env FOO\=bar sh -c '\''g$()h pr merge 1'\''' \
   'env 1=2 sh -c '\''g$()h pr merge 1'\''' \
   'env -- '\''A=b'\'' sh -c '\''g$()h pr merge 1'\''' \
-  'env '\''A=b'\'' g$()h pr merge 1'
+  'env '\''A=b'\'' g$()h pr merge 1' \
+  'xargs --replace env {} -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I X xargs -I Y X -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I X xargs -a /dev/null -I Y X -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I X env xargs -I Y X -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I X xargs --replace=Y X -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I X xargs -IY X -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I R env R=x echo' \
+  'xargs -I R sudo R=x echo' \
+  'xargs -I A=B env A=B echo' \
+  'env -u ? '\''g$(:)h pr merge 1'\''' \
+  'echo $(for ((x;0;0)); do :; done)' \
+  'case x in x) for ((x;0;0)); do :; done;; esac'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -415,6 +427,9 @@ for c in \
   'xargs -I {} echo {}' \
   'xargs -I % sudo cp % x' \
   'xargs -I R env FOO=R echo R' \
+  'xargs -I X xargs -n 1 echo X' \
+  'xargs -I {} find {} -name x' \
+  'xargs -I R env FOO=R echo' \
   'env -u FOO echo hi' \
   'env -u A=b echo ok' \
   'sudo -u user ls' \
