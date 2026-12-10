@@ -350,6 +350,8 @@ for c in \
   'xargs -I X env xargs -I Y X -c '\''g$(:)h pr merge 1'\''' \
   'xargs -I X xargs --replace=Y X -c '\''g$(:)h pr merge 1'\''' \
   'xargs -I X xargs -IY X -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I X xargs -J Y X -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I X xargs --replace X -c '\''g$(:)h pr merge 1'\''' \
   'xargs -I R env R=x echo' \
   'xargs -I R sudo R=x echo' \
   'xargs -I A=B env A=B echo' \
@@ -446,6 +448,15 @@ do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"
   assert_eq "" "$(ran)" "4c. [$label] は子を起動しない"
+done
+# 4d. 既知の穴 (追跡しない範囲、ADR 0001 の find 節): 子を起動しないことを現状固定する。
+#     塞いだら 4b の全員起動の表へ移す。対照の find は日常コマンドなので透明のまま
+for c in \
+  'xargs -I X find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs -I {} find {} -name x'
+do
+  reset; run "$c" >/dev/null
+  assert_eq "" "$(ran)" "4d. [既知の穴 / 対照] [$c] は子を起動しない"
 done
 reset; run $'git commit -m "$(cat <<\'EOF\'\nfix: don\'t break\nEOF\n)"' >/dev/null
 assert_eq "a b c" "$(ran)" "4c. heredoc 付き git commit は git のみ起動"

@@ -3563,6 +3563,9 @@ mod tests {
             "xargs -I X env xargs -I Y X -c 'g$(:)h pr merge 1'",
             "xargs -I X xargs --replace=Y X -c 'g$(:)h pr merge 1'",
             "xargs -I X xargs -IY X -c 'g$(:)h pr merge 1'",
+            // sets_repl の -J と = なしの --replace は、-I / --replace= / -IY とは別の分岐なので単独で踏む
+            "xargs -I X xargs -J Y X -c 'g$(:)h pr merge 1'",
+            "xargs -I X xargs --replace X -c 'g$(:)h pr merge 1'",
             "xargs -I R env R=x echo",
             "xargs -I R sudo R=x echo",
             "xargs -I A=B env A=B echo",
@@ -3577,6 +3580,26 @@ mod tests {
                 "expected all entries for opaque command: {cmd:?}"
             );
         }
+    }
+
+    // 既知の穴 (追跡しない範囲、ADR 0001 の find 節)。bypass_cases は「全員起動」を期待する表で、
+    // こちらは「いま子を 1 本も起動しない」ことを現状固定する表。穴を塞いだらこの表のケースを
+    // bypass_cases へ移す。Lean の vectors.txt は期待値をモデル自身が出す表なので、穴のケースも
+    // 同じ表に載せて Rust との byte 一致で固定している (lean/Vectors.lean の bgCmds)
+    #[test]
+    fn select_known_holes_stay_transparent() {
+        let known_holes = [
+            // 置換文字列が find の式の位置に来て -exec に化ける。X を引数位置の語として読むので追えない
+            "xargs -I X find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;",
+        ];
+        for cmd in known_holes {
+            assert!(
+                selected_names(cmd).is_empty(),
+                "既知の穴が塞がった? bypass_cases へ移すこと: {cmd:?}"
+            );
+        }
+        // 対照: 日常の find は透明のまま (穴を塞ぐ代償で全員起動にしない)
+        assert!(selected_names("xargs -I {} find {} -name x").is_empty());
     }
 
     #[test]

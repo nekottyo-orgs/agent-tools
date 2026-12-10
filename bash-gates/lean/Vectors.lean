@@ -454,6 +454,8 @@ def vectors : List String := Id.run do
     "xargs -I X env xargs -I Y X -c 'g$(:)h pr merge 1'",
     "xargs -I X xargs --replace=Y X -c 'g$(:)h pr merge 1'",
     "xargs -I X xargs -IY X -c 'g$(:)h pr merge 1'",
+    "xargs -I X xargs -J Y X -c 'g$(:)h pr merge 1'",
+    "xargs -I X xargs --replace X -c 'g$(:)h pr merge 1'",
     "xargs -I R env R=x echo",
     "xargs -I R sudo R=x echo",
     "xargs -I A=B env A=B echo",
@@ -462,7 +464,10 @@ def vectors : List String := Id.run do
     "case x in x) for ((x;0;0)); do :; done;; esac",
     "xargs -I X xargs -n 1 echo X",
     "xargs -I {} find {} -name x",
-    "xargs -I R env FOO=R echo"
+    "xargs -I R env FOO=R echo",
+    -- 既知の穴 (ADR 0001 の find 節。Rust の select_known_holes_stay_transparent と対)。期待値はモデルが出すので、
+    -- 全員起動でない (子 0 本の) 現状もこの表で Rust と byte 一致を検査する。塞いだらモデルと表を作り直す
+    "xargs -I X find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;"
   ]
   for c in bgCmds do
     out := out.push (oLine (bytesOf c))
