@@ -763,6 +763,14 @@ impl Frame {
                 return false;
             }
             if self.is_assign_rhs {
+                // 代入語の `=` より前に置換文字列が入ると、入力次第で名前部分が別の語 (オプションやコマンド名) に変わる (`xargs -I R env R=x echo`)。`=` をまたぐ置換文字列も含め、`=` の位置までに始まる出現を見る。値側 (`FOO=R`) は語の構造を変えないので透明のまま
+                if !self.repl.is_empty() {
+                    let eq = self.word.iter().position(|&b| b == b'=').unwrap_or(self.word.len());
+                    let head = &self.word[..(eq + self.repl.len()).min(self.word.len())];
+                    if head.windows(self.repl.len()).any(|w| w == self.repl) {
+                        return true;
+                    }
+                }
                 self.clear_word();
                 return false;
             }

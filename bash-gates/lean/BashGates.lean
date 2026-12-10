@@ -375,7 +375,11 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
       else
         (false, { f.clearWord with cmdPos := true, expectFuncName := false }, stack)
     else if f.isAssignRhs then
-      (false, f.clearWord, stack)
+      -- Rust の同じ箇所。`=` の位置までに始まる置換文字列の出現だけを見る (値側は透明)
+      if !f.repl.isEmpty && containsB (f.word.take (f.word.findIdx (· == 61) + f.repl.length)) f.repl then
+        (true, f, stack)
+      else
+        (false, f.clearWord, stack)
     else if f.wordHasGlob then
       (true, f, stack)
     else if f.wordHasBracket && f.word != asciiBytes "[" && f.word != asciiBytes "[[" then
