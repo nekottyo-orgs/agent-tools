@@ -1665,6 +1665,15 @@ fn is_opaque(bs: &[u8]) -> bool {
                         i += 1;
                     }
                     [b'(', b'(', ..] => {
+                        // 算術の `((` が語に直結する (`if((x))`・`time((x))`・`for((x;0;0))`) か、`for` の後ろ (cmd_pos が落ちている) に来る形は、
+                        // x の算術評価で `a[$(…)]` が走るのに語境界を追えないので opaque にする。通常の `((` は cmd_pos かつ語の外
+                        if (cur.in_word && cur.cmd_pos && !cur.is_assign_rhs)
+                            || (!cur.in_word
+                                && !cur.cmd_pos
+                                && matches!(cur.delim, Delim::Top | Delim::CmdSub | Delim::CaseBody))
+                        {
+                            return true;
+                        }
                         if !cur.in_word && cur.cmd_pos {
                             stack.push(cur);
                             cur = Frame::fresh(Delim::Arith);
@@ -3510,6 +3519,15 @@ mod tests {
             "env -u A=$(echo A sh -c) 'g$(:)h pr merge 1'",
             "env -u * 'g$(:)h pr merge 1'",
             "env -u [a] 'g$(:)h pr merge 1'",
+            "x='a[$(g$(:)h pr merge 1)]'; for ((x;0;0)); do :; done",
+            "x='a[$(g$(:)h pr merge 1)]'; for((x;0;0)); do :; done",
+            "x='a[$(g$(:)h pr merge 1)]'; for  \t((x;0;0)); do :; done",
+            "x='a[$(g$(:)h pr merge 1)]'; for \\\n((x;0;0)); do :; done",
+            "x='a[$(g$(:)h pr merge 1)]'; if((x)); then :; fi",
+            "x='a[$(g$(:)h pr merge 1)]'; while((x)); do break; done",
+            "x='a[$(g$(:)h pr merge 1)]'; time((x))",
+            "x='a[$(g$(:)h pr merge 1)]'; time -p((x))",
+            "x='a[$(g$(:)h pr merge 1)]'; time for((x;0;0)); do :; done",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -3581,6 +3599,14 @@ mod tests {
         assert!(selected_names("echo 1 | xargs --replace=R echo ok").is_empty());
         assert!(selected_names("echo 1 | xargs -E END echo ok").is_empty());
         assert!(selected_names("echo 1 | xargs -I R echo R").is_empty());
+        // 語に直結する `((` と for の後ろの `((` (算術 for など) は opaque、普通の for / if / while / 算術コマンドは透明のまま
+        assert!(selected_names("for f in a b; do echo $f; done").is_empty());
+        assert_eq!(selected_names("for i in 1 2; do git status; done"), vec!["git-gate.sh"]);
+        assert!(selected_names("if ((1)); then echo ok; fi").is_empty());
+        assert_eq!(selected_names("if [ -f x ]; then git status; fi"), vec!["git-gate.sh"]);
+        assert!(selected_names("time ((1)) && echo ok").is_empty());
+        assert!(selected_names("f() ((1)); f").is_empty());
+        assert!(selected_names("while read l; do echo $l; done < in").is_empty());
         // wrapper のオプション引数が展開で argv の数を変えうる形は fail-closed、普通の引数は透明のまま
         assert!(selected_names("env -u FOO echo hi").is_empty());
         assert!(selected_names("env -u A=b echo ok").is_empty());

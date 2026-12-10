@@ -862,7 +862,9 @@ private def stepNone (cur : Frame) (stack : List Frame) : Bytes → StepRes
     let (op, cur', stack') := finishRedirect cur stack
     if op then .inl true else .inr ({ cur' with skipRedirWord := true }, stack', rest)
   | 40 :: 40 :: rest =>
-    if !cur.inWord && cur.cmdPos then
+    if (cur.inWord && cur.cmdPos && !cur.isAssignRhs) ||
+        (!cur.inWord && !cur.cmdPos && (cur.delim == .top || cur.delim == .cmdSub || cur.delim == .caseBody)) then .inl true
+    else if !cur.inWord && cur.cmdPos then
       .inr (Frame.fresh .arith, cur :: stack, rest)
     else
       stepOpenParen cur stack (40 :: rest)

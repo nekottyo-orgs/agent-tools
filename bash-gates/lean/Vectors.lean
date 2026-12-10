@@ -419,7 +419,23 @@ def vectors : List String := Id.run do
     "env -u A=b echo ok",
     "sudo -u user ls",
     "timeout -k 5 10 echo hi",
-    "env -u FOO gh pr list"
+    "env -u FOO gh pr list",
+    "x='a[$(g$(:)h pr merge 1)]'; for ((x;0;0)); do :; done",
+    "x='a[$(g$(:)h pr merge 1)]'; for((x;0;0)); do :; done",
+    "x='a[$(g$(:)h pr merge 1)]'; for  \t((x;0;0)); do :; done",
+    "x='a[$(g$(:)h pr merge 1)]'; for \\\n((x;0;0)); do :; done",
+    "x='a[$(g$(:)h pr merge 1)]'; if((x)); then :; fi",
+    "x='a[$(g$(:)h pr merge 1)]'; while((x)); do break; done",
+    "x='a[$(g$(:)h pr merge 1)]'; time((x))",
+    "x='a[$(g$(:)h pr merge 1)]'; time -p((x))",
+    "x='a[$(g$(:)h pr merge 1)]'; time for((x;0;0)); do :; done",
+    "for f in a b; do echo $f; done",
+    "for i in 1 2; do git status; done",
+    "if ((1)); then echo ok; fi",
+    "if [ -f x ]; then git status; fi",
+    "time ((1)) && echo ok",
+    "f() ((1)); f",
+    "while read l; do echo $l; done < in"
   ]
   for c in bgCmds do
     out := out.push (oLine (bytesOf c))

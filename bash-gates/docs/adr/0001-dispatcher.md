@@ -28,6 +28,7 @@ Bash の PreToolUse gate 群を 1 つのプロセス `bash-gates` で受ける�
 - wrapper の引数と算術の `((` で opaque にする形 (fail-closed):
   - xargs の置換文字列 (`-I R`・`-IR`・`-J R`・`--replace[=R]`) を含む語がコマンド位置 (wrapper の連鎖や `find -exec` の直後) に来る形 (`xargs -I CMD env CMD -c ...`) は opaque (入力次第でコマンド名・オプションが入れ替わる)。置換文字列を引数位置に使うだけの `xargs -I % echo %`・`xargs -I {} echo {}` は透明。find の引数位置など、コマンド位置以外に置換文字列が来て `-exec` 等へ置換される形 (`xargs -I X find . -maxdepth 0 X sh ...`) は追跡しない (日常の `xargs -I {} find {} -name ...` を全員起動にしないため、`f=-exec; find . $f` と同類の既知の境界)
   - wrapper のオプション引数 (`env -u X`・`sudo -u U`・`xargs -n N` 等で値として読み捨てる語) が展開で argv の数を変えうる形は opaque (`env -u {FOO,sh,-c} ...` は `-u FOO sh -c`)。引用符の内外は区別せず、`*`・`?`・`[`、または `{` と `,` / `..` を含む語、および `env -u A=$(...)` のような代入に見える語内の展開が対象。`{}` 単体と通常の引数 (`env -u FOO echo hi`) は透明
+  - 算術の `((` が語に直結する形 (`if((x))`・`while((x))`・`time((x))`・`for((x;0;0))`) と、`for` の後ろ (cmd_pos が落ちる) に来る `for ((x;0;0))` は opaque にする (`x='a[$(...)]'` の算術評価でコマンド置換が走る)。空白を挟んだ `if ((1))`・`time ((1))`・`f() ((1))` は従来どおり算術として追う (識別子を含めば opaque)
 - 設計境界 (追跡しない範囲):
   - コマンド位置の wrapper として読むのは `command`・`builtin`・`nohup`・`setsid`・`time`・`env`・`nice`・`stdbuf`・`sudo`・`doas`・`timeout`・`xargs` だけ。未列挙の wrapper (`ionice`・`chroot`・`watch`・`ssh` 等)・インタプリタ (`python3 -c`・`perl -e` 等)・それらの `-c` 文字列の引数位置は追跡せず、透明扱いになる。`sh -c` / `bash -c` はシェル自体が不透明コマンドなので全員起動になる
   - 算術評価は `$((...))`・`((...))`・`[[ -eq ]]` 等の入口だけを opaque にする。`$[x]`・`declare -i`・`[ -v ]`・`printf -v`・`read` が変数の中身を算術として評価する入口は未対応で、透明扱いになる

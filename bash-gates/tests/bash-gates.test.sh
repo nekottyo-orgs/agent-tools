@@ -327,7 +327,16 @@ for c in \
   'env -u {a..b} '\''g$(:)h pr merge 1'\''' \
   'env -u A=$(echo A sh -c) '\''g$(:)h pr merge 1'\''' \
   'env -u * '\''g$(:)h pr merge 1'\''' \
-  'env -u [a] '\''g$(:)h pr merge 1'\'''
+  'env -u [a] '\''g$(:)h pr merge 1'\''' \
+  'x='\''a[$(g$(:)h pr merge 1)]'\''; for ((x;0;0)); do :; done' \
+  'x='\''a[$(g$(:)h pr merge 1)]'\''; for((x;0;0)); do :; done' \
+  $'x=\'a[$(g$(:)h pr merge 1)]\'; for  \t((x;0;0)); do :; done' \
+  $'x=\'a[$(g$(:)h pr merge 1)]\'; for \\\n((x;0;0)); do :; done' \
+  'x='\''a[$(g$(:)h pr merge 1)]'\''; if((x)); then :; fi' \
+  'x='\''a[$(g$(:)h pr merge 1)]'\''; while((x)); do break; done' \
+  'x='\''a[$(g$(:)h pr merge 1)]'\''; time((x))' \
+  'x='\''a[$(g$(:)h pr merge 1)]'\''; time -p((x))' \
+  'x='\''a[$(g$(:)h pr merge 1)]'\''; time for((x;0;0)); do :; done'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -402,7 +411,12 @@ for c in \
   'env -u FOO echo hi' \
   'env -u A=b echo ok' \
   'sudo -u user ls' \
-  'timeout -k 5 10 echo hi'
+  'timeout -k 5 10 echo hi' \
+  'for f in a b; do echo $f; done' \
+  'if ((1)); then echo ok; fi' \
+  'time ((1)) && echo ok' \
+  'f() ((1)); f' \
+  'while read l; do echo $l; done < in'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"
