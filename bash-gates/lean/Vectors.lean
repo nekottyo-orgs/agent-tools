@@ -390,7 +390,14 @@ def vectors : List String := Id.run do
     "find . -maxdepth 0 -exec echo -I{} \\;",
     ">out\\\n.txt printf ok",
     ">\"out\\\n.txt\" printf ok",
-    "2>/dev/n\\\null printf ok"
+    "2>/dev/n\\\null printf ok",
+    "a[0]=1 printf ok",
+    "a[10]+=1 printf ok",
+    "a[x]=1 printf ok",
+    "a[]=1 printf ok",
+    "]=]=]=]= printf ok",
+    "find ]=]=]=]= -type f",
+    "find a-=x=x=x -type f"
   ]
   for c in bgCmds do
     out := out.push (oLine (bytesOf c))

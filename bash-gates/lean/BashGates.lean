@@ -86,6 +86,8 @@ private def isIoNumber (bs : Bytes) : Bool :=
     let sig := bs.dropWhile (· == 48)
     sig.length < 10 || (sig.length == 10 && sig.foldl (fun acc b => acc * 10 + (b.toNat - 48)) 0 ≤ 2147483647)
 
+-- Rust の is_valid_assign_lhs は、`=` ごとの全走査 (O(n^2)) を避けるため末尾から辿るが、結果はこの定義 (先頭の `[` で割る) と同じ
+-- (main.rs の lhs_matches_reference_impl が短い列を網羅して確かめる)
 private def isValidAssignLhs (bs : Bytes) : Bool :=
   let core := if bs.getLast? == some 43 then bs.dropLast else bs
   if core.getLast? == some 93 then

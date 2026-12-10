@@ -202,8 +202,9 @@ fn is_ident_char_b(b: u8) -> bool {
 }
 
 fn is_valid_ident(bs: &[u8]) -> bool {
+    // 末尾から確かめる。`=` のたびに呼ばれるので、先頭から走ると不正な語で全長を何度も読む
     matches!(bs.first(), Some(&c) if is_ident_start_b(c))
-        && bs[1..].iter().all(|&c| is_ident_char_b(c))
+        && bs[1..].iter().rev().all(|&c| is_ident_char_b(c))
 }
 
 fn is_digits_only(bs: &[u8]) -> bool {
@@ -221,16 +222,21 @@ fn is_io_number(bs: &[u8]) -> bool {
     sig.len() < 10 || (sig.len() == 10 && sig <= b"2147483647".as_slice())
 }
 
+// 語の途中の `=` ごとに呼ばれる。`[` を先頭から探すと、`]=` の繰り返しで全長を何度も読む (O(n^2)) ので、
+// 末尾の数字列 → `[` → 識別子の順に末尾から辿り、前の `=` を越えない。結果は先頭の `[` で割る素直な実装と同じ (lhs_matches_reference_impl が確かめる)
 fn is_valid_assign_lhs(bs: &[u8]) -> bool {
     let core = bs.strip_suffix(b"+").unwrap_or(bs);
-    if let Some(inner) = core.strip_suffix(b"]") {
-        let Some(pos) = inner.iter().position(|&b| b == b'[') else {
-            return false;
-        };
-        is_valid_ident(&inner[..pos]) && is_digits_only(&inner[pos + 1..])
-    } else {
-        is_valid_ident(core)
-    }
+    let ident = match core.strip_suffix(b"]") {
+        Some(inner) => {
+            let digits = inner.iter().rev().take_while(|b| b.is_ascii_digit()).count();
+            match inner[..inner.len() - digits].split_last() {
+                Some((b'[', ident)) if digits > 0 => ident,
+                _ => return false,
+            }
+        }
+        None => core,
+    };
+    is_valid_ident(ident)
 }
 
 fn is_dollar_var_char(b: u8) -> bool {
@@ -3587,6 +3593,60 @@ mod tests {
         assert!(selected_names(">out\\\n.txt printf ok").is_empty());
         assert!(selected_names(">\"out\\\n.txt\" printf ok").is_empty());
         assert!(selected_names("2>/dev/n\\\null printf ok").is_empty());
+    }
+
+    // 素直な実装 (先頭の `[` で割る)。is_valid_assign_lhs を末尾走査にしても結果が変わらないことの基準
+    fn assign_lhs_ref(bs: &[u8]) -> bool {
+        let core = bs.strip_suffix(b"+").unwrap_or(bs);
+        if let Some(inner) = core.strip_suffix(b"]") {
+            let Some(pos) = inner.iter().position(|&b| b == b'[') else {
+                return false;
+            };
+            let id = &inner[..pos];
+            matches!(id.first(), Some(&c) if is_ident_start_b(c))
+                && id[1..].iter().all(|&c| is_ident_char_b(c))
+                && is_digits_only(&inner[pos + 1..])
+        } else {
+            matches!(core.first(), Some(&c) if is_ident_start_b(c))
+                && core[1..].iter().all(|&c| is_ident_char_b(c))
+        }
+    }
+
+    #[test]
+    fn lhs_matches_reference_impl() {
+        let alphabet = b"a0[]+=-";
+        let mut buf: Vec<u8> = Vec::new();
+        fn walk(buf: &mut Vec<u8>, alphabet: &[u8], depth: usize) {
+            assert_eq!(is_valid_assign_lhs(buf), assign_lhs_ref(buf), "{buf:?}");
+            if depth == 0 {
+                return;
+            }
+            for &b in alphabet {
+                buf.push(b);
+                walk(buf, alphabet, depth - 1);
+                buf.pop();
+            }
+        }
+        walk(&mut buf, alphabet, 7);
+        assert!(is_valid_assign_lhs(b"a[0]"));
+        assert!(is_valid_assign_lhs(b"a[10]+"));
+        assert!(!is_valid_assign_lhs(b"a[x]"));
+        assert!(!is_valid_assign_lhs(b"a[]"));
+    }
+
+    // 添字が数字でない / 前に `=` がある語の `=` 連打で、語が伸びるほど遅くならない。
+    // 旧実装は 256KiB で数秒かかった。上限は CI の揺れより十分大きく、O(n^2) だけを弾く値にしてある
+    #[test]
+    fn repeated_equals_in_invalid_assign_word_is_linear() {
+        for cmd in [
+            format!("find {}", "]=".repeat(131072)),
+            "]=".repeat(131072),
+            format!("find {}-{}", "a".repeat(131072), "=x".repeat(65536)),
+        ] {
+            let t = std::time::Instant::now();
+            let _ = is_opaque(cmd.as_bytes());
+            assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+        }
     }
 
     #[test]
