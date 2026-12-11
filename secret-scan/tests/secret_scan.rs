@@ -559,6 +559,7 @@ mod credential_generic {
         let mid_ex = cat(&["9xK2", "example", "8mP4qR6"]);
         let long_your = format!("your_{}", gen(ALNUM, 35, 105));
         let short_your = format!("your_{}", gen(ALNUM, 34, 105));
+        let rhs_secret = cat(&["Qm7Xw2Kp9", "Ls4Vd8Nh3Jt"]);
         vec![
             // (?i) のスコープ事故で検出が silent に死ぬのを検知する回帰。必ず陽性ケースを置く
             c("汎用代入層の陽性", format!(r#"password: "{v}""#), "generic"),
@@ -701,6 +702,19 @@ mod credential_generic {
             c("SS-5: 型注釈の PascalCase 型名は撃たない", "token: OptionalSecurityToken = None", "none"),
             c("SS-5: 型注釈の union 型名は撃たない", "token: OptionalSecurityToken | None = None", "none"),
             c("SS-5 対照: 型注釈の外の PascalCase 値は撃つ", cat(&["token = Optional", "SecurityToken"]), "generic"),
+            // fix round 6 MUST-1: 型注釈でも代入先が秘密らしいリテラルなら撃つ (SS-5 の fail-open 防止)
+            c("MUST-1: 型注釈 + クォート付き秘密リテラル代入は撃つ", format!(r#"token: OptionalSecurityToken = "{rhs_secret}""#), "generic"),
+            c("MUST-1: 型注釈 union + クォート付き秘密リテラル代入は撃つ", format!(r#"token: OptionalSecurityToken | None = "{rhs_secret}""#), "generic"),
+            c("MUST-1: const 型注釈 + クォート付き秘密リテラル代入は撃つ", format!(r#"const token: OptionalSecurityToken = "{rhs_secret}";"#), "generic"),
+            c("MUST-1 変形: シングルクォートの秘密リテラル代入は撃つ", format!("token: OptionalSecurityToken = '{rhs_secret}'"), "generic"),
+            c("MUST-1 変形: クォートなしの秘密らしい代入は撃つ", format!("token: OptionalSecurityToken = {rhs_secret}"), "generic"),
+            c("MUST-1 変形: 空白なしの型注釈 + クォート付き秘密リテラル代入は撃つ", format!(r#"token: OptionalSecurityToken="{rhs_secret}""#), "generic"),
+            c("SS-5 維持: Swift 形式の nil 代入は撃たない", "let token: OptionalSecurityToken = nil", "none"),
+            c("SS-5 維持: 識別子だけの代入は撃たない", "token: OptionalSecurityToken = SomeLongTypeName", "none"),
+            c("SS-5 維持: 短いクォート文字列の代入は撃たない", r#"token: OptionalSecurityToken = "hello""#, "none"),
+            c("SS-5 維持: 関数呼び出しの代入は撃たない", "token: OptionalSecurityToken = get_optional_token()", "none"),
+            c("NIT-1: 空白なしの型注釈 + None 代入は撃たない", "token: OptionalSecurityToken=None", "none"),
+            c("NIT-1: 空白なしの union 型注釈 + None 代入は撃たない", "token: OptionalSecurityToken|None = None", "none"),
             // SS-6: jdbc の免除が同じ行の generic 秘密まで巻き込んで消さない
             c("SS-6: jdbc 免除時も隣接する generic 秘密を残す", cat(&["url=jdbc:postgresql://host/db?secret=Ab3Cd4", "Ef5Gh6Ij7K&password=Zx9Qw8", "Er7Ty6Ui5"]), "generic").at("example/docs", "jdbc/a.md"),
             c("FP 抑止: self 属性参照は撃たない", "secret_key = self.config.signing_key", "none"),

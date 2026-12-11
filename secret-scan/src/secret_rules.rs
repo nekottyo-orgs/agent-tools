@@ -608,21 +608,197 @@ fn is_pascal_word_ident(s: &str) -> bool {
     words >= 2
 }
 
-// Python / TypeScript 等の型注釈 (`key: TypeName = ...` / `key: TypeName | ...`) の型名か
-fn is_type_annotation_ctx(value: &str, key_val_sep: &str, after_val: &str) -> bool {
+// PascalCase の単語 1 個以上 (`None` / `SomeLongTypeName` 等) か
+fn is_pascal_word(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut words = 0usize;
+    while i < b.len() {
+        if !b[i].is_ascii_uppercase() {
+            return false;
+        }
+        i += 1;
+        let start = i;
+        while i < b.len() && b[i].is_ascii_lowercase() {
+            i += 1;
+        }
+        if i - start < 2 {
+            return false;
+        }
+        words += 1;
+    }
+    words > 0
+}
+
+// 大文字の語 + 末尾の数字最大 2 桁か (`TOKEN` / `VALUE12` 等)
+fn is_upper_word_seg(s: &str) -> bool {
+    let mut letters = 0usize;
+    let mut digits = 0usize;
+    let mut seen_digit = false;
+    for b in s.bytes() {
+        if b.is_ascii_uppercase() && !seen_digit {
+            letters += 1;
+        } else if b.is_ascii_digit() {
+            seen_digit = true;
+            digits += 1;
+        } else {
+            return false;
+        }
+    }
+    letters > 0 && digits <= 2
+}
+
+fn is_wordy_ident_segment(s: &str) -> bool {
+    !s.is_empty() && (is_lower_word_seg(s) || is_camel_word_seg(s) || is_upper_word_seg(s) || is_pascal_word(s))
+}
+
+// 識別子らしい語の並びか (snake_case / ドット区切り属性参照。`None`, `nil` 等の既定値を含む)
+fn is_wordy_ident(s: &str) -> bool {
+    if matches!(s, "None" | "nil" | "null" | "undefined" | "true" | "false" | "True" | "False") {
+        return true;
+    }
+    let s = strip_edge_underscores(s);
+    !s.is_empty() && (s.split('.').all(is_wordy_ident_segment) || s.split('_').all(is_wordy_ident_segment))
+}
+
+// generic ルールが値として許す文字 (`[A-Za-z0-9+/=_.\-!@#$%^&*~?\\]` 相当) か
+fn is_generic_value_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(b, b'/' | b'+' | b'=' | b'_' | b'.' | b'-' | b'!' | b'@' | b'#' | b'$' | b'%' | b'^' | b'&' | b'*' | b'~' | b'?' | b'\\')
+}
+
+// 値を generic として検出する基準 (最小長 16 + 文字クラス + weak 除外 + エントロピー) を満たすか
+fn meets_generic_value_criteria(value: &str, threshold: f64) -> bool {
+    value.chars().count() >= 16
+        && value.bytes().all(is_generic_value_byte)
+        && !is_weak_value(value)
+        && shannon_entropy(value) >= threshold
+}
+
+// 代入先 (RHS) に generic 基準を満たす秘密らしいリテラルがあるか。型注釈の抑止は
+// この判定で裏返し、クォートなしの秘密らしいトークンも漏らさない
+fn rhs_has_secret_like_literal(rhs: &str, threshold: f64) -> bool {
+    let b = rhs.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    while i < b.len() {
+        match b[i] {
+            b'"' | b'\'' | b'`' => {
+                let q = b[i];
+                let start = i + 1;
+                let mut j = start;
+                while j < b.len() && b[j] != q {
+                    if b[j] == b'\\' && q != b'`' {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+                if j >= b.len() {
+                    // 閉じクォートなし (コメント中のアポストロフィ等) は読み飛ばして走査を続ける
+                    i = start;
+                } else {
+                    if meets_generic_value_criteria(&rhs[start..j], threshold) {
+                        return true;
+                    }
+                    i = j + 1;
+                }
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth < 0 {
+                    break;
+                }
+                i += 1;
+            }
+            b',' | b';' if depth == 0 => break,
+            _ => i += 1,
+        }
+    }
+    let trimmed = rhs.trim_start();
+    let cand_len = trimmed.bytes().take_while(|c| is_generic_value_byte(*c)).count();
+    if cand_len == 0 {
+        return false;
+    }
+    let cand = trimmed[..cand_len].trim_end_matches('.');
+    meets_generic_value_criteria(cand, threshold) && !is_wordy_ident(cand)
+}
+
+// union 型の後尾 (`| None = ...`) から代入の RHS を取る。注釈の範囲を出る区切り
+// (`,` / `;` / `:` / 対応する閉じ括弧) が代入より前に来たら代入なしとして None を返す
+fn union_assignment_rhs(tail: &str) -> Option<&str> {
+    let mut depth = 0i32;
+    for (i, &c) in tail.as_bytes().iter().enumerate() {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            b',' | b';' | b':' if depth == 0 => return None,
+            b'=' if depth == 0 => {
+                if tail.as_bytes().get(i + 1) == Some(&b'=') {
+                    return None;
+                }
+                return Some(&tail[i + 1..]);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+// Python / TypeScript 等の型注釈 (`key: TypeName = ...` / `key: TypeName | ...`) の型名か。
+// 代入先が秘密らしいリテラルの場合は型名を抑止しない (SS-5 の fail-open 防止)
+fn is_type_annotation_ctx(value: &str, key_val_sep: &str, after_val: &str, threshold: f64) -> bool {
     if !key_val_sep.contains(':') || key_val_sep.contains('=') {
         return false;
     }
-    if !after_val.starts_with([' ', '\t']) {
+    // 空白なしの `TypeName=None` はクォートなし値の取り込みで `=RHS` まで値側に入るため最初の `=` で分ける
+    let (type_name, embedded_rhs) = match value.split_once('=') {
+        Some((t, r)) => (t, Some(r)),
+        None => (value, None),
+    };
+    if !(is_pascal_word_ident(type_name)
+        && type_name.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase())
+        && type_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && type_name.bytes().filter(|b| b.is_ascii_lowercase()).count() >= 2)
+    {
         return false;
+    }
+    if let Some(rhs) = embedded_rhs {
+        if rhs_has_secret_like_literal(rhs, threshold) {
+            return false;
+        }
+        if after_val.trim_start().is_empty() {
+            return true;
+        }
+        // 値に取り込まれなかった後尾 (空白込みの `= None` 等) は通常の代入として続けて判定する。
+        // `=` が型名側で消費済みの場合は後尾がクォートそのものから始まる (`TypeName="..."`)
+        if after_val.trim_start().starts_with(['"', '\'', '`']) {
+            return !rhs_has_secret_like_literal(after_val.trim_start(), threshold);
+        }
+        if !after_val.trim_start().starts_with('|') && !after_val.trim_start().starts_with('=') {
+            return true;
+        }
     }
     let after_trimmed = after_val.trim_start();
-    if !(after_trimmed.starts_with('=') && !after_trimmed.starts_with("==")) && !after_trimmed.starts_with('|') {
-        return false;
+    if after_trimmed.starts_with('=') && !after_trimmed.starts_with("==") {
+        return !rhs_has_secret_like_literal(&after_trimmed[1..], threshold);
     }
-    value.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase())
-        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && value.bytes().filter(|b| b.is_ascii_lowercase()).count() >= 2
+    if after_trimmed.starts_with('|') {
+        return match union_assignment_rhs(after_trimmed) {
+            Some(rhs) => !rhs_has_secret_like_literal(rhs, threshold),
+            None => !rhs_has_secret_like_literal(after_trimmed, threshold),
+        };
+    }
+    // 値に `=RHS` を取り込んで安全だった場合のみここに来る (embedded_rhs なしでは従来どおり抑止しない)
+    embedded_rhs.is_some()
 }
 
 fn is_non_secret_generic_value(
@@ -631,6 +807,7 @@ fn is_non_secret_generic_value(
     is_unquoted: bool,
     key_val_sep: &str,
     after_val: &str,
+    threshold: f64,
 ) -> bool {
     // パス形はリソース参照キー (secret_id 等) または標準 OS ファイルパス (/etc/.../*.key 等) のみ除外し、
     // password = "word/word/word/word" のようなスラッシュ区切りパスワードは除外しない
@@ -640,9 +817,10 @@ fn is_non_secret_generic_value(
     if !is_unquoted {
         return false;
     }
-    // 型注釈 (`token: OptionalSecurityToken = None`) の型名。注釈の外にある PascalCase の値は
-    // 識別子とは限らないため除外しない (検知漏れを作らない)。
-    if is_pascal_word_ident(value) && is_type_annotation_ctx(value, key_val_sep, after_val) {
+    // 型注釈 (`token: OptionalSecurityToken = None`) の型名。代入先が秘密らしいリテラルの
+    // 場合は抑止せず、注釈の外にある PascalCase の値も識別子とは限らないため除外しない
+    // (検知漏れを作らない)。
+    if is_type_annotation_ctx(value, key_val_sep, after_val, threshold) {
         return true;
     }
     // 非クォートのドット区切り属性参照 (例: process.env.OPENAI_API_KEY, config.database.admin_pw)
@@ -685,7 +863,7 @@ fn generic_check(threshold: f64) -> Check {
             _ => "",
         };
         let after_val = val_m.map_or("", |vm| &line[vm.end()..]);
-        if is_non_secret_generic_value(key, value, is_unquoted, key_val_sep, after_val) {
+        if is_non_secret_generic_value(key, value, is_unquoted, key_val_sep, after_val, threshold) {
             return None;
         }
         assigned_value(value, threshold)
