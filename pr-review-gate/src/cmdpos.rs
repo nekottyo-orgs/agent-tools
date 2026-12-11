@@ -119,6 +119,18 @@ enum SliceFrame {
     ExtglobParen,
     ParamBrace,
     Case(CasePhase),
+    /// Arithmetic `$((...))` grouping frame. Only the substitution
+    /// consumer (`consume_subst_end`) pushes this; the slicer never does,
+    /// so slicer behaviour is unchanged. Words directly inside arithmetic
+    /// are not commands (a variable named `case` is not a case construct),
+    /// mirroring `ParamBrace`/`ExtglobParen` in `finish_word`.
+    ArithParen,
+    /// Quote frames for the substitution consumer's shared stack:
+    /// single-quote, double-quote and backtick regions. The slicer keeps
+    /// quotes in its separate `QuoteFrame` stack and never pushes these.
+    SingleQ,
+    DoubleQ,
+    BacktickQ,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -189,6 +201,7 @@ impl UnquotedState {
             Some(
                 SliceFrame::ParamBrace
                     | SliceFrame::ExtglobParen
+                    | SliceFrame::ArithParen
                     | SliceFrame::Case(CasePhase::Header { .. } | CasePhase::Pattern { .. })
             )
         )
@@ -295,7 +308,9 @@ impl UnquotedState {
         }
 
         match self.frame_stack.last_mut() {
-            Some(SliceFrame::ParamBrace | SliceFrame::ExtglobParen) => return,
+            Some(SliceFrame::ParamBrace | SliceFrame::ExtglobParen | SliceFrame::ArithParen) => {
+                return
+            }
             Some(SliceFrame::Case(CasePhase::Header { seen_word })) => {
                 if *seen_word && word == Some("in") {
                     *self.frame_stack.last_mut().unwrap() =
@@ -390,6 +405,21 @@ impl UnquotedState {
                             self.at_word_start = false;
                             self.at_cmd_start = false;
                         }
+                        Some(SliceFrame::ArithParen) => {
+                            // Consumer-only: a nested expansion inside
+                            // arithmetic starts a fresh command context;
+                            // any other `(` is an arithmetic grouping paren
+                            // whose words are not commands.
+                            if matches!(self.prev, Some('$' | '<' | '>')) {
+                                self.frame_stack.push(SliceFrame::WordParen);
+                                self.at_word_start = true;
+                                self.at_cmd_start = true;
+                            } else {
+                                self.frame_stack.push(SliceFrame::ArithParen);
+                                self.at_word_start = false;
+                                self.at_cmd_start = false;
+                            }
+                        }
                         _ => {
                             if matches!(self.prev, Some('$' | '<' | '>')) {
                                 self.frame_stack.push(SliceFrame::WordParen);
@@ -429,7 +459,11 @@ impl UnquotedState {
                 self.finish_word();
                 if !self.in_bt {
                     match self.frame_stack.last_mut() {
-                        Some(SliceFrame::WordParen | SliceFrame::ExtglobParen) => {
+                        Some(
+                            SliceFrame::WordParen
+                            | SliceFrame::ExtglobParen
+                            | SliceFrame::ArithParen,
+                        ) => {
                             self.frame_stack.pop();
                             self.at_word_start = false;
                             self.at_cmd_start = false;
@@ -444,7 +478,16 @@ impl UnquotedState {
                             self.at_word_start = true;
                             self.at_cmd_start = true;
                         }
-                        Some(SliceFrame::ParamBrace) => {
+                        Some(
+                            SliceFrame::ParamBrace
+                            | SliceFrame::SingleQ
+                            | SliceFrame::DoubleQ
+                            | SliceFrame::BacktickQ,
+                        ) => {
+                            // Quote frames are unreachable here in the
+                            // slicer (quotes live in QuoteFrame) and in the
+                            // consumer (quote tops dispatch separately);
+                            // a `)` there is literal text.
                             self.at_word_start = false;
                             self.at_cmd_start = false;
                         }
@@ -1152,17 +1195,6 @@ fn is_redirect_amp(prev: Option<char>, next: Option<char>) -> bool {
     matches!(prev, Some('>' | '<')) || next == Some('>')
 }
 
-/// クォート外の `;`, `&`, `|` で文字列を分割する。
-/// `2>&1` や `&>` のようなリダイレクトの `&` は区切りとして扱わない。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SubstScanFrame {
-    Paren,
-    Brace,
-    Sq,
-    Dq,
-    Bt,
-}
-
 /// End index (exclusive) of the backtick substitution starting at `start`.
 pub(crate) fn consume_backtick_end(chars: &[char], start: usize) -> usize {
     if chars.get(start) != Some(&'`') {
@@ -1181,120 +1213,166 @@ pub(crate) fn consume_backtick_end(chars: &[char], start: usize) -> usize {
     chars.len()
 }
 
-/// End index (exclusive) of the `$(...)` / `${...}` starting at `start`
-/// (which must point at `$`). Unterminated input consumes to the end.
-pub(crate) fn consume_subst_end(chars: &[char], start: usize) -> usize {
-    if chars.get(start) != Some(&'$') {
-        return start;
+/// Feed a `$(` / `${` opener (or the nested one inside double quotes)
+/// through the shared [`UnquotedState`] machine. `advance_char('$')`
+/// clears `prev` for `$$` (PID), but for opener recognition the `$`
+/// must remain the previous character, so restore it before feeding
+/// the bracket.
+fn feed_dollar_opener(state: &mut UnquotedState, opener: char) {
+    state.advance_char('$');
+    state.prev = Some('$');
+    state.advance_char(opener);
+}
+
+/// After a `$(` opener, a directly following `(` makes this arithmetic
+/// expansion `$((...))`: push the consumer-only [`SliceFrame::ArithParen`]
+/// frame instead of letting the slicer machine open a subshell whose
+/// first word (e.g. a variable named `case`) would be misread as a
+/// command. Returns the index just past the arithmetic `(`.
+fn push_arith_if_present(state: &mut UnquotedState, chars: &[char], i: usize) -> usize {
+    if chars.get(i) == Some(&'(') {
+        state.frame_stack.push(SliceFrame::ArithParen);
+        state.at_word_start = false;
+        state.at_cmd_start = false;
+        state.prev = Some('(');
+        state.bang_at_cmd_start = false;
+        i + 1
+    } else {
+        i
     }
-    let init = match chars.get(start + 1) {
-        Some('(') => SubstScanFrame::Paren,
-        Some('{') => SubstScanFrame::Brace,
-        _ => return (start + 1).min(chars.len()),
+}
+
+/// End index (exclusive) of the `$(...)` / `${...}` / `<(...)` / `>(...)`
+/// starting at `start` (which must point at `$`, `<` or `>` immediately
+/// followed by `(` or, for `$`, `{`). Unterminated input consumes to
+/// the end (fail-closed: callers then see no tokens past the opener).
+///
+/// This drives the same [`UnquotedState`] frame machine the slicer
+/// uses, with quote frames interleaved on the same stack, so boundary
+/// rules are shared rather than duplicated: a case arm's `)` inside
+/// `$(case ...)` transitions the case frame instead of popping the
+/// substitution, a `)` inside quotes/backticks is literal, and a
+/// process substitution `<(...)` / `>(...)` opens a `WordParen` frame
+/// exactly like `$(...)` (prev-character rule in `advance_char`).
+pub(crate) fn consume_subst_end(chars: &[char], start: usize) -> usize {
+    let (Some(&first), Some(&second)) = (chars.get(start), chars.get(start + 1)) else {
+        return (start + 1).min(chars.len());
     };
-    let mut stack = vec![init];
+    let is_paren_init = matches!((first, second), ('$', '(') | ('<', '(') | ('>', '('));
+    let is_brace_init = first == '$' && second == '{';
+    if !is_paren_init && !is_brace_init {
+        return (start + 1).min(chars.len());
+    }
+    let mut state = UnquotedState::new(false);
+    let mut next_bt_id: u64 = 0;
+    if first == '$' {
+        feed_dollar_opener(&mut state, second);
+    } else {
+        // `<(` / `>(`: feeding `<`/`>` then `(` opens a WordParen
+        // command context, like `$(`.
+        state.advance_char(first);
+        state.advance_char(second);
+    }
     let mut i = start + 2;
-    while i < chars.len() && !stack.is_empty() {
+    if first == '$' && second == '(' {
+        i = push_arith_if_present(&mut state, chars, i);
+    }
+    while i < chars.len() && !state.frame_stack.is_empty() {
         let c = chars[i];
-        match *stack.last().unwrap() {
-            SubstScanFrame::Sq => {
+        match state.frame_stack.last().copied() {
+            Some(SliceFrame::SingleQ) => {
                 if c == '\'' {
-                    stack.pop();
+                    state.frame_stack.pop();
+                    state.after_quote_close('\'');
                 }
                 i += 1;
             }
-            SubstScanFrame::Dq => {
+            Some(SliceFrame::DoubleQ) => {
                 if c == '\\'
                     && i + 1 < chars.len()
                     && matches!(chars[i + 1], '$' | '"' | '\\' | '`' | '\n')
                 {
                     i += 2;
                 } else if c == '"' {
-                    stack.pop();
+                    state.frame_stack.pop();
+                    state.after_quote_close('"');
                     i += 1;
                 } else if c == '$' && chars.get(i + 1) == Some(&'(') {
-                    stack.push(SubstScanFrame::Paren);
+                    feed_dollar_opener(&mut state, '(');
                     i += 2;
+                    i = push_arith_if_present(&mut state, chars, i);
                 } else if c == '$' && chars.get(i + 1) == Some(&'{') {
-                    stack.push(SubstScanFrame::Brace);
+                    feed_dollar_opener(&mut state, '{');
                     i += 2;
                 } else if c == '`' {
-                    stack.push(SubstScanFrame::Bt);
+                    state.toggle_backtick(&mut next_bt_id);
+                    state.frame_stack.push(SliceFrame::BacktickQ);
                     i += 1;
                 } else {
                     i += 1;
                 }
             }
-            SubstScanFrame::Bt => {
+            Some(SliceFrame::BacktickQ) => {
                 if c == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '$' | '`' | '\\') {
                     i += 2;
                 } else if c == '`' {
-                    stack.pop();
+                    state.frame_stack.pop();
+                    state.toggle_backtick(&mut next_bt_id);
                     i += 1;
                 } else {
                     i += 1;
                 }
             }
-            SubstScanFrame::Paren => {
+            _ => {
                 if c == '\\' {
-                    i += if i + 1 < chars.len() { 2 } else { 1 };
+                    match chars.get(i + 1) {
+                        Some('\n') => {
+                            state.save_line_cont();
+                            i += 2;
+                            state.begin_line();
+                        }
+                        Some(_) => {
+                            state.after_escape();
+                            i += 2;
+                        }
+                        None => {
+                            state.after_escape();
+                            i += 1;
+                        }
+                    }
                 } else if c == '\'' {
-                    stack.push(SubstScanFrame::Sq);
+                    state.after_quote_open('\'');
+                    state.frame_stack.push(SliceFrame::SingleQ);
                     i += 1;
                 } else if c == '"' {
-                    stack.push(SubstScanFrame::Dq);
+                    state.after_quote_open('"');
+                    state.frame_stack.push(SliceFrame::DoubleQ);
                     i += 1;
                 } else if c == '`' {
-                    stack.push(SubstScanFrame::Bt);
+                    state.toggle_backtick(&mut next_bt_id);
+                    state.frame_stack.push(SliceFrame::BacktickQ);
                     i += 1;
                 } else if c == '#'
-                    && (i == start + 2
-                        || matches!(
-                            chars[i - 1],
-                            ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')'
-                        ))
+                    && !state.in_bt
+                    && state.at_word_start
+                    && !state.suppress_hash_comment()
                 {
                     while i < chars.len() && chars[i] != '\n' {
                         i += 1;
                     }
-                } else if c == '$' && chars.get(i + 1) == Some(&'(') {
-                    stack.push(SubstScanFrame::Paren);
-                    i += 2;
-                } else if c == '$' && chars.get(i + 1) == Some(&'{') {
-                    stack.push(SubstScanFrame::Brace);
-                    i += 2;
-                } else if c == '(' {
-                    stack.push(SubstScanFrame::Paren);
-                    i += 1;
-                } else if c == ')' {
-                    stack.pop();
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-            }
-            SubstScanFrame::Brace => {
-                if c == '\\' {
-                    i += if i + 1 < chars.len() { 2 } else { 1 };
-                } else if c == '\'' {
-                    stack.push(SubstScanFrame::Sq);
-                    i += 1;
-                } else if c == '"' {
-                    stack.push(SubstScanFrame::Dq);
-                    i += 1;
-                } else if c == '`' {
-                    stack.push(SubstScanFrame::Bt);
+                } else if c == '\n' {
+                    state.finish_word();
+                    state.begin_line();
                     i += 1;
                 } else if c == '$' && chars.get(i + 1) == Some(&'(') {
-                    stack.push(SubstScanFrame::Paren);
+                    feed_dollar_opener(&mut state, '(');
                     i += 2;
+                    i = push_arith_if_present(&mut state, chars, i);
                 } else if c == '$' && chars.get(i + 1) == Some(&'{') {
-                    stack.push(SubstScanFrame::Brace);
+                    feed_dollar_opener(&mut state, '{');
                     i += 2;
-                } else if c == '}' {
-                    stack.pop();
-                    i += 1;
                 } else {
+                    state.advance_char(c);
                     i += 1;
                 }
             }
@@ -1416,6 +1494,16 @@ fn find_dq_substitution_spans(inner: &str) -> Vec<DqSubstSpan> {
     spans
 }
 
+/// `>|` (force-clobber redirection) is one redirection operator, not a
+/// pipeline `|` preceded by a `>` redirection. The slicer machine has
+/// just advanced the `>` (`prev == '>'`); `>>|` is append + pipe, so a
+/// `>` that is itself preceded by another `>` does not qualify.
+fn is_force_clobber_pipe(prev: Option<char>, before_pipe: &str) -> bool {
+    prev == Some('>') && !before_pipe.ends_with(">>")
+}
+
+/// クォート外の `;`, `&`, `|` で文字列を分割する。
+/// `2>&1` や `&>` のようなリダイレクトの `&` は区切りとして扱わない。
 fn split_unquoted_separators(s: &str) -> Vec<&str> {
     // Same shell-boundary rules as command slicing: separators inside
     // quotes, backticks, $(...), ${...} and other frames are inert.
@@ -1470,6 +1558,12 @@ fn split_unquoted_separators(s: &str) -> Vec<&str> {
                     out.push(&s[seg_start..idx]);
                     seg_start = idx + c.len_utf8();
                 }
+                state.unquoted.advance_char(c);
+            }
+            '|' if state.unquoted.frame_stack.is_empty()
+                && !state.unquoted.in_bt
+                && is_force_clobber_pipe(state.unquoted.prev, &s[..idx]) =>
+            {
                 state.unquoted.advance_char(c);
             }
             ';' | '|' if state.unquoted.frame_stack.is_empty() && !state.unquoted.in_bt => {
@@ -1679,6 +1773,12 @@ fn slice_simple_command_with_backtick(s: &str, start: usize, started_in_backtick
                 }
                 state.unquoted.advance_char(c);
             }
+            '|' if state.unquoted.frame_stack.is_empty()
+                && !state.unquoted.in_bt
+                && is_force_clobber_pipe(state.unquoted.prev, &tail[..idx]) =>
+            {
+                state.unquoted.advance_char(c);
+            }
             ';' | '|' | '\n' if state.unquoted.frame_stack.is_empty() && !state.unquoted.in_bt => {
                 return &tail[..idx];
             }
@@ -1710,7 +1810,17 @@ fn at_exec_position(pre: &str, mode: Mode) -> bool {
     if mode == Mode::Any {
         return true;
     }
-    ws_only_re().is_match(pre) || separator_re().is_match(pre) || assignment_re().is_match(pre)
+    // A trailing `>|` is a redirection operator (the following word is
+    // its target), not a pipeline separator putting the next word in
+    // command position. Escaped/quoted `>` are masked placeholders and
+    // do not end with a literal `>`, so they stay separators.
+    let trimmed = pre.trim_end();
+    let force_clobber = trimmed.ends_with('|')
+        && trimmed[..trimmed.len() - 1].ends_with('>')
+        && !trimmed[..trimmed.len() - 1].ends_with(">>");
+    ws_only_re().is_match(pre)
+        || (separator_re().is_match(pre) && !force_clobber)
+        || assignment_re().is_match(pre)
 }
 
 /// マッチした部分から実行位置か判定し、該当するコマンド開始位置 (`masked` 内バイトオフセット) を返す。
@@ -1946,7 +2056,12 @@ impl LexCounts {
                 SliceFrame::ParamBrace => self.param_brace += 1,
                 SliceFrame::WordParen => self.word_paren += 1,
                 SliceFrame::ExtglobParen => self.extglob_paren += 1,
-                SliceFrame::SubshellParen | SliceFrame::Case(_) => {}
+                SliceFrame::SubshellParen
+                | SliceFrame::Case(_)
+                | SliceFrame::ArithParen
+                | SliceFrame::SingleQ
+                | SliceFrame::DoubleQ
+                | SliceFrame::BacktickQ => {}
             }
         }
     }
@@ -4002,6 +4117,72 @@ mod tests {
                 CREATE
             ),
             vec!["gh pr create --draft --title ok".to_string()]
+        );
+    }
+
+    #[test]
+    fn regression_round10_p3_force_clobber_redirect_is_not_a_pipeline() {
+        // `>|` is one redirection operator: the segment continues past it.
+        assert_eq!(
+            extract_exec_segments("gh pr create --title x >| /dev/null --draft", CREATE),
+            vec!["gh pr create --title x >| /dev/null --draft".to_string()]
+        );
+        assert_eq!(
+            extract_exec_segments("gh pr create --title x>|/dev/null --draft", CREATE),
+            vec!["gh pr create --title x>|/dev/null --draft".to_string()]
+        );
+        assert_eq!(
+            cmdpos_line(
+                "gh pr create --title x >| /dev/null --draft",
+                CREATE,
+                Mode::Execute
+            ),
+            Some(1)
+        );
+        // Wrapper peeling (split_unquoted_separators) keeps `>|` inside the
+        // wrapped segment instead of cutting the wrapper command there.
+        assert_eq!(
+            extract_exec_segments(
+                "command gh pr create --title x >| /dev/null --draft",
+                CREATE
+            ),
+            vec!["gh pr create --title x >| /dev/null --draft".to_string()]
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "cd /tmp >| /dev/null && gh pr create --title x --draft",
+                CREATE
+            ),
+            vec!["gh pr create --title x --draft".to_string()]
+        );
+        // A standalone `|` is still a pipeline boundary.
+        assert_eq!(
+            extract_exec_segments("gh pr create --title x | cat --draft", CREATE),
+            vec!["gh pr create --title x".to_string()]
+        );
+        assert_eq!(
+            extract_exec_segments("gh pr create --title x | gh pr create --draft", CREATE),
+            vec![
+                "gh pr create --title x".to_string(),
+                "gh pr create --draft".to_string()
+            ]
+        );
+        // `>>|` is append + pipe (bash rejects it for a missing target, but
+        // the `|` is not part of a force-clobber operator): still a boundary.
+        assert_eq!(
+            extract_exec_segments("gh pr create --title x >>| cat --draft", CREATE),
+            vec!["gh pr create --title x >>".to_string()]
+        );
+        // `gh` after a `>|` redirect target is not in exec position:
+        // `>| gh` redirects echo's output to a file named gh.
+        assert_eq!(
+            cmdpos_line("echo x >| gh pr create --title y", CREATE, Mode::Execute),
+            None
+        );
+        // ... while a real pipeline puts it in exec position.
+        assert_eq!(
+            cmdpos_line("echo x | gh pr create --title y", CREATE, Mode::Execute),
+            Some(1)
         );
     }
 }

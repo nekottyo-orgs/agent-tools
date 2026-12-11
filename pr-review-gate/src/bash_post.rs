@@ -80,6 +80,24 @@ fn var_ref_re() -> &'static Regex {
     )
 }
 
+/// Whether the `|` at `chars[i]` is the second half of a `>|`
+/// force-clobber redirection rather than a pipeline operator:
+/// directly preceded by an unescaped `>` that is not itself preceded
+/// by another `>` (`>>|` is append + pipe).
+fn force_clobber_pipe_at(chars: &[char], i: usize) -> bool {
+    if i == 0 || chars[i - 1] != '>' || (i >= 2 && chars[i - 2] == '>') {
+        return false;
+    }
+    // An odd run of backslashes escapes the `>`.
+    let mut backslashes = 0usize;
+    let mut j = i - 1;
+    while j > 0 && chars[j - 1] == '\\' {
+        backslashes += 1;
+        j -= 1;
+    }
+    backslashes.is_multiple_of(2)
+}
+
 /// 単純コマンド文字列をシェル引数トークンへ分解する (`_gh_post_tokenize` の移植)。
 pub fn tokenize(s: &str) -> Vec<String> {
     let chars: Vec<char> = s.chars().collect();
@@ -148,6 +166,10 @@ pub fn tokenize(s: &str) -> Vec<String> {
                         has = true;
                     }
                 }
+                '|' if force_clobber_pipe_at(&chars, i) => {
+                    tok.push(c);
+                    has = true;
+                }
                 ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' => {
                     if has {
                         tokens.push(std::mem::take(&mut tok));
@@ -167,6 +189,17 @@ pub fn tokenize(s: &str) -> Vec<String> {
                 }
                 '$' if matches!(chars.get(i + 1), Some('(') | Some('{')) => {
                     // One top-level word token; inner `--` etc. stays inside.
+                    let end = consume_subst_end(&chars, i);
+                    tok.extend(&chars[i..end]);
+                    has = true;
+                    i = end.saturating_sub(1);
+                }
+                '<' | '>' if chars.get(i + 1) == Some(&'(') => {
+                    // Process substitution <(...) / >(...): one word
+                    // component, with the same boundary rules as the
+                    // slicer (the `<`/`>` must directly precede `(`).
+                    // A real top-level `--` after it stays effective
+                    // because the token scan resumes after the `)`.
                     let end = consume_subst_end(&chars, i);
                     tok.extend(&chars[i..end]);
                     has = true;
@@ -357,6 +390,9 @@ pub fn effective_cwd(prefix: &str, cur: &str, home: &str, tmpdir: &str) -> Strin
                         i += 2;
                         continue;
                     }
+                    seg.push(c);
+                }
+                '|' if seg.ends_with('>') && !seg.ends_with(">>") && !seg.ends_with("\\>") => {
                     seg.push(c);
                 }
                 ';' | '&' | '|' | '\n' => {
@@ -1021,5 +1057,218 @@ mod tests {
             Some("pr create")
         );
         assert_eq!(cmd_kind("gh pr new --body b").as_deref(), Some("pr create"));
+    }
+
+    #[test]
+    fn regression_round10_p1_process_substitution_is_one_word_component() {
+        // <(...) / >(...): inner `--` must not stop the draft scan.
+        assert!(is_draft_command(
+            "gh pr create --body-file <(printf -- x) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --body-file >(printf -- x) --draft"
+        ));
+        assert_eq!(
+            tokenize("gh pr create --body-file <(printf -- x) --draft"),
+            vec![
+                "gh",
+                "pr",
+                "create",
+                "--body-file",
+                "<(printf -- x)",
+                "--draft"
+            ]
+        );
+        assert_eq!(
+            tokenize("gh pr create --body-file >(printf -- x) --draft"),
+            vec![
+                "gh",
+                "pr",
+                "create",
+                "--body-file",
+                ">(printf -- x)",
+                "--draft"
+            ]
+        );
+        // Nested parens / quoted `)` inside the process substitution.
+        assert!(is_draft_command(
+            "gh pr create --body-file <(printf -- ')') --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --body-file <(printf -- $(printf -- y)) --draft"
+        ));
+        // Attached to a word / as a redirect target value.
+        assert!(is_draft_command(
+            "gh pr create --body-file=<(printf -- x) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title x --body-file <(printf -- x) --draft"
+        ));
+        // A real top-level `--` after the substitution stays effective.
+        assert!(!is_draft_command(
+            "gh pr create --body-file <(printf x) -- --draft"
+        ));
+        assert!(!is_draft_command("gh pr create --body-file <(printf -- x)"));
+        // Unclosed process substitution stays fail-closed: no draft is seen.
+        assert!(!is_draft_command(
+            "gh pr create --body-file <(printf -- x --draft"
+        ));
+        // Inside double quotes `<(` is literal text, not a substitution;
+        // the quoted `--` is part of the title value either way.
+        assert!(is_draft_command(
+            r#"gh pr create --title "<(printf -- x)" --draft"#
+        ));
+        assert!(!is_draft_command(
+            r#"gh pr create --title "<(printf -- x)""#
+        ));
+    }
+
+    #[test]
+    fn regression_round10_p2_case_inside_substitution_is_consumed_whole() {
+        // The case arm's `)` must not end the substitution early.
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in x) printf -- x;; esac) --draft"
+        ));
+        assert_eq!(
+            tokenize("gh pr create --title $(case x in x) printf -- x;; esac) --draft"),
+            vec![
+                "gh",
+                "pr",
+                "create",
+                "--title",
+                "$(case x in x) printf -- x;; esac)",
+                "--draft"
+            ]
+        );
+        // Optional leading paren, alternation, fallthrough operators.
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in (a|b) printf -- x;;& *) printf -- y;; esac) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in x) printf -- x;& esac) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in x) printf -- x;;& esac) --draft"
+        ));
+        // Last arm without `;;`, comment with unbalanced quote in the body.
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in x) printf -- x\nesac) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(case a in a) echo hi # don't\n;; esac) --draft"
+        ));
+        // Nested case in a case body.
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in x) case y in y) printf --;; esac;; esac) --draft"
+        ));
+        // Case inside a nested substitution / subshell / parameter expansion.
+        assert!(is_draft_command(
+            "gh pr create --title $(printf %s \"$(case x in x) printf --;; esac)\") --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title ${X:-$(case x in x) printf --;; esac)} --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $( (case x in x) printf --;; esac) ) --draft"
+        ));
+        // Case inside a process substitution (P1 x P2 interaction).
+        assert!(is_draft_command(
+            "gh pr create --body-file <(case x in x) printf --;; esac) --draft"
+        ));
+        // Extglob pattern in a case arm.
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in @(a|b)) printf --;; esac) --draft"
+        ));
+        // A real top-level `--` after the substitution stays effective.
+        assert!(!is_draft_command(
+            "gh pr create --title $(case x in x) printf -- x;; esac) -- --draft"
+        ));
+        assert!(!is_draft_command(
+            "gh pr create --title $(case x in x) printf -- x;; esac)"
+        ));
+        // Unterminated case / substitution stays fail-closed: `--` inside
+        // is never exposed, and no draft after the construct is invented.
+        assert!(!is_draft_command(
+            "gh pr create --title $(case x in x) printf -- x;;) --draft"
+        ));
+        // Argument / redirect-target words named case/esac are not constructs.
+        assert!(is_draft_command(
+            "gh pr create --title $(echo case esac --) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(printf -- >case) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(printf -- >esac) --draft"
+        ));
+        // Arithmetic: a variable named `case` is not a case construct.
+        assert!(is_draft_command("gh pr create --title $((case+1)) --draft"));
+        assert!(is_draft_command(
+            "gh pr create --title $((case + 1)) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $((x>1?2:3)) --draft"
+        ));
+        // More valid case/context shapes inside the substitution.
+        assert!(is_draft_command(
+            "gh pr create --title $(case esac in (esac) printf --;; esac) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in *) printf --;; esac) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in x)printf -- x;;esac) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(case $(printf -- x) in x) printf --;; esac) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $( { case x in x) printf --;; esac; } ) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(if true; then case x in x) printf --;; esac; fi) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title ${X:-<(printf --)} --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(( $(case x in x) printf -- 1;; esac) + 1 )) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(echo @(a|--b)) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(printf -- `echo x`) --draft"
+        ));
+    }
+
+    #[test]
+    fn regression_round10_p3_force_clobber_is_one_redirect_token() {
+        assert_eq!(
+            tokenize("gh pr create --title x >| /dev/null --draft"),
+            vec![
+                "gh",
+                "pr",
+                "create",
+                "--title",
+                "x",
+                ">|",
+                "/dev/null",
+                "--draft"
+            ]
+        );
+        assert_eq!(
+            tokenize("gh pr create --title x>|/dev/null --draft"),
+            vec!["gh", "pr", "create", "--title", "x>|/dev/null", "--draft"]
+        );
+        assert!(is_draft_command(
+            "gh pr create --title x >| /dev/null --draft"
+        ));
+        // `>>|` is append + pipe in bash, not force-clobber: the pipe token
+        // boundary is preserved (segment slicing cuts there, see cmdpos).
+        assert_eq!(
+            tokenize("gh pr create --title x >>| cat --draft"),
+            vec!["gh", "pr", "create", "--title", "x", ">>", "cat", "--draft"]
+        );
     }
 }

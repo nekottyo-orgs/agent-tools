@@ -1286,7 +1286,12 @@ fn redirect_token_skip(tok: &str) -> usize {
     if after_digits.is_empty() {
         return 0;
     }
-    for op in ["<<<", "&>>", ">>", "<<", ">&", "<&", "&>", "<>", ">", "<"] {
+    // Longest-prefix first: `<<-` (heredoc strip-tabs) and `>|`
+    // (force-clobber) must match before `<<` / `>` so a bare `<<-` is
+    // not read as `<<` with an attached target `-`.
+    for op in [
+        "<<<", "<<-", "&>>", ">>", "<<", ">&", "<&", "&>", "<>", ">|", ">", "<",
+    ] {
         if let Some(after) = after_digits.strip_prefix(op) {
             return if after.is_empty() { 2 } else { 1 };
         }
@@ -1533,6 +1538,42 @@ mod tests {
             Some("456".to_string())
         );
         assert_eq!(pr_number_from_edit("gh pr edit <> 123"), None);
+    }
+
+    #[test]
+    fn regression_round10_p4_heredoc_dash_delimiter_is_not_pr_number() {
+        // `<<-` (strip-tabs heredoc) must match before `<<`: the bare
+        // operator's delimiter is a separate token, not an attached target.
+        assert_eq!(
+            pr_number_from_edit("gh pr edit <<- 1 123"),
+            Some("123".to_string())
+        );
+        assert_eq!(
+            pr_number_from_edit("gh pr edit <<-1 123"),
+            Some("123".to_string())
+        );
+        assert_eq!(
+            pr_number_from_edit("gh pr edit <<- EOF 123"),
+            Some("123".to_string())
+        );
+        assert_eq!(
+            pr_number_from_edit("gh pr edit <<-EOF 123"),
+            Some("123".to_string())
+        );
+        assert_eq!(
+            pr_number_from_edit("gh pr edit 2<<- 1 123"),
+            Some("123".to_string())
+        );
+        // Bare `>|` force-clobber likewise takes a separate target token.
+        assert_eq!(
+            pr_number_from_edit("gh pr edit >| 111 123"),
+            Some("123".to_string())
+        );
+        assert_eq!(
+            pr_number_from_edit("gh pr edit >|111 123"),
+            Some("123".to_string())
+        );
+        assert_eq!(pr_number_from_edit("gh pr edit <<- 123"), None);
     }
 
     #[test]

@@ -2439,12 +2439,43 @@ fn regression_round6_h_graphql_hostname_passthrough() {
 #[test]
 fn regression_round6_i_bash_env_removed_from_stub_env() {
     let env = TestEnv::new(StubConfig::default());
+    // Fixed relative marker name in the fixture working directory: an
+    // absolute, unquoted path would split on spaces in the work dir and
+    // the marker would never be created even if BASH_ENV leaked through,
+    // making the assertion below pass vacuously.
     let marker = env.work_dir.join("bash-env-marker");
     let script = env.work_dir.join("bash_env_startup.sh");
-    std::fs::write(&script, format!("touch {}\n", marker.display())).unwrap();
+    std::fs::write(&script, "touch bash-env-marker\n").unwrap();
+    // Positive control: when BASH_ENV actually reaches bash, the startup
+    // file runs, creates the marker, and bash still succeeds.
+    let _ = std::fs::remove_file(&marker);
+    let control = Command::new("bash")
+        .arg("-c")
+        .arg("true")
+        .env("BASH_ENV", &script)
+        .current_dir(&env.work_dir)
+        .output()
+        .unwrap();
+    assert!(
+        control.status.success(),
+        "positive control bash failed: {}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+    assert!(
+        marker.exists(),
+        "positive control: BASH_ENV startup file did not create the marker"
+    );
+    // Main assertion: the harness env_remove must keep BASH_ENV away from
+    // the bash driver, so the startup file never runs.
+    let _ = std::fs::remove_file(&marker);
     std::env::set_var("BASH_ENV", &script);
-    let _ = env.run_bash("true");
+    let (_calls, gated) = env.run_bash("true");
     std::env::remove_var("BASH_ENV");
+    assert!(
+        gated.status.success(),
+        "bash driver failed: {}",
+        String::from_utf8_lossy(&gated.stderr)
+    );
     assert!(
         !marker.exists(),
         "BASH_ENV startup file must not run for the bash driver or stub"
@@ -2507,5 +2538,147 @@ fn regression_round8_differential() {
         &env,
         "R8 A ancestor backtick still open body skipped",
         "echo `cat <<EOF\ngh pr create --title x\nEOF\n`\ngh pr create --draft --title ok\n",
+    );
+}
+
+// ---- fix round 10 (CodeRabbit re-review of 1a76991) ----
+
+#[test]
+fn regression_round10_differential() {
+    let env = TestEnv::new(StubConfig::default());
+    std::fs::write(
+        env.work_dir.join("body.md"),
+        "Deploy body prose for the round10 differential cases.\n",
+    )
+    .unwrap();
+    // P1: process substitution as the --body-file value is one word; its
+    // inner `--` (printf's) must not stop the draft scan.
+    assert_differential_exec(
+        &env,
+        "R10 P1 body-file proc subst draft",
+        "gh pr create --title t --body-file <(printf -- 'body prose here') --draft",
+    );
+    assert_differential(
+        &env,
+        "R10 P1 body-file proc subst non-draft",
+        "gh pr create --title t --body-file <(printf -- 'body prose here')",
+        true,
+    );
+    // P2: a case arm `)` inside $(...) must not end the substitution.
+    assert_differential_exec(
+        &env,
+        "R10 P2 case in title subst draft",
+        "gh pr create --title $(case x in x) printf -- t;; esac) --body-file body.md --draft",
+    );
+    assert_differential(
+        &env,
+        "R10 P2 case in title subst non-draft",
+        "gh pr create --title $(case x in x) printf -- t;; esac) --body-file body.md",
+        true,
+    );
+    assert_differential_exec(
+        &env,
+        "R10 P2 brace-group case in title subst draft",
+        "gh pr create --title $( { case x in x) printf -- t;; esac; } ) --body-file body.md --draft",
+    );
+    assert_differential_exec(
+        &env,
+        "R10 P2 nested case inside arithmetic draft",
+        "gh pr create --title $(( $(case x in x) printf -- 1;; esac) + 1 )) --body-file body.md --draft",
+    );
+    assert_differential_exec(
+        &env,
+        "R10 P1 proc subst inside parameter expansion draft",
+        "gh pr create --title ${X:-<(printf --)} --body-file body.md --draft",
+    );
+    // P3: `>|` is one redirection, not a pipeline cut.
+    assert_differential_exec(
+        &env,
+        "R10 P3 force-clobber redirect draft",
+        "gh pr create --title t --body-file body.md >| /dev/null --draft",
+    );
+    assert_differential(
+        &env,
+        "R10 P3 force-clobber redirect non-draft",
+        "gh pr create --title t --body-file body.md >| /dev/null",
+        true,
+    );
+    // P3: a standalone pipe is still a pipeline boundary, so the draft
+    // after it belongs to `cat`, not to the create.
+    assert_differential(
+        &env,
+        "R10 P3 standalone pipe cuts segment",
+        "gh pr create --title t --body-file body.md | cat --draft",
+        true,
+    );
+    // P2 negative: a real top-level `--` before --draft keeps the create
+    // non-draft (bash passes --draft as a positional argument to gh).
+    let cmd =
+        "gh pr create --title $(case x in x) printf -- t;; esac) --body-file body.md -- --draft";
+    let gated = env.run_gate(cmd);
+    assert!(
+        matches!(gated, GateDecision::Deny(_)),
+        "R10 P2 top-level -- must keep create non-draft; gate allowed: {gated:?}"
+    );
+    let (calls, bash_out) = env.run_bash(cmd);
+    assert!(
+        bash_out.status.success(),
+        "bash driver failed for R10 P2 -- case"
+    );
+    assert!(
+        calls.iter().any(|argv| argv.iter().any(|a| a == "--draft")),
+        "R10 P2 -- case: bash argv should still carry --draft after --: {calls:?}"
+    );
+}
+
+#[test]
+fn regression_round10_p4_heredoc_dash_differential() {
+    // `<<- 1 123`: the delimiter is `1`, the PR selector is 123. The stub
+    // PR view for other/wrongrepo#123 has all conditions met (Copilot
+    // review + green CI), so the add-reviewer is allowed when the gate
+    // selects 123. Selecting 1 misses the map (a failed lookup would
+    // also allow, so the gate-log assertion below pins the selector).
+    let reviewed = r#"{"number":123,"headRefName":"feature/x","headRefOid":"1111111111111111111111111111111111111111","reviewDecision":"APPROVED","statusCheckRollup":[{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}],"reviews":[{"author":{"login":"copilot-pull-request-reviewer"}}]}"#;
+    let cfg = StubConfig {
+        pr_view_by_repo: vec![("other/wrongrepo#123".to_string(), reviewed.to_string())],
+        ..StubConfig::default()
+    };
+    let env = TestEnv::new(cfg);
+    let cmd = "gh pr edit <<- 1 123 --add-reviewer alice\nbody line\n1\n";
+    let gated = env.run_gate(cmd);
+    assert!(
+        matches!(
+            gated,
+            GateDecision::Allow | GateDecision::AllowWithContext(_)
+        ),
+        "R10 P4 <<- 1 123 must select PR 123 (conditions met in stub view); gate denied: {gated:?}"
+    );
+    // The gate's own stub call must ask for PR 123, not the heredoc
+    // delimiter 1 (a failed lookup would also allow, so the decision
+    // alone cannot distinguish the selector).
+    let gate_calls = read_gh_log(&env.gate_gh_log);
+    assert!(
+        gate_calls.iter().any(|argv| argv
+            == &[
+                "pr".to_string(),
+                "view".to_string(),
+                "123".to_string(),
+                "--json".to_string(),
+                "headRefName,headRefOid,statusCheckRollup,reviews,url".to_string()
+            ]),
+        "R10 P4: gate must run pr view 123: {gate_calls:?}"
+    );
+    let (calls, bash_out) = env.run_bash(cmd);
+    assert!(bash_out.status.success(), "bash driver failed for R10 P4");
+    assert!(
+        calls.iter().any(|argv| argv
+            == &[
+                "pr".to_string(),
+                "edit".to_string(),
+                "123".to_string(),
+                "--add-reviewer".to_string(),
+                "alice".to_string()
+            ]),
+        "R10 P4: bash argv must be pr edit 123 --add-reviewer alice: {calls:?}"
     );
 }
