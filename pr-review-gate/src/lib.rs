@@ -1286,7 +1286,7 @@ fn redirect_token_skip(tok: &str) -> usize {
     if after_digits.is_empty() {
         return 0;
     }
-    for op in ["<<<", "&>>", ">>", "<<", ">&", "<&", "&>", ">", "<"] {
+    for op in ["<<<", "&>>", ">>", "<<", ">&", "<&", "&>", "<>", ">", "<"] {
         if let Some(after) = after_digits.strip_prefix(op) {
             return if after.is_empty() { 2 } else { 1 };
         }
@@ -1520,6 +1520,19 @@ mod tests {
             pr_number_from_edit("gh pr edit 2>&1 321 --repo owner/repo"),
             Some("321".to_string())
         );
+    }
+
+    #[test]
+    fn regression_round7_d_bare_readwrite_redirect_target_is_not_pr_number() {
+        assert_eq!(
+            pr_number_from_edit("gh pr edit <> 123 456"),
+            Some("456".to_string())
+        );
+        assert_eq!(
+            pr_number_from_edit("gh pr edit <>123 456"),
+            Some("456".to_string())
+        );
+        assert_eq!(pr_number_from_edit("gh pr edit <> 123"), None);
     }
 
     #[test]

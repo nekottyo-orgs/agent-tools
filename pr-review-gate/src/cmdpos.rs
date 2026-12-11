@@ -1554,7 +1554,8 @@ fn scan_quote_and_backtick(s: &str, state: &mut LexState) {
 fn is_inside_backtick_at(s: &str, pos: usize) -> bool {
     let mut indoc = false;
     let mut delim = String::new();
-    let mut pending_delims: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut pending_delims: std::collections::VecDeque<PendingHeredoc> =
+        std::collections::VecDeque::new();
     let mut state = LexState::default();
 
     for (line_start, raw_line) in iter_lines_with_offsets(&s[..pos]) {
@@ -1563,7 +1564,7 @@ fn is_inside_backtick_at(s: &str, pos: usize) -> bool {
             if is_complete_line && trim(raw_line) == delim {
                 clear_lex_line_cont(&mut state);
                 if let Some(next) = pending_delims.pop_front() {
-                    delim = next;
+                    delim = next.delim;
                 } else {
                     indoc = false;
                 }
@@ -1571,14 +1572,16 @@ fn is_inside_backtick_at(s: &str, pos: usize) -> bool {
             continue;
         }
         if is_complete_line {
+            let line_start_state = state.clone();
             if let Some(ml) = mask_line(raw_line, &mut state) {
                 update_extglob_from_line(raw_line, &ml, &mut state);
-                if let Some(d) = detect_heredoc(&ml) {
-                    pending_delims.push_back(d);
-                }
-                if !lex_line_continued(&state) {
-                    if let Some(d) = pending_delims.pop_front() {
-                        delim = d;
+                pending_delims.extend(heredoc_pendings(&ml, &line_start_state, raw_line));
+                let ready = pending_delims
+                    .front()
+                    .is_some_and(|pending| heredoc_ready(pending, &state));
+                if ready {
+                    if let Some(pending) = pending_delims.pop_front() {
+                        delim = pending.delim;
                         indoc = true;
                         clear_lex_line_cont(&mut state);
                     }
@@ -1713,7 +1716,18 @@ fn exec_match_in_masked(masked: &str, m: regex::Match<'_>, mode: Mode) -> Option
     }
 }
 
+#[cfg(test)]
 fn detect_heredoc(ml: &MaskedLine) -> Option<String> {
+    detect_heredocs(ml)
+        .into_iter()
+        .next()
+        .map(|(delim, _)| delim)
+}
+
+/// All heredocs opened on one (masked) line, as (delimiter, masked
+/// match start) pairs in order. Bash consumes their bodies sequentially.
+fn detect_heredocs(ml: &MaskedLine) -> Vec<(String, usize)> {
+    let mut found = Vec::new();
     let bytes = ml.masked.as_bytes();
     for m in heredoc_re().find_iter(&ml.masked) {
         if m.start() > 0 && bytes[m.start() - 1] == b'<' {
@@ -1769,10 +1783,10 @@ fn detect_heredoc(ml: &MaskedLine) -> Option<String> {
             }
         }
         if valid {
-            return Some(resolved);
+            found.push((resolved, m.start()));
         }
     }
-    None
+    found
 }
 
 #[derive(Debug, Clone)]
@@ -1856,14 +1870,181 @@ fn lex_line_continued(state: &LexState) -> bool {
     if state.unquoted.line_cont.is_some() {
         return true;
     }
-    matches!(state.quote_stack.last(), Some(QuoteFrame::DqCmdSubst(sub)) if sub.line_cont.is_some())
+    state
+        .quote_stack
+        .iter()
+        .any(|q| matches!(q, QuoteFrame::DqCmdSubst(sub) if sub.line_cont.is_some()))
 }
 
 fn clear_lex_line_cont(state: &mut LexState) {
     state.unquoted.line_cont = None;
-    if let Some(QuoteFrame::DqCmdSubst(sub)) = state.quote_stack.last_mut() {
-        sub.line_cont = None;
+    for q in state.quote_stack.iter_mut() {
+        if let QuoteFrame::DqCmdSubst(sub) = q {
+            sub.line_cont = None;
+        }
     }
+}
+
+/// Counts of lexical (non-grammar) constructs open in a lexer state.
+/// A heredoc body starts only after the logical line ends; the logical
+/// line continues while a quote, backtick, `$(...)`, `${...}` or similar
+/// construct opened *after* the heredoc operator is still unclosed.
+/// Grammar frames (subshell, case) do not delay the body in bash, and
+/// constructs that were already open at the operator (ancestors, e.g.
+/// the `$(...)` a heredoc was opened inside) do not either, so pending
+/// heredocs snapshot these counts at the operator position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LexCounts {
+    single: usize,
+    double: usize,
+    dq_brace: usize,
+    dq_cmd_subst: usize,
+    param_brace: usize,
+    word_paren: usize,
+    extglob_paren: usize,
+    backtick: usize,
+}
+
+impl LexCounts {
+    fn add_state(&mut self, state: &UnquotedState) {
+        if state.in_bt {
+            self.backtick += 1;
+        }
+        for frame in &state.frame_stack {
+            match frame {
+                SliceFrame::ParamBrace => self.param_brace += 1,
+                SliceFrame::WordParen => self.word_paren += 1,
+                SliceFrame::ExtglobParen => self.extglob_paren += 1,
+                SliceFrame::SubshellParen | SliceFrame::Case(_) => {}
+            }
+        }
+    }
+
+    fn from_lex_state(state: &LexState) -> Self {
+        let mut counts = Self::default();
+        counts.add_state(&state.unquoted);
+        for frame in &state.quote_stack {
+            match frame {
+                QuoteFrame::Single => counts.single += 1,
+                QuoteFrame::Double { .. } => counts.double += 1,
+                QuoteFrame::DqParamBrace { .. } => counts.dq_brace += 1,
+                QuoteFrame::DqCmdSubst(sub) => {
+                    counts.dq_cmd_subst += 1;
+                    counts.add_state(sub);
+                }
+            }
+        }
+        counts
+    }
+
+    fn exceeds(&self, snapshot: &Self) -> bool {
+        self.single > snapshot.single
+            || self.double > snapshot.double
+            || self.dq_brace > snapshot.dq_brace
+            || self.dq_cmd_subst > snapshot.dq_cmd_subst
+            || self.param_brace > snapshot.param_brace
+            || self.word_paren > snapshot.word_paren
+            || self.extglob_paren > snapshot.extglob_paren
+            || self.backtick > snapshot.backtick
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingHeredoc {
+    delim: String,
+    counts: LexCounts,
+}
+
+/// True when the logical line containing the pending heredoc operator
+/// has ended: no trailing-backslash continuation and no lexical
+/// construct opened after the operator is still unclosed.
+fn heredoc_ready(pending: &PendingHeredoc, state: &LexState) -> bool {
+    !lex_line_continued(state) && !LexCounts::from_lex_state(state).exceeds(&pending.counts)
+}
+
+fn heredoc_pendings(
+    ml: &MaskedLine,
+    line_start_state: &LexState,
+    raw_line: &str,
+) -> Vec<PendingHeredoc> {
+    detect_heredocs(ml)
+        .into_iter()
+        .map(|(delim, masked_start)| {
+            let raw_start = ml
+                .byte_map
+                .get(masked_start)
+                .copied()
+                .unwrap_or(raw_line.len())
+                .min(raw_line.len());
+            let mut match_state = line_start_state.clone();
+            scan_quote_and_backtick(&raw_line[..raw_start], &mut match_state);
+            PendingHeredoc {
+                delim,
+                counts: LexCounts::from_lex_state(&match_state),
+            }
+        })
+        .collect()
+}
+
+fn first_dq_cmd_subst_index(state: &LexState) -> Option<usize> {
+    state
+        .quote_stack
+        .iter()
+        .position(|q| matches!(q, QuoteFrame::DqCmdSubst(_)))
+}
+
+/// A resumable scan of one command context. A fresh scan runs a whole
+/// command string; a scan resumed for a double-quoted `$(...)`
+/// substitution carries lexer, wrapper-pending, and heredoc state
+/// across the physical lines of that substitution.
+struct WalkScanner {
+    lex_state: LexState,
+    indoc: bool,
+    delim: String,
+    pending_delims: std::collections::VecDeque<PendingHeredoc>,
+    pending_quote: Option<PendingQuote>,
+    active_child: Option<ActiveChild>,
+}
+
+struct ActiveChild {
+    key: usize,
+    scanner: Box<WalkScanner>,
+}
+
+impl WalkScanner {
+    fn new() -> Self {
+        Self {
+            lex_state: LexState::default(),
+            indoc: false,
+            delim: String::new(),
+            pending_delims: std::collections::VecDeque::new(),
+            pending_quote: None,
+            active_child: None,
+        }
+    }
+
+    fn take_child(&mut self, key: usize) -> WalkScanner {
+        match self.active_child.take() {
+            Some(active) if active.key == key => *active.scanner,
+            _ => WalkScanner::new(),
+        }
+    }
+
+    fn store_child(&mut self, key: usize, scanner: WalkScanner) {
+        self.active_child = Some(ActiveChild {
+            key,
+            scanner: Box::new(scanner),
+        });
+    }
+}
+
+struct DqInnerCtx<'a> {
+    pattern: &'a Regex,
+    mode: Mode,
+    depth: usize,
+    events: &'a mut Vec<OwnedWalkEvent>,
+    active_child: &'a mut Option<ActiveChild>,
+    open_key: Option<usize>,
 }
 
 /// Recursively collect events from substitutions inside double-quoted text.
@@ -1871,21 +2052,47 @@ fn collect_dq_inner_events(
     inner: &str,
     inner_abs_base: usize,
     line_nr: usize,
-    pattern: &Regex,
-    mode: Mode,
-    events: &mut Vec<OwnedWalkEvent>,
-    depth: usize,
+    ctx: &mut DqInnerCtx<'_>,
 ) {
-    if depth >= 32 {
+    if ctx.depth >= 32 {
         return;
     }
     for span in find_dq_substitution_spans(inner) {
         let content = &inner[span.content_start..span.content_end];
         let mut sub_events = Vec::new();
-        collect_walk_events(content, pattern, mode, &mut sub_events, depth + 1);
+        // A substitution still open at the end of this physical line
+        // continues on following lines: resume its scanner so heredoc
+        // state opened inside it is carried across fragments.
+        let still_open = !span.is_backtick && span.content_end == inner.len();
+        if still_open {
+            let key = ctx.open_key.unwrap_or(usize::MAX);
+            let mut child = match ctx.active_child.take() {
+                Some(active) if active.key == key => *active.scanner,
+                _ => WalkScanner::new(),
+            };
+            child.scan(
+                content,
+                ctx.pattern,
+                ctx.mode,
+                &mut sub_events,
+                ctx.depth + 1,
+            );
+            *ctx.active_child = Some(ActiveChild {
+                key,
+                scanner: Box::new(child),
+            });
+        } else {
+            collect_walk_events(
+                content,
+                ctx.pattern,
+                ctx.mode,
+                &mut sub_events,
+                ctx.depth + 1,
+            );
+        }
         let base = inner_abs_base + span.content_start;
         for ev in sub_events {
-            events.push(ev.remap(base, line_nr, span.is_backtick));
+            ctx.events.push(ev.remap(base, line_nr, span.is_backtick));
         }
     }
 }
@@ -1900,6 +2107,59 @@ fn walk_command(
     collect_walk_events(command, pattern, mode, &mut events, 0);
     // Emit in source order (stable for ties at the same offset).
     events.sort_by_key(|e| e.order_key());
+    // A whole-line double-quoted substitution can be reported by two
+    // collection paths with the identical span; drop exact duplicates
+    // (first occurrence wins) so no decision can change.
+    let mut seen = std::collections::HashSet::new();
+    events.retain(|ev| {
+        let key = match ev {
+            OwnedWalkEvent::Direct {
+                line_nr,
+                abs_start,
+                started_in_backtick,
+            } => (
+                0u8,
+                *line_nr,
+                *abs_start,
+                *started_in_backtick,
+                String::new(),
+            ),
+            OwnedWalkEvent::Wrapper {
+                line_nr,
+                wrapper_abs_start,
+                peeled,
+            } => (1u8, *line_nr, *wrapper_abs_start, false, peeled.clone()),
+        };
+        seen.insert(key)
+    });
+    // A wrapper peeled from a quoted segment can duplicate a Direct
+    // already collected from the substitution inside that segment
+    // (e.g. a whole-line `"$(...)"`). Drop such a Wrapper when a
+    // non-backtick Direct on the same line lies inside its span; the
+    // Direct segment is the same command, so no decision changes.
+    let direct_spans: Vec<(usize, usize)> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            OwnedWalkEvent::Direct {
+                line_nr,
+                abs_start,
+                started_in_backtick: false,
+            } => Some((*line_nr, *abs_start)),
+            _ => None,
+        })
+        .collect();
+    events.retain(|ev| match ev {
+        OwnedWalkEvent::Wrapper {
+            line_nr,
+            wrapper_abs_start,
+            peeled,
+        } => !direct_spans.iter().any(|(d_line, d_start)| {
+            *d_line == *line_nr
+                && *d_start >= *wrapper_abs_start
+                && *d_start < wrapper_abs_start + peeled.len() + 2
+        }),
+        OwnedWalkEvent::Direct { .. } => true,
+    });
     for ev in &events {
         let w = match ev {
             OwnedWalkEvent::Direct {
@@ -1934,187 +2194,237 @@ fn collect_walk_events(
     events: &mut Vec<OwnedWalkEvent>,
     depth: usize,
 ) {
-    let mut indoc = false;
-    let mut delim = String::new();
-    let mut pending_delims: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-    let mut lex_state = LexState::default();
-    let mut pending_quote: Option<PendingQuote> = None;
+    WalkScanner::new().scan(command, pattern, mode, events, depth);
+}
 
-    for (idx, (line_start, raw_line)) in iter_lines_with_offsets(command).into_iter().enumerate() {
-        let line_nr = idx + 1;
-        if indoc {
-            if trim(raw_line) == delim {
-                clear_lex_line_cont(&mut lex_state);
-                if let Some(next) = pending_delims.pop_front() {
-                    delim = next;
-                } else {
-                    indoc = false;
-                }
-            }
-            continue;
-        }
-        let started_in_quote = !lex_state.quote_stack.is_empty();
-        let line_start_state = lex_state.clone();
-        let Some(ml) = mask_line(raw_line, &mut lex_state) else {
-            // A line wholly inside double quotes: substitutions still run.
-            if matches!(
-                line_start_state.quote_stack.first(),
-                Some(QuoteFrame::Double { .. })
-            ) && depth < 32
-            {
-                let top_is_cmd_subst = matches!(
-                    line_start_state.quote_stack.last(),
-                    Some(QuoteFrame::DqCmdSubst(_))
-                );
-                if top_is_cmd_subst {
-                    let mut sub_events = Vec::new();
-                    collect_walk_events(raw_line, pattern, mode, &mut sub_events, depth + 1);
-                    for ev in sub_events {
-                        events.push(ev.remap(line_start, line_nr, false));
-                    }
-                } else {
-                    collect_dq_inner_events(
-                        raw_line, line_start, line_nr, pattern, mode, events, depth,
-                    );
-                }
-            }
-            if let Some(pq) = pending_quote.as_mut() {
-                pq.buf.push('\n');
-                pq.buf.push_str(raw_line);
-            }
-            continue;
-        };
+impl WalkScanner {
+    fn scan(
+        &mut self,
+        command: &str,
+        pattern: &Regex,
+        mode: Mode,
+        events: &mut Vec<OwnedWalkEvent>,
+        depth: usize,
+    ) {
+        let mut indoc = self.indoc;
+        let mut delim = std::mem::take(&mut self.delim);
+        let mut pending_delims = std::mem::take(&mut self.pending_delims);
+        let mut lex_state = std::mem::take(&mut self.lex_state);
+        let mut pending_quote = self.pending_quote.take();
 
-        let (exec_masked, exec_byte_map) = normalize_masked_for_exec(&ml);
-        for m in pattern.find_iter(&exec_masked) {
-            if let Some(masked_cmd_start) = exec_match_in_masked(&exec_masked, m, mode) {
-                if let Some(&orig_start) = exec_byte_map.get(masked_cmd_start) {
-                    let abs_start = line_start + orig_start;
-                    let mut match_state = line_start_state.clone();
-                    scan_quote_and_backtick(&raw_line[..orig_start], &mut match_state);
-                    events.push(OwnedWalkEvent::Direct {
-                        line_nr,
-                        abs_start,
-                        started_in_backtick: match_state.unquoted.in_bt,
-                    });
-                }
-            }
-        }
-
-        // Substitutions inside double quotes execute but are masked out above.
+        for (idx, (line_start, raw_line)) in
+            iter_lines_with_offsets(command).into_iter().enumerate()
         {
-            let top_is_cmd_subst = matches!(
-                line_start_state.quote_stack.last(),
-                Some(QuoteFrame::DqCmdSubst(_))
-            );
-            for (inner_orig, inner) in &ml.dq_inners {
-                if *inner_orig == 0 && top_is_cmd_subst && depth < 32 {
-                    // Fragment is command-substitution code on this line.
-                    let mut sub_events = Vec::new();
-                    collect_walk_events(inner, pattern, mode, &mut sub_events, depth + 1);
-                    for ev in sub_events {
-                        events.push(ev.remap(line_start, line_nr, false));
-                    }
-                } else {
-                    collect_dq_inner_events(
-                        inner,
-                        line_start + inner_orig,
-                        line_nr,
-                        pattern,
-                        mode,
-                        events,
-                        depth,
-                    );
+            let line_nr = idx + 1;
+            // A carried DQ-substitution scanner whose frame has closed on a
+            // previous line is stale; drop it so a later substitution at the
+            // same stack index starts fresh.
+            if let Some(active) = &self.active_child {
+                if first_dq_cmd_subst_index(&lex_state) != Some(active.key) {
+                    self.active_child = None;
                 }
             }
-        }
-
-        if mode != Mode::NoPeel {
-            let active_line = &raw_line[..ml.active_len];
-            let tail_start = ml.unquoted_tail_start.min(ml.active_len);
-            let tail = &active_line[tail_start..];
-            let segs = split_unquoted_separators(tail);
-            let ends_in_quote = !lex_state.quote_stack.is_empty();
-            let complete_count = if ends_in_quote {
-                segs.len().saturating_sub(1)
-            } else {
-                segs.len()
+            if indoc {
+                if trim(raw_line) == delim {
+                    clear_lex_line_cont(&mut lex_state);
+                    if let Some(next) = pending_delims.pop_front() {
+                        delim = next.delim;
+                    } else {
+                        indoc = false;
+                    }
+                }
+                continue;
+            }
+            let started_in_quote = !lex_state.quote_stack.is_empty();
+            let line_start_state = lex_state.clone();
+            let Some(ml) = mask_line(raw_line, &mut lex_state) else {
+                // A line wholly inside double quotes: substitutions still run.
+                if matches!(
+                    line_start_state.quote_stack.first(),
+                    Some(QuoteFrame::Double { .. })
+                ) && depth < 32
+                {
+                    // Anywhere inside a DQ substitution (even inside a quote
+                    // nested in it) the line is substitution code: resume the
+                    // carried scanner for the outermost such substitution.
+                    let top_is_cmd_subst = first_dq_cmd_subst_index(&line_start_state).is_some();
+                    if top_is_cmd_subst {
+                        let key = first_dq_cmd_subst_index(&line_start_state).unwrap_or(usize::MAX);
+                        let mut child = self.take_child(key);
+                        let mut sub_events = Vec::new();
+                        child.scan(raw_line, pattern, mode, &mut sub_events, depth + 1);
+                        self.store_child(key, child);
+                        for ev in sub_events {
+                            events.push(ev.remap(line_start, line_nr, false));
+                        }
+                    } else {
+                        let open_key = first_dq_cmd_subst_index(&lex_state);
+                        collect_dq_inner_events(
+                            raw_line,
+                            line_start,
+                            line_nr,
+                            &mut DqInnerCtx {
+                                pattern,
+                                mode,
+                                depth,
+                                events,
+                                active_child: &mut self.active_child,
+                                open_key,
+                            },
+                        );
+                    }
+                }
+                if let Some(pq) = pending_quote.as_mut() {
+                    pq.buf.push('\n');
+                    pq.buf.push_str(raw_line);
+                }
+                continue;
             };
 
-            let mut seg_start_idx = 0usize;
-            if started_in_quote {
-                if let Some(mut pq) = pending_quote.take() {
-                    pq.buf.push('\n');
-                    pq.buf.push_str(&raw_line[..ml.unquoted_tail_start]);
-                    if let Some(first_tail_seg) = segs.first() {
-                        pq.buf.push_str(first_tail_seg);
-                    }
-                    seg_start_idx = 1;
-                    if segs.len() == 1 && ends_in_quote {
-                        pending_quote = Some(pq);
-                    } else {
-                        let trimmed = trim(&pq.buf);
-                        if !trimmed.is_empty() {
-                            let peeled = peel_wrapper(trimmed);
-                            if peeled != trimmed {
-                                let trim_lead =
-                                    trimmed.as_ptr() as usize - pq.buf.as_ptr() as usize;
-                                events.push(OwnedWalkEvent::Wrapper {
-                                    line_nr: pq.start_line,
-                                    wrapper_abs_start: pq.abs_start + trim_lead,
-                                    peeled: peeled.to_string(),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-
-            if seg_start_idx < complete_count {
-                for wseg in &segs[seg_start_idx..complete_count] {
-                    let trimmed = trim(wseg);
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let peeled = peel_wrapper(trimmed);
-                    if peeled != trimmed {
-                        let trimmed_offset = trimmed.as_ptr() as usize - raw_line.as_ptr() as usize;
-                        events.push(OwnedWalkEvent::Wrapper {
+            let (exec_masked, exec_byte_map) = normalize_masked_for_exec(&ml);
+            for m in pattern.find_iter(&exec_masked) {
+                if let Some(masked_cmd_start) = exec_match_in_masked(&exec_masked, m, mode) {
+                    if let Some(&orig_start) = exec_byte_map.get(masked_cmd_start) {
+                        let abs_start = line_start + orig_start;
+                        let mut match_state = line_start_state.clone();
+                        scan_quote_and_backtick(&raw_line[..orig_start], &mut match_state);
+                        events.push(OwnedWalkEvent::Direct {
                             line_nr,
-                            wrapper_abs_start: line_start + trimmed_offset,
-                            peeled: peeled.to_string(),
+                            abs_start,
+                            started_in_backtick: match_state.unquoted.in_bt,
                         });
                     }
                 }
             }
 
-            if ends_in_quote && pending_quote.is_none() {
-                if let Some(last_seg) = segs.last() {
-                    let trimmed = last_seg.trim_start_matches([' ', '\t']);
-                    let trimmed_offset = trimmed.as_ptr() as usize - raw_line.as_ptr() as usize;
-                    pending_quote = Some(PendingQuote {
-                        start_line: line_nr,
-                        abs_start: line_start + trimmed_offset,
-                        buf: trimmed.to_string(),
-                    });
+            // Substitutions inside double quotes execute but are masked out above.
+            {
+                let top_is_cmd_subst = first_dq_cmd_subst_index(&line_start_state).is_some();
+                for (inner_orig, inner) in &ml.dq_inners {
+                    if *inner_orig == 0 && top_is_cmd_subst && depth < 32 {
+                        // Fragment is command-substitution code on this line.
+                        let key = first_dq_cmd_subst_index(&line_start_state).unwrap_or(usize::MAX);
+                        let mut child = self.take_child(key);
+                        let mut sub_events = Vec::new();
+                        child.scan(inner, pattern, mode, &mut sub_events, depth + 1);
+                        self.store_child(key, child);
+                        for ev in sub_events {
+                            events.push(ev.remap(line_start, line_nr, false));
+                        }
+                    } else {
+                        let open_key = first_dq_cmd_subst_index(&lex_state);
+                        collect_dq_inner_events(
+                            inner,
+                            line_start + inner_orig,
+                            line_nr,
+                            &mut DqInnerCtx {
+                                pattern,
+                                mode,
+                                depth,
+                                events,
+                                active_child: &mut self.active_child,
+                                open_key,
+                            },
+                        );
+                    }
+                }
+            }
+
+            if mode != Mode::NoPeel {
+                let active_line = &raw_line[..ml.active_len];
+                let tail_start = ml.unquoted_tail_start.min(ml.active_len);
+                let tail = &active_line[tail_start..];
+                let segs = split_unquoted_separators(tail);
+                let ends_in_quote = !lex_state.quote_stack.is_empty();
+                let complete_count = if ends_in_quote {
+                    segs.len().saturating_sub(1)
+                } else {
+                    segs.len()
+                };
+
+                let mut seg_start_idx = 0usize;
+                if started_in_quote {
+                    if let Some(mut pq) = pending_quote.take() {
+                        pq.buf.push('\n');
+                        pq.buf.push_str(&raw_line[..ml.unquoted_tail_start]);
+                        if let Some(first_tail_seg) = segs.first() {
+                            pq.buf.push_str(first_tail_seg);
+                        }
+                        seg_start_idx = 1;
+                        if segs.len() == 1 && ends_in_quote {
+                            pending_quote = Some(pq);
+                        } else {
+                            let trimmed = trim(&pq.buf);
+                            if !trimmed.is_empty() {
+                                let peeled = peel_wrapper(trimmed);
+                                if peeled != trimmed {
+                                    let trim_lead =
+                                        trimmed.as_ptr() as usize - pq.buf.as_ptr() as usize;
+                                    events.push(OwnedWalkEvent::Wrapper {
+                                        line_nr: pq.start_line,
+                                        wrapper_abs_start: pq.abs_start + trim_lead,
+                                        peeled: peeled.to_string(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if seg_start_idx < complete_count {
+                    for wseg in &segs[seg_start_idx..complete_count] {
+                        let trimmed = trim(wseg);
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let peeled = peel_wrapper(trimmed);
+                        if peeled != trimmed {
+                            let trimmed_offset =
+                                trimmed.as_ptr() as usize - raw_line.as_ptr() as usize;
+                            events.push(OwnedWalkEvent::Wrapper {
+                                line_nr,
+                                wrapper_abs_start: line_start + trimmed_offset,
+                                peeled: peeled.to_string(),
+                            });
+                        }
+                    }
+                }
+
+                if ends_in_quote && pending_quote.is_none() {
+                    if let Some(last_seg) = segs.last() {
+                        let trimmed = last_seg.trim_start_matches([' ', '\t']);
+                        let trimmed_offset = trimmed.as_ptr() as usize - raw_line.as_ptr() as usize;
+                        pending_quote = Some(PendingQuote {
+                            start_line: line_nr,
+                            abs_start: line_start + trimmed_offset,
+                            buf: trimmed.to_string(),
+                        });
+                    }
+                }
+            }
+
+            update_extglob_from_line(raw_line, &ml, &mut lex_state);
+
+            pending_delims.extend(heredoc_pendings(&ml, &line_start_state, raw_line));
+            // Bash starts the heredoc body only after the logical line ends:
+            // a trailing `\`, or a quote/substitution construct opened after
+            // the operator and still unclosed, keeps this line command line.
+            let ready = pending_delims
+                .front()
+                .is_some_and(|pending| heredoc_ready(pending, &lex_state));
+            if ready {
+                if let Some(pending) = pending_delims.pop_front() {
+                    delim = pending.delim;
+                    indoc = true;
+                    clear_lex_line_cont(&mut lex_state);
                 }
             }
         }
-
-        update_extglob_from_line(raw_line, &ml, &mut lex_state);
-
-        if let Some(d) = detect_heredoc(&ml) {
-            pending_delims.push_back(d);
-        }
-        // Bash joins continuations before the heredoc body starts, so a
-        // heredoc line ending in `\` stays command line.
-        if !lex_line_continued(&lex_state) {
-            if let Some(d) = pending_delims.pop_front() {
-                delim = d;
-                indoc = true;
-                clear_lex_line_cont(&mut lex_state);
-            }
-        }
+        self.indoc = indoc;
+        self.delim = delim;
+        self.pending_delims = pending_delims;
+        self.lex_state = lex_state;
+        self.pending_quote = pending_quote;
     }
 }
 
@@ -3427,5 +3737,175 @@ mod tests {
         assert_eq!(segs.len(), 1);
         assert!(segs[0].starts_with("gh pr create --title x"));
         assert!(!segs[0].contains("--draft"));
+    }
+
+    #[test]
+    fn regression_round7_a_heredoc_pending_waits_for_closing_line() {
+        for cmd in [
+            "cat <<EOF \"abc\ndef\"; gh pr create --title x\nEOF\n",
+            "cat <<EOF \"abc\ndef\" \\\n; gh pr create --title x\nEOF\n",
+            "cat <<EOF 'abc\ndef'; gh pr create --title x\nEOF\n",
+            "cat <<EOF $(echo abc\ndef); gh pr create --title x\nEOF\n",
+            "cat <<EOF \"$(echo abc\ndef)\"; gh pr create --title x\nEOF\n",
+            "cat <<EOF ${x:-abc\ndef}; gh pr create --title x\nEOF\n",
+            "cat <<EOF \"${x:-abc\ndef}\"; gh pr create --title x\nEOF\n",
+            "cat <<EOF `echo abc\ndef`; gh pr create --title x\nEOF\n",
+            "cat <<EOF \"abc\ndef\nghi\"; gh pr create --title x\nEOF\n",
+            "cat <<EOF \"abc\ndef $(echo p\nq); gh pr create --title x\nEOF\n",
+            "echo $(cat <<EOF \"abc\ndef\"; gh pr create --title x\nEOF\n)\n",
+            "cat <<EOF $((1 +\n2)); gh pr create --title x\nEOF\n",
+            "shopt -s extglob\ncat <<EOF; echo @(abc\ndef); gh pr create --title x\nEOF\n",
+        ] {
+            assert_eq!(
+                extract_exec_segments(cmd, CREATE),
+                vec!["gh pr create --title x".to_string()],
+                "cmd={cmd:?}"
+            );
+        }
+        assert_eq!(
+            extract_exec_segments(
+                "cat <<EOF \"abc\ndef\"\ngh pr create --title BODY\nEOF\ngh pr create --title AFTER\n",
+                CREATE
+            ),
+            vec!["gh pr create --title AFTER".to_string()]
+        );
+        assert_eq!(
+            cmdpos_line(
+                "cat <<EOF \"abc\ndef\"\ngh pr create --title BODY\nEOF\ngh pr create --title AFTER\n",
+                CREATE,
+                Mode::Execute
+            ),
+            Some(5)
+        );
+        // Heredoc opened inside $(...): the ancestor frame must not delay
+        // the body, so the body line stays skipped.
+        assert_eq!(
+            extract_exec_segments("echo $(cat <<EOF\ngh pr create --title x\nEOF\n)\n", CREATE),
+            Vec::<String>::new()
+        );
+        // A construct opened after the operator inside $(...) does delay it.
+        assert_eq!(
+            extract_exec_segments(
+                "echo $(cat <<EOF $(echo abc\necho def); gh pr create --title x\nHEREDOCBODY\nEOF\n)\n",
+                CREATE
+            ),
+            vec!["gh pr create --title x".to_string()]
+        );
+        // A second heredoc opened on the closing line queues after the first.
+        assert_eq!(
+            extract_exec_segments(
+                "cat <<EOF \"abc\ndef\" <<B; gh pr create --title x\nEOF\nB\n",
+                CREATE
+            ),
+            vec!["gh pr create --title x".to_string()]
+        );
+        // Grammar frames opened after the operator do not delay the body:
+        // bash consumes the body right after the opener line.
+        assert_eq!(
+            extract_exec_segments(
+                "cat <<EOF; (echo abc\ngh pr create --title x\nEOF\n); echo hi\n",
+                CREATE
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn regression_round7_b_heredoc_inside_dq_substitution_body_skipped() {
+        for cmd in [
+            "echo \"$(cat <<EOF\ngh pr create --title x\nEOF\n)\"\n",
+            "echo \"$(cat <<EOF \\\n; echo hi\ngh pr create --title x\nEOF\n)\"\n",
+            "echo \"$(echo \"$(cat <<EOF\ngh pr create --title x\nEOF\n)\")\"\n",
+            "echo \"${x:-$(cat <<EOF\ngh pr create --title x\nEOF\n)}\"\n",
+            "echo \"$(cat <<'EOF'\ngh pr create --title x\nEOF\n)\"\n",
+        ] {
+            assert_eq!(
+                extract_exec_segments(cmd, CREATE),
+                Vec::<String>::new(),
+                "cmd={cmd:?}"
+            );
+        }
+        // Closing line inside the DQ substitution is still code.
+        assert_eq!(
+            extract_exec_segments(
+                "echo \"$(cat <<EOF \"abc\ndef\"; gh pr create --title x\nEOF\n)\"\n",
+                CREATE
+            ),
+            vec!["gh pr create --title x".to_string()]
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "echo \"$(cat <<EOF \"abc\\\ndef\"; gh pr create --title x\nEOF\n)\"\n",
+                CREATE
+            ),
+            vec!["gh pr create --title x".to_string()]
+        );
+        // After the substitution/heredoc ends, later code is seen again.
+        assert_eq!(
+            extract_exec_segments(
+                "echo \"$(cat <<EOF\ngh pr create --title x\nEOF\n)\"\ngh pr create --title y\n",
+                CREATE
+            ),
+            vec!["gh pr create --title y".to_string()]
+        );
+        // Two sequential DQ substitutions with heredocs do not share state.
+        assert_eq!(
+            extract_exec_segments(
+                "echo \"$(cat <<A\ngh pr create --title a\nA\n)\"\necho \"$(cat <<B\ngh pr create --title b\nB\n)\"\ngh pr create --title c\n",
+                CREATE
+            ),
+            vec!["gh pr create --title c".to_string()]
+        );
+        // Substitution opened on a later line of a multiline DQ.
+        assert_eq!(
+            extract_exec_segments(
+                "echo \"foo\n$(cat <<EOF\ngh pr create --title x\nEOF\n)\"\n",
+                CREATE
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn regression_round7_c_two_heredocs_on_one_line() {
+        let cmd = "cat <<A <<B\ngh pr create --title x\nA\ngh pr create --title x\nB\ngh pr create --title x\n";
+        assert_eq!(cmdpos_line(cmd, CREATE, Mode::Execute), Some(6));
+        assert_eq!(
+            extract_exec_segments(cmd, CREATE),
+            vec!["gh pr create --title x".to_string()]
+        );
+        let three =
+            "cat <<A <<B <<C\ngh pr create --title x\nA\ngh pr create --title x\nB\ngh pr create --title x\nC\ngh pr create --title x\n";
+        assert_eq!(cmdpos_line(three, CREATE, Mode::Execute), Some(8));
+    }
+
+    #[test]
+    fn regression_round7_e_whole_line_dq_subst_segment_not_duplicated() {
+        for cmd in [
+            "echo \"$(gh pr create --title x)\"",
+            "\"$(gh pr create --title x)\"",
+            "echo \"$(gh pr create --title x)\" # comment",
+            "x=\"$(gh pr create --title x)\"",
+        ] {
+            assert_eq!(
+                extract_exec_segments(cmd, CREATE),
+                vec!["gh pr create --title x".to_string()],
+                "cmd={cmd:?}"
+            );
+        }
+        assert_eq!(
+            extract_exec_segments(
+                "\"$(gh pr create --title x; gh pr create --title y)\"",
+                CREATE
+            ),
+            vec![
+                "gh pr create --title x".to_string(),
+                "gh pr create --title y".to_string()
+            ]
+        );
+        assert_eq!(
+            extract_exec_segments("`gh pr create --title x`", CREATE),
+            vec!["gh pr create --title x".to_string()]
+        );
     }
 }
