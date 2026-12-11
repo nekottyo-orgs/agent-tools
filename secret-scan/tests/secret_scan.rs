@@ -96,7 +96,8 @@ fn policy_json() -> Value {
                 {"paths": ["docs/**"], "classes": ["net-*"]},
                 {"paths": ["notes/**"], "classes": ["net-mac/mac"]},
                 {"paths": ["extra/**"], "classes": ["credential/generic"]},
-                {"paths": ["wild/**"], "classes": ["net-*/mac"]}
+                {"paths": ["wild/**"], "classes": ["net-*/mac"]},
+                {"paths": ["jdbc/**"], "classes": ["db-credential/jdbc"]}
             ]}
         },
         "entropy": {
@@ -304,7 +305,8 @@ mod net_ipv4 {
             c("URL 内の /33 パス", "https://34.117.59.81/33/users", "ipv4"),
             c("userinfo 付き URL の末尾数字パス (https://user:pass@.../10)", "https://alice:s3cr3t@34.117.59.81/10", "ipv4"),
             c("userinfo 付き URL の末尾 /0 (redis://default@.../0)", "redis://default@34.117.59.81/0", "ipv4"),
-            c("空ユーザー名 userinfo 付き URL の末尾 /0 (redis://:pw@.../0)", "redis://:mysecretpw@34.117.59.81/0", "ipv4"),
+            c("空ユーザー名 userinfo 付き URL の末尾 /0 (redis://:pw@.../0)", cat(&["redis", "://:", "mysecretpw", "@", "34.117", ".59.81/0"]), "ipv4,url"),
+            c("空ユーザー名 userinfo 付き HTTPS URL の末尾 /0 (https://:pw@.../0)", cat(&["https", "://:", "mysecretpw", "@", "34.117", ".59.81/0"]), "ipv4"),
             c("スキーム無し IPv4 の数字パス (/10/users)", "34.117.59.81/10/users", "ipv4"),
             c("スキーム無し IPv4 の拡張子付き数字パス (/10.json)", "34.117.59.81/10.json", "ipv4"),
             c("スキーム無し IPv4 のクエリ付き数字パス (/10?v=1)", "34.117.59.81/10?v=1", "ipv4"),
@@ -487,15 +489,49 @@ mod db_credential {
 
     fn cases() -> Vec<Case> {
         let pw = gen(ALNUM, 12, 91);
+        let pw6 = gen(ALNUM, 6, 404);
+        let pw128 = gen(ALNUM, 128, 93);
+        let pw129 = gen(ALNUM, 129, 94);
+        let pw160 = gen(ALNUM, 160, 95);
+        let pw_ss = cat(&["Xy9kLm2p", "Q7rS4t"]);
+        let pw_bs = cat(&["Xy9!kL\\", "m2pQ7rS4t"]);
+        let pw_my = cat(&["my_", "9xK2mP4q", "R6sT8uV0"]);
         vec![
             c("password 付き接続 URL", format!("DSN=postgres://appuser:{pw}@db.example.test:5432/app"), "url"),
             c("password 付き接続 URL (mysql)", format!("DSN=mysql://appuser:{pw}@db.example.test:3306/app"), "url"),
             c("password 付き接続 URL (redis、user は default)", format!("REDIS=redis://default:{pw}@cache.example.test:6379/0"), "url"),
             c("password 付き接続 URL (mongodb+srv)", format!("URI=mongodb+srv://appuser:{pw}@c.example.test/app"), "url"),
+            // SS-6: 空ユーザー名・+driver スキーム・128 文字超パスワード
+            c("SS-6: 空ユーザー名の redis URL", cat(&["redis", "://:", &pw_ss, "@cache.example.test:6379/0"]), "url"),
+            c("SS-6: +driver スキーム (postgresql+psycopg2)", cat(&["postgresql+psycopg2", "://app:", &pw_ss, "@db.example.test:5432/main"]), "url"),
+            c("SS-6 対照: +driver スキームでポート直後のクエリは password にしない", "postgresql+psycopg2://db:5432?application_name=worker@cache.test", "none"),
+            c("SS-6: 生の # を含む実パスワードは撃つ (ポート様の数字が先頭でも後続が query 形でなければ)", cat(&["postgresql", "://app:", "Xy9#kL2m", "Qr7sT4@db.example.test/main"]), "url"),
+            c("SS-6: 数字始まりで生の # を含む実パスワードは撃つ", cat(&["postgresql", "://app:", "2#Xy9kLm", "Qr7sT4@db.example.test/main"]), "url"),
+            c("SS-6: 数字始まりで生の ? を含む実パスワードは撃つ", cat(&["postgresql", "://app:", "2?Xy9kLm", "Qr7sT4@db.example.test/main"]), "url"),
+            c("SS-6: +driver スキーム (mysql+pymysql)", cat(&["mysql+pymysql", "://app:", &pw_ss, "@db.example.test:3306/main"]), "url"),
+            c("SS-6: +driver スキーム (mssql+pyodbc)", cat(&["mssql+pyodbc", "://app:", &pw_ss, "@db.example.test:1433/main"]), "url"),
+            c("SS-6 境界: 6 文字の password は撃つ", cat(&["postgresql", "://app:", &pw6, "@db.example.test:5432/main"]), "url"),
+            c("SS-6 境界: 128 文字の password は撃つ", cat(&["postgresql", "://app:", &pw128, "@db.example.test:5432/main"]), "url"),
+            c("SS-6 境界: 129 文字の password は撃つ", cat(&["postgresql", "://app:", &pw129, "@db.example.test:5432/main"]), "url"),
+            c("SS-6: 160 文字の password は撃つ", cat(&["postgresql", "://app:", &pw160, "@db.example.test:5432/main"]), "url"),
             c("JDBC の password= パラメータ", format!("jdbc:postgresql://db.example.test:5432/app?user=app&password={pw}"), "jdbc"),
             c("DB の password 環境変数", format!("export PGPASSWORD={pw}"), "env"),
             c("DB の password 環境変数 (クォート付き)", format!(r#"POSTGRES_PASSWORD="{pw}""#), "env"),
+            // SS-2: バックスラッシュ単体・単発 \n/\r/\t・my_ + ランダム値・$ 始まり実パスワード
+            c("SS-2: バックスラッシュを含む PGPASSWORD は撃つ", cat(&["PG", "PASSWORD=", &pw_bs]), "env"),
+            c("SS-2: バックスラッシュを含む MYSQL_PWD は撃つ", cat(&["MYSQL_", "PWD=", &pw_bs]), "env"),
+            c("SS-2: 単発 \\n を含む PGPASSWORD は撃つ", cat(&["PG", "PASSWORD=", "Xy9!kL\\n", "2pQ7rS4t"]), "env"),
+            c("SS-2: 単発 \\r を含む PGPASSWORD は撃つ", cat(&["PG", "PASSWORD=", "Xy9!kL\\r", "2pQ7rS4t"]), "env"),
+            c("SS-2: 50 文字 + 単発 \\n の PGPASSWORD は撃つ", cat(&["PG", "PASSWORD=", "Xy9!kL\\n", "2pQ7rS4tU6vW8xY0zA2bC4dE6fG8hI0jK2lM4nO6pQ8"]), "env"),
+            c("SS-2: 単発 \\n を含む redis URL は撃つ", cat(&["redis", "://:", "Xy9!kL\\n", "2pQ7rS4t@cache.example.test:6379/0"]), "url"),
+            c("SS-1: $ 始まりの redis URL は撃つ", cat(&["redis", "://:", "$Xy9!kL2m", "P4qR6sT8@cache.example.test:6379/0"]), "url"),
+            c("SS-2: my_ + ランダム値の POSTGRES_PASSWORD は撃つ", cat(&["POSTGRES_", "PASSWORD=", &pw_my]), "env"),
+            c("SS-2: my_ + ランダム値の MYSQL_PWD は撃つ", cat(&["MYSQL_", "PWD=", &pw_my]), "env"),
             c("password 無しの接続 URL", "DSN=postgres://readonly@replica.example.test:5432/analytics", "none"),
+            c("SS-6 対照: password 無しの redis URL", "redis://localhost:6379/0", "none"),
+            c("SS-6 対照: password 無しの postgresql URL", "postgresql://app@host/db", "none"),
+            c("SS-6 対照: 空ユーザー名でも 5 文字以下の password は撃たない", "redis://:Ab3dE@cache.example.test:6379/0", "none"),
+            c("SS-6 対照: 空ユーザー名でも低エントロピー password は撃たない", "redis://:aaaaaaaaaa@cache.example.test:6379/0", "none"),
             c("プレースホルダ password", "DSN=mysql://user:password@localhost:3306/dbname", "none"),
             c("変数展開の password", "DSN=postgres://user:${DB_PASSWORD}@host/db", "none"),
             c("検出器のパターンソース行", r#"    (r'(?i)(mysql://)\\S+:\\S+@', "MySQL Connection String"),"#, "none"),
@@ -504,6 +540,10 @@ mod db_credential {
             c("JDBC のプレースホルダ password", "jdbc:postgresql://db.example.test/app?password=changeme", "none"),
             c("環境変数の変数展開", "DB_PASSWORD=${DB_PASSWORD}", "none"),
             c("環境変数のプレースホルダ", "POSTGRES_PASSWORD=password", "none"),
+            c("SS-2 対照: 複数の \\n を含む PGPASSWORD は除外する", r"PGPASSWORD=foo\nbar\nbaz\nqux", "none"),
+            c("SS-2 対照: 複数の \\r を含む PGPASSWORD は除外する", r"PGPASSWORD=foo\rbar\rbaz\rqux", "none"),
+            c("SS-2 対照: 複数の \\t を含む PGPASSWORD は除外する", r"PGPASSWORD=foo\tbar\tbaz\tqux", "none"),
+            c("SS-2 対照: my_password はプレースホルダとして除外する", "POSTGRES_PASSWORD=my_password", "none"),
         ]
     }
     stop_pass!();
@@ -514,19 +554,180 @@ mod credential_generic {
 
     fn cases() -> Vec<Case> {
         let v = gen(ALNUM, 24, 101);
+        let v15 = gen(ALNUM, 15, 102);
+        let v16 = gen(ALNUM, 16, 102);
+        let tok_ss = cat(&["9xK2mP4q", "R6sT8uV0", "wX2yZ4"]);
+        let sym_pw = cat(&["P@ssw0rd!", "9xK2mP4q#"]);
+        let mid_ex = cat(&["9xK2", "example", "8mP4qR6"]);
+        let long_your = format!("your_{}", gen(ALNUM, 35, 105));
+        let short_your = format!("your_{}", gen(ALNUM, 34, 105));
+        let rhs_secret = cat(&["Qm7Xw2Kp9", "Ls4Vd8Nh3Jt"]);
         vec![
             // (?i) のスコープ事故で検出が silent に死ぬのを検知する回帰。必ず陽性ケースを置く
             c("汎用代入層の陽性", format!(r#"password: "{v}""#), "generic"),
             c("汎用代入層の陽性 (シングルクォート、api_key)", format!("api_key = '{v}'"), "generic"),
             c("汎用代入層の陽性 (大文字キー名)", format!(r#"CLIENT_SECRET="{v}""#), "generic"),
+            // SS-1: 接頭辞・接尾辞付き変数名、camelCase、非クォート代入、記号入りパスワード
+            c("SS-1: 接頭辞付き OPENAI_API_KEY", cat(&["OPENAI_API_", "KEY=", "\"", &tok_ss, "\""]), "generic"),
+            c("SS-1: 接頭辞・接尾辞付き STRIPE_SECRET_KEY", cat(&["STRIPE_SECRET_", "KEY=", "\"", &tok_ss, "\""]), "generic"),
+            c("SS-1: camelCase 変数名 myApiKey", cat(&["myApi", "Key = ", "\"", &tok_ss, "\""]), "generic"),
+            c("SS-1: camelCase 変数名 secretKey", cat(&["secret", "Key = ", "\"", &tok_ss, "\""]), "generic"),
+            c("SS-1: 非クォート代入 (.env 形式)", cat(&["API_", "KEY=", &tok_ss]), "generic"),
+            c("SS-1: 非クォート代入 (空白区切り)", format!("token = {v}"), "generic"),
+            c("SS-1: 記号入りパスワード (!@#)", cat(&["pass", "word = ", "\"", &sym_pw, "\""]), "generic"),
+            c("SS-1: 記号入りパスワード ($%^&*~?)", cat(&["pass", "word = ", "\"Xy9$kL%2p^Q7&", "rS*4t~8u?Z\""]), "generic"),
+            c("SS-1: $ 始まりパスワード (ダブルクォート)", cat(&["pass", "word = ", "\"$Xy9!kL2m", "P4qR6sT8\""]), "generic"),
+            c("SS-1: シングルクォート 16 文字境界", cat(&["api_", "key = '", &v16, "'"]), "generic"),
+            c("SS-1: シングルクォート全記号 (!@#$%^&*~?\\)", cat(&["api_", "key = '", "Xy9!@kL#2$p%Q7", "^r&S*4t~?8\\m'"]), "generic"),
+            c("SS-1: $ 始まりパスワード (シングルクォート)", cat(&["pass", "word = '", "$uperS3cret", "!9xK2'"]), "generic"),
+            c("SS-1: バッククォート囲み代入 (JS template literal)", cat(&["const api", "Key = `", &tok_ss, "`;"]), "generic"),
+            c("SS-1: $ 始まりパスワード (非クォート)", cat(&["OPENAI_API_", "KEY=$Xy9!kL2m", "P4qR6sT8"]), "generic"),
+            c("SS-1: 非クォート全記号 (!@#$%^&*~?\\)", cat(&["API_", "KEY=Xy9!@kL#2$p%Q7", "^r&S*4t~?8\\m"]), "generic"),
+            c("SS-1: 非クォート末尾空白先読み (コメント前)", cat(&["API_", "KEY=", &tok_ss, " # inline comment"]), "generic"),
+            c("SS-1: 非クォート末尾シングルクォート先読み", cat(&["sh -c 'API_", "KEY=", &tok_ss, "'"]), "generic"),
+            c("SS-1: Markdown インラインコード (バッククォート先読み)", cat(&["Run `OPENAI_API_", "KEY=", &tok_ss, "` locally"]), "generic"),
+            c("SS-1: シェルパイプ先読み (|)", cat(&["API_", "KEY=", &tok_ss, "|tee out.log"]), "generic"),
+            c("SS-1: Go 短縮宣言 (:=)", cat(&["api", "Key := \"", &tok_ss, "\""]), "generic"),
+            c("SS-1 境界: 16 文字の非クォート値", cat(&["API_", "KEY=", &v16]), "generic"),
+            c("SS-1 境界: 16 文字の接頭辞付きクォート値", cat(&["OPENAI_API_", "KEY=", "\"", &v16, "\""]), "generic"),
+            // SS-2: バックスラッシュ単体、単発 \n/\r/\t、my_ + ランダム値、途中の偶然一致、40 文字境界
+            c("SS-2: バックスラッシュを含むパスワード", cat(&["pass", "word = ", "\"Xy9!kL\\", "m2pQ7rS4t\""]), "generic"),
+            c("SS-2: 単発 \\n を含むパスワードは除外しない", cat(&["pass", "word = ", "\"Xy9!kL\\n", "2pQ7rS4t\""]), "generic"),
+            c("SS-2: 単発 \\t を含む非クォート秘密は除外しない", cat(&["API_", "SECRET=Xy9!kL\\t", "2pQ7rS4t"]), "generic"),
+            c("SS-2: 50 文字 + 単発 \\n のパスワードは除外しない", cat(&["pass", "word = ", "\"Xy9!kL\\n", "2pQ7rS4tU6vW8xY0zA2bC4dE6fG8hI0jK2lM4nO6pQ8\""]), "generic"),
+            c("SS-2: 40 文字以上では複数 \\n/\\t でも除外しない", cat(&["pass", "word = ", "\"Xy9!kL\\n", "2pQ7rS4t\\t8uV0wX2yZ4aB6cD8eF0gH2iJ4kL6mN8oP0\""]), "generic"),
+            c("SS-2: my_ + ランダム値のパスワード", cat(&["pass", "word = ", "\"my_", "9xK2mP4q", "R6sT8uV0\""]), "generic"),
+            c("SS-2: ランダム文字列途中の example は除外しない", cat(&["pass", "word = ", "\"", &mid_ex, "\""]), "generic"),
+            c("SS-2: 片側のみ区切りの example は除外しない (後続境界)", cat(&["pass", "word = ", "\"9xK2_example", "8mP4qR6\""]), "generic"),
+            c("SS-2 境界: 40 文字以上では先頭 your_ でも除外しない", cat(&["API_", "KEY=", &long_your]), "generic"),
+            c("FP 抑止対照: クォート付き snake_case パスフレーズは撃つ", cat(&["pass", "word = ", "\"amber_velvet_", "quartz_harbor\""]), "generic"),
+            c("FP 抑止対照: クォート付きドット区切り値は撃つ", cat(&["api_", "key = ", "\"alpha.bravo.", "charlie.delta\""]), "generic"),
+            c("FP 抑止対照: クォート付きスラッシュ区切りパスフレーズは撃つ", cat(&["pass", "word = ", "\"amber/velvet/", "quartz/harbor\""]), "generic"),
+            c("FP 抑止対照: クォート付き先頭スラッシュ値 (非 OS パス) は撃つ", cat(&["pass", "word = ", "\"/alpha/bravo/", "charlie/delta\""]), "generic"),
+            c("FP 抑止対照: secret_id でもランダム値は撃つ", cat(&["secret_", "id = \"9xK2mP4q", "R6sT8uV0\""]), "generic"),
+            c("FP 抑止対照: ドット区切りランダム hex トークン (v1.<hex>) は撃つ", cat(&["api_", "key = v1.", "a9f3e8c2d4b60175"]), "generic"),
+            c("FP 抑止対照: ドット区切りランダム英数字 (prod.<rand>) は撃つ", cat(&["tok", "en = prod.", "k9x2m4p6q8r0s2t4"]), "generic"),
+            c("FP 抑止対照: ドット区切り末尾長数字列 (prod.<alpha><digits>) は撃つ", cat(&["tok", "en = prod.", "abcdef1234567890"]), "generic"),
+            // negative control (誤検知抑制)
             c("プレースホルダ値", r#"api_key = "YOUR_API_KEY_HERE""#, "none"),
             c("変数展開値", r#"password = "${DB_PASSWORD}""#, "none"),
+            c("SS-2 対照: 40 文字以上の変数展開 (${...}) も除外する", r#"password = "${SOME_VERY_LONG_ENV_VARIABLE_NAME_FOR_PROD}""#, "none"),
+            c("SS-2 対照: 40 文字以上の山括弧 (<...>) も除外する", r#"password = "<replace-with-very-long-placeholder-secret-value>""#, "none"),
             c("低エントロピー値", r#"token = "aaaaaaaaaaaaaaaaaaaa""#, "none"),
             c("環境変数名そのもの", r#"secret = "SOME_ENV_VAR_NAME""#, "none"),
-            c("15 文字以下の値は撃たない", format!(r#"secret = "{}""#, gen(ALNUM, 15, 102)), "none"),
-            c("クォート無しの代入は撃たない", format!("token = {v}"), "none"),
-            c("my_ で始まる値はプレースホルダ", format!(r#"password: "my_{}""#, gen(ALNUM, 20, 103)), "none"),
-            c("example を含む値はプレースホルダ", format!(r#"api_key = "example{}""#, gen(ALNUM, 20, 104)), "none"),
+            c("15 文字以下の値は撃たない", format!(r#"secret = "{v15}""#), "none"),
+            c("SS-1 境界: 15 文字のシングルクォート値は撃たない", cat(&["api_", "key = '", &v15, "'"]), "none"),
+            c("SS-1 境界: 15 文字の非クォート値は撃たない", cat(&["API_", "KEY=", &v15]), "none"),
+            c("SS-1 境界: 15 文字の接頭辞付きクォート値は撃たない", cat(&["OPENAI_API_", "KEY=", "\"", &v15, "\""]), "none"),
+            c("SS-2 対照: your_password_here_x はプレースホルダ", r#"password = "your_password_here_x""#, "none"),
+            c("SS-2 対照: redacted_api_key_value はプレースホルダ", "API_KEY=redacted_api_key_value", "none"),
+            c("SS-2 対照: value-redacted-here はプレースホルダ", r#"api_key = "value-redacted-here""#, "none"),
+            c("SS-2 対照: value-fake-here-xx はプレースホルダ", r#"api_key = "value-fake-here-xx""#, "none"),
+            c("SS-2 対照: value-dummy-here-x はプレースホルダ", r#"api_key = "value-dummy-here-x""#, "none"),
+            c("SS-2 対照: value-placeholder-x はプレースホルダ", r#"api_key = "value-placeholder-x""#, "none"),
+            c("SS-2 対照: value-removed-here はプレースホルダ", r#"api_key = "value-removed-here""#, "none"),
+            c("SS-2 対照: value-hidden-here-x はプレースホルダ", r#"api_key = "value-hidden-here-x""#, "none"),
+            c("SS-2 対照: value-changeme-here はプレースホルダ", r#"api_key = "value-changeme-here""#, "none"),
+            c("SS-2 対照: my_secret_password はプレースホルダ", r#"password = "my_secret_password""#, "none"),
+            c("SS-2 対照: my_local_secret_val はプレースホルダ (中間語)", r#"password = "my_local_secret_val""#, "none"),
+            c("SS-2 対照: my-secret-key-val はプレースホルダ (ハイフン)", r#"api_key = "my-secret-key-val""#, "none"),
+            c("SS-2 対照: example_token_value はプレースホルダ", r#"token = "example_token_value""#, "none"),
+            c("SS-2 対照: sample-secret-value はプレースホルダ", r#"secret = "sample-secret-value""#, "none"),
+            c("SS-2 対照: 先頭 example 始まりのプレースホルダ", format!(r#"api_key = "example{}""#, gen(ALNUM, 20, 104)), "none"),
+            c("SS-2 境界: 39 文字の your_ 始まりは除外する", cat(&["API_", "KEY=", &short_your]), "none"),
+            c("SS-2 対照: 複数の \\n を含むリテラル文字列は除外する", r#"password = "foo\nbar\nbaz\nqux""#, "none"),
+            c("SS-2 対照: 複数の \\r を含むリテラル文字列は除外する", r#"password = "foo\rbar\rbaz\rqux""#, "none"),
+            c("SS-2 対照: 複数の \\t を含むリテラル文字列は除外する", r#"password = "foo\tbar\tbaz\tqux""#, "none"),
+            c("SS-1 対照: 関数呼び出しは非クォート代入として撃たない", "token = generate_jwt_token(user)", "none"),
+            c("SS-1 対照: 括弧前に空白のある snake_case 関数呼び出しは撃たない", "token = generate_jwt_token (user)", "none"),
+            c("SS-1 対照: 注釈括弧が後続する非クォート実秘密は撃つ", cat(&["API_", "KEY=9xK2mP4qR6sT8uV0", " (prod)"]), "generic"),
+            c("SS-1 対照: URL 値はコロンで止まり撃たない", r#"api_key = "https://docs.fixture-corp.io/auth/reset""#, "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (ダブルクォート :)", r#"api_key = "a1B2c3D4:e5F6g7H8""#, "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (ダブルクォート ,)", r#"api_key = "a1B2c3D4,e5F6g7H8""#, "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (ダブルクォート ;)", r#"api_key = "a1B2c3D4;e5F6g7H8""#, "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (ダブルクォート ()", r#"api_key = "a1B2c3D4(e5F6g7H8""#, "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (ダブルクォート ))", r#"api_key = "a1B2c3D4)e5F6g7H8""#, "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (ダブルクォート <)", r#"api_key = "a1B2c3D4<e5F6g7H8""#, "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (ダブルクォート >)", r#"api_key = "a1B2c3D4>e5F6g7H8""#, "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (シングルクォート :)", r#"api_key = 'a1B2c3D4:e5F6g7H8'"#, "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (シングルクォート ,)", r#"api_key = 'a1B2c3D4,e5F6g7H8'"#, "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (シングルクォート ;)", r#"api_key = 'a1B2c3D4;e5F6g7H8'"#, "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (シングルクォート ()", r#"api_key = 'a1B2c3D4(e5F6g7H8'"#, "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (シングルクォート ))", r#"api_key = 'a1B2c3D4)e5F6g7H8'"#, "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (シングルクォート <)", r#"api_key = 'a1B2c3D4<e5F6g7H8'"#, "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (シングルクォート >)", r#"api_key = 'a1B2c3D4>e5F6g7H8'"#, "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (非クォート :)", "API_KEY=a1B2c3D4:e5F6g7H8", "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (非クォート ,)", "API_KEY=a1B2c3D4,e5F6g7H8", "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (非クォート ;)", "API_KEY=a1B2c3D4;e5F6g7H8", "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (非クォート ()", "API_KEY=a1B2c3D4(e5F6g7H8", "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (非クォート ))", "API_KEY=a1B2c3D4)e5F6g7H8", "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (非クォート <)", "API_KEY=a1B2c3D4<e5F6g7H8", "none"),
+            c("SS-1 対照: 構造区切り文字は撃たない (非クォート >)", "API_KEY=a1B2c3D4>e5F6g7H8", "none"),
+            // FP 抑止: 比較演算子 ==、語境界、CLI フラグ、非秘密接尾辞、属性参照・パス、バックトラック上限
+            c("FP 抑止: == 比較演算子は撃たない", "if password==expected_user_password", "none"),
+            c("FP 抑止: 空白付き == 比較演算子は撃たない", "if (password == expected_user_password && ok)", "none"),
+            c("FP 抑止: bypass は撃たない", r#"bypass_reason = "emergency-hotfix-deploy""#, "none"),
+            c("FP 抑止: passed は撃たない", r#"tests_passed = "integration_suite_v2_ok""#, "none"),
+            c("FP 抑止: passport は撃たない", r#"passport_strategy = "oauth2-google-strategy""#, "none"),
+            c("FP 抑止: PASSPORT 大文字も撃たない", r#"PASSPORT="A9b8C7d6E5f4G3h2""#, "none"),
+            c("FP 抑止: passthrough は撃たない", r#"passthrough_path = "/api/v1/internal/proxy""#, "none"),
+            c("FP 抑止: tokenizer は撃たない", r#"tokenizer = "meta-llama/Llama-3.1-8B""#, "none"),
+            c("FP 抑止: TOKENIZER 大文字も撃たない", r#"TOKENIZER="A9b8C7d6E5f4G3h2""#, "none"),
+            c("FP 抑止: design_token は撃たない", "design_token: primary-background-hover", "none"),
+            c("FP 抑止: secret-scan 出力行は撃たない", "secret-scan: error=bad_hunk_header", "none"),
+            c("FP 抑止: secret-scan ブランチ名は撃たない", "secret-scan: fix/secret-scan-rules-expand", "none"),
+            c("FP 抑止: CLI --password-file は撃たない", "--password-file=/etc/postgres/pgpass.conf", "none"),
+            c("FP 抑止: CLI --token-file は撃たない", "--token-file=/var/run/secrets/kubernetes.io/token", "none"),
+            c("FP 抑止: CLI --secret-scan-policy は撃たない", "--secret-scan-policy=/Users/alice/.config/secret-scan/policy.json", "none"),
+            // SS-4: クォート付き --password=<高エントロピー値> は検出し、--password-file は検出しない
+            c("SS-4: クォート付き CLI --password=<高エントロピー> を撃つ", cat(&["--pass", "word=\"Zx9Qw8", "Er7Ty6Ui5Op4\""]), "generic"),
+            c("SS-4: 引数として現れるクォート付き --password=<高エントロピー> を撃つ", cat(&["app --pass", "word=\"Zx9Qw8", "Er7Ty6Ui5Op4\""]), "generic"),
+            c("SS-4 対照: クォート付き --password-file=<パス> は撃たない", r#"--password-file="/etc/postgres/pgpass.conf""#, "none"),
+            c("FP 抑止: secretName は撃たない", "secretName: prod-app-tls-certificate", "none"),
+            c("FP 抑止: secretKeyRef は撃たない", "secretKeyRef: database-credentials-prod", "none"),
+            c("FP 抑止: secret_sha256 は撃たない", "secret_sha256 = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "none"),
+            c("FP 抑止: password_hash は撃たない", r#"password_hash = "sha256-9f86d081884c7d659a2feaa0c55ad015""#, "none"),
+            c("FP 抑止: token_type は撃たない", "token_type: authorization_code", "none"),
+            c("FP 抑止: token_endpoint_auth_method は撃たない", "token_endpoint_auth_method: client_secret_basic", "none"),
+            c("FP 抑止: api_key_header は撃たない", "api_key_header: X-Custom-Api-Key-Auth", "none"),
+            c("FP 抑止: password_policy は撃たない", r#"password_policy = "require-mixed-case-digits""#, "none"),
+            c("FP 抑止: secret_rules は撃たない", r#"const secret_rules = "secret-scan/src/secret_rules.rs";"#, "none"),
+            c("FP 抑止: process.env 参照は撃たない", "const apiKey = process.env.OPENAI_API_KEY", "none"),
+            c("FP 抑止: os.environ 参照は撃たない", "api_key = os.environ.OPENAI_API_KEY", "none"),
+            c("FP 抑止: config 属性参照は撃たない", "password = config.database.admin_pw", "none"),
+            c("FP 抑止: 数字接尾辞付き config 属性参照 (snake_case) は撃たない", "password = config.database.admin_pw2", "none"),
+            c("FP 抑止: 数字接尾辞付き config 属性参照 (camelCase) は撃たない", "password = config.database.adminPw2", "none"),
+            // SS-3: 前後をアンダースコアで囲んだ属性名 (Python の name mangling 風) も識別子
+            c("SS-3: __ で囲んだ config 属性参照は撃たない", "password = config.__database__.admin_pw", "none"),
+            c("SS-3: _ で囲んだ config 属性参照は撃たない", "password = config._database_.admin_pw", "none"),
+            // SS-5: 型注釈の PascalCase 型名は識別子であって秘密値ではない
+            c("SS-5: 型注釈の PascalCase 型名は撃たない", "token: OptionalSecurityToken = None", "none"),
+            c("SS-5: 型注釈の union 型名は撃たない", "token: OptionalSecurityToken | None = None", "none"),
+            c("SS-5 対照: 型注釈の外の PascalCase 値は撃つ", cat(&["token = Optional", "SecurityToken"]), "generic"),
+            // fix round 6 MUST-1: 型注釈でも代入先が秘密らしいリテラルなら撃つ (SS-5 の fail-open 防止)
+            c("MUST-1: 型注釈 + クォート付き秘密リテラル代入は撃つ", format!(r#"token: OptionalSecurityToken = "{rhs_secret}""#), "generic"),
+            c("MUST-1: 型注釈 union + クォート付き秘密リテラル代入は撃つ", format!(r#"token: OptionalSecurityToken | None = "{rhs_secret}""#), "generic"),
+            c("MUST-1: const 型注釈 + クォート付き秘密リテラル代入は撃つ", format!(r#"const token: OptionalSecurityToken = "{rhs_secret}";"#), "generic"),
+            c("MUST-1 変形: シングルクォートの秘密リテラル代入は撃つ", format!("token: OptionalSecurityToken = '{rhs_secret}'"), "generic"),
+            c("MUST-1 変形: クォートなしの秘密らしい代入は撃つ", format!("token: OptionalSecurityToken = {rhs_secret}"), "generic"),
+            c("MUST-1 変形: 空白なしの型注釈 + クォート付き秘密リテラル代入は撃つ", format!(r#"token: OptionalSecurityToken="{rhs_secret}""#), "generic"),
+            c("SS-5 維持: Swift 形式の nil 代入は撃たない", "let token: OptionalSecurityToken = nil", "none"),
+            c("SS-5 維持: 識別子だけの代入は撃たない", "token: OptionalSecurityToken = SomeLongTypeName", "none"),
+            c("SS-5 維持: 短いクォート文字列の代入は撃たない", r#"token: OptionalSecurityToken = "hello""#, "none"),
+            c("SS-5 維持: 関数呼び出しの代入は撃たない", "token: OptionalSecurityToken = get_optional_token()", "none"),
+            c("NIT-1: 空白なしの型注釈 + None 代入は撃たない", "token: OptionalSecurityToken=None", "none"),
+            c("NIT-1: 空白なしの union 型注釈 + None 代入は撃たない", "token: OptionalSecurityToken|None = None", "none"),
+            // SS-6: jdbc の免除が同じ行の generic 秘密まで巻き込んで消さない
+            c("SS-6: jdbc 免除時も隣接する generic 秘密を残す", cat(&["url=jdbc:postgresql://host/db?secret=Ab3Cd4", "Ef5Gh6Ij7K&password=Zx9Qw8", "Er7Ty6Ui5"]), "generic").at("example/docs", "jdbc/a.md"),
+            c("FP 抑止: self 属性参照は撃たない", "secret_key = self.config.signing_key", "none"),
+            c("FP 抑止: Terraform リソース参照は撃たない", "password = aws_secretsmanager_secret.db.id", "none"),
+            c("FP 抑止: Terraform var 参照は撃たない", "api_key = var.openai_api_key_secret", "none"),
+            c("FP 抑止: snake_case 識別子は撃たない", "token = current_auth_token", "none"),
+            c("FP 抑止: リソースパス (projects/...) は撃たない", r#"secret_id = "projects/my-proj/secrets/db-pass""#, "none"),
+            c("FP 抑止: 絶対パス (/etc/ssl/...) は撃たない", r#"tls_secret_key = "/etc/ssl/private/server.key""#, "none"),
+            c("FP 抑止: 長大トークンでバックトラック超過しない (pass-)", "pass-".repeat(400), "none"),
+            c("FP 抑止: 長大トークンでバックトラック超過しない (my_token_)", "my_token_".repeat(300), "none"),
+            c("FP 抑止: 長大トークンでバックトラック超過しない (英数字)", "AbCdEfGh".repeat(12500), "none"),
         ]
     }
     stop_pass!();
@@ -574,23 +775,23 @@ mod detection_rules {
             c("MAC のハイフン区切り (実 MAC)", "gw A4-83-E7-11-22-33 up", "mac"),
             c("対照: EXAMPLE を抜いた session token は止める", format!("aws_session_token={st}"), "aws-session-token"),
             c("対照: EXAMPLE を抜いた secret は止める", format!("aws_secret_access_key={xs}"), "aws-secret-key"),
-            // 誤検知を避ける境界 (止めない側)
-            c("AWS: EXAMPLE を含む secret はキー名付きでも通す", format!("aws_secret_access_key={}", replace_range(&xs, 20, 27, "EXAMPLE")), "none"),
-            c("AWS: EXAMPLE を含む XML <SecretAccessKey> は通す", format!("<SecretAccessKey>{}</SecretAccessKey>", replace_range(&xs, 20, 27, "EXAMPLE")), "none"),
-            c("AWS: EXAMPLE を含む session token は通す", format!("aws_session_token={}", replace_range(&st, 60, 67, "EXAMPLE")), "none"),
-            c("AWS 公式 docs の secret access key (キー名付き)", format!("aws_secret_access_key={doc_sec}"), "none"),
-            c("AWS 公式 docs の secret access key (XML)", format!("<SecretAccessKey>{doc_sec}</SecretAccessKey>"), "none"),
-            c("AWS 公式 docs の session token", format!("aws_session_token={doc_st}"), "none"),
+            // SS-2: 40 文字以上かつ途中一致のため、ランダム文字列内の EXAMPLE では除外しない
+            c("AWS: 40 文字の secret 途中に EXAMPLE があっても止める", format!("aws_secret_access_key={}", replace_range(&xs, 20, 27, "EXAMPLE")), "aws-secret-key"),
+            c("AWS: 40 文字の XML <SecretAccessKey> 途中に EXAMPLE があっても止める", format!("<SecretAccessKey>{}</SecretAccessKey>", replace_range(&xs, 20, 27, "EXAMPLE")), "aws-secret-xml"),
+            c("AWS: 120 文字の session token 途中に EXAMPLE があっても止める", format!("aws_session_token={}", replace_range(&st, 60, 67, "EXAMPLE")), "aws-session-token"),
+            c("AWS 公式 docs の secret access key (40 文字のため除外しない)", format!("aws_secret_access_key={doc_sec}"), "aws-secret-key"),
+            c("AWS 公式 docs の secret access key (XML、40 文字のため除外しない)", format!("<SecretAccessKey>{doc_sec}</SecretAccessKey>"), "aws-secret-xml"),
+            c("AWS 公式 docs の session token (100 文字以上のため除外しない)", format!("aws_session_token={doc_st}"), "aws-session-token"),
             c("Dynatrace: 桁数違いは撃たない", format!("Api-Token {dtc}.abc123.abcdefjhij1234567890"), "none"),
-            c("Datadog: 31 桁の 16 進は撃たない", format!("DD_API_KEY={}", &h32[..31]), "none"),
-            c("Datadog: 33 桁の 16 進は撃たない", format!("DD_API_KEY={h32}a"), "none"),
+            c("Datadog: 31 桁の 16 進は datadog-api-key では撃たない", format!("DD_API_KEY={}", &h32[..31]), "generic"),
+            c("Datadog: 33 桁の 16 進は datadog-api-key では撃たない", format!("DD_API_KEY={h32}a"), "generic"),
             c("Datadog: 41 桁の 16 進は撃たない (桁数の境界)", format!("DD_APP_KEY={h40}a"), "none"),
             c("Datadog: 低エントロピーの 16 進 (全部 0)", "DD_API_KEY=00000000000000000000000000000000", "none"),
             c("DD-API-KEY: 環境変数の参照は撃たない", "curl -H \"DD-API-KEY: ${DD_API_KEY}\" https://api.example.test/", "none"),
             c("DD-API-KEY: プレースホルダは撃たない", "DD-API-KEY: <your-api-key>", "none"),
-            c("DD-API-KEY: 33 桁の 16 進は撃たない", format!("DD-API-KEY: {h32}a"), "none"),
+            c("DD-API-KEY: 33 桁の 16 進は datadog-api-key では撃たない", format!("DD-API-KEY: {h32}a"), "generic"),
             c("DD-API-KEY: 低エントロピーの 16 進 (全部 0)", "DD-API-KEY: 00000000000000000000000000000000", "none"),
-            c("DATADOG_API_KEY: 31 桁の 16 進は撃たない", format!("DATADOG_API_KEY={}", &h32[..31]), "none"),
+            c("DATADOG_API_KEY: 31 桁の 16 進は datadog-api-key では撃たない", format!("DATADOG_API_KEY={}", &h32[..31]), "generic"),
             c("DATADOG_API_KEY: 環境変数の参照は撃たない", "DATADOG_API_KEY=${DATADOG_API_KEY}", "none"),
             c("DATADOG_API_KEY: 低エントロピーの 16 進 (全部 0)", "DATADOG_API_KEY=00000000000000000000000000000000", "none"),
             c("DD_APPLICATION_KEY: 41 桁の 16 進は撃たない", format!("DD_APPLICATION_KEY={h40}a"), "none"),
@@ -686,7 +887,8 @@ mod prefix_rules {
             c("npm: 35 桁は撃たない", format!("NPM={npm}{}", gen(ALNUM, 35, 321)), "none"),
             c("npm: 37 桁は撃たない (後ろの境界)", format!("NPM={npm}{}", gen(ALNUM, 37, 321)), "none"),
             c("gcp-api-key: 34 桁は撃たない", format!("key={aiza}{}", gen(URLSAFE, 34, 322)), "none"),
-            c("gcp-oauth-sec: 27 桁は撃たない", format!("client_secret: {}{}", cat(&["GOC", "SPX-"]), gen(URLSAFE, 27, 12)), "none"),
+            c("gcp-oauth-sec: 27 桁は撃たない", format!("val: {}{}", cat(&["GOC", "SPX-"]), gen(URLSAFE, 27, 12)), "none"),
+            c("gcp-oauth-sec: 27 桁でも client_secret 代入なら generic が撃つ", format!("client_secret: {}{}", cat(&["GOC", "SPX-"]), gen(URLSAFE, 27, 12)), "generic"),
             c("azure-storage: 79 桁は撃たない", format!("Conn;{acct_key}{}", gen(B64, 79, 325)), "none"),
             c("azure-client-secret: プレースホルダは撃たない", "AZURE_CLIENT_SECRET=your-client-secret-goes-here-0000", "none"),
             c("azure-adv2: 33 桁は撃たない", format!("secret {}8Q~{}", gen(ALNUM, 3, 327), gen(AZ, 33, 328)), "none"),
@@ -2559,4 +2761,179 @@ fn ss4_and_ss5_cross_check_regressions_and_mutation_guards() {
 
     let wildcard_bin = "diff --git a/wildcard/a.bin b/wildcard/a.bin\nnew file mode 100644\nBinary files /dev/null and b/wildcard/a.bin differ\n";
     assert_json(&scan(&p, "example/rule-exempt", wildcard_bin), json!({"findings": [], "scanned": true}));
+}
+
+#[test]
+fn generic_dedup_respects_boundaries_coexistence_and_exempts() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let policy = json!({
+        "custom_terms": ["acme"],
+        "repos": {
+            "example/public": {
+                "profile": "public",
+                "exempt": [
+                    {"paths": ["env-exempt/**"], "classes": ["db-credential/env"]},
+                    {"paths": ["gen-exempt/**"], "classes": ["credential/generic"]},
+                    {"paths": ["gh-exempt/**"], "classes": ["credential/gh-token"]},
+                    {"paths": ["akid-exempt/**"], "classes": ["credential/aws-akid"]}
+                ]
+            }
+        }
+    });
+    let p = t.file("policy.json", &policy.to_string());
+    let scan_line = |path: &str, line: &str| {
+        scan(&p, "example/public", &format!("+++ b/{path}\n@@ -0,0 +1 @@\n+{line}\n"))
+    };
+
+    // 1. 既知形式 (ghp_/gho_/ghs_/ghu_/ghr_, stripe, gcp-api-key) は個別ルールのみ発火し generic は重複しない
+    for prefix in ["ghp_", "gho_", "ghs_", "ghu_", "ghr_"] {
+        let tok = format!("{prefix}{}", gen(ALNUM, 36, 305));
+        assert_eq!(rules_of(&scan_line("f.md", &format!("token={tok}"))), "gh-token", "{prefix}");
+    }
+    let stripe_ok = format!("{}{}", cat(&["sk_", "live_"]), gen(ALNUM, 20, 312));
+    assert_eq!(rules_of(&scan_line("f.md", &format!(r#"api_key="{stripe_ok}""#))), "stripe");
+    let aiza_ok = format!("{}{}", cat(&["AI", "za"]), gen(URLSAFE, 35, 322));
+    assert_eq!(rules_of(&scan_line("f.md", &format!("api_key={aiza_ok}"))), "gcp-api-key");
+
+    // 2. 境界未満 (個別ルールが拾わない長さ) では generic が引き続き検出する (fail-open 防止)
+    let gh_short = format!("{}{}", cat(&["gh", "p_"]), gen(ALNUM, 35, 305));
+    assert_eq!(rules_of(&scan_line("f.md", &format!("token={gh_short}"))), "generic");
+    let stripe_short = format!("{}{}", cat(&["sk_", "live_"]), gen(ALNUM, 19, 312));
+    assert_eq!(rules_of(&scan_line("f.md", &format!(r#"api_key="{stripe_short}""#))), "generic");
+    let aiza_short = format!("{}{}", cat(&["AI", "za"]), gen(URLSAFE, 34, 322));
+    assert_eq!(rules_of(&scan_line("f.md", &format!("api_key={aiza_short}"))), "generic");
+
+    // 3. 同一行内の別位置にある汎用秘密と個別トークンは両方報告される
+    let gh_tok = format!("{}{}", cat(&["gh", "p_"]), gen(ALNUM, 36, 305));
+    let other_pw = gen(ALNUM, 18, 501);
+    assert_eq!(
+        rules_of(&scan_line("f.md", &format!(r#"password="{other_pw}" token={gh_tok}"#))),
+        "gh-token,generic"
+    );
+
+    // 4. custom-terms や net-ipv4 が重なっても generic は抑止されない
+    let mixed_with_term = format!("api_key=\"acme_{}\"", gen(ALNUM, 16, 502));
+    assert_eq!(rules_of(&scan_line("f.md", &mixed_with_term)), "generic,term");
+    let mixed_with_ip = format!("password=\"{}_{}\"", cat(&["8.8", ".8.8"]), gen(ALNUM, 16, 503));
+    assert_eq!(rules_of(&scan_line("f.md", &mixed_with_ip)), "ipv4,generic");
+
+    // 5. policy.json exempt: db-credential/env 免除で generic が漏れ出さず、generic 免除は aws-secret-key を消さない
+    let db_pw = cat(&["Xy9!kL\\", "m2pQ7rS4t"]);
+    assert_eq!(rules_of(&scan_line("env-exempt/a.env", &cat(&["PG", "PASSWORD=", &db_pw]))), "none");
+    let aws_sec = gen(B64, 40, 207);
+    assert_eq!(rules_of(&scan_line("gen-exempt/a.env", &format!("aws_secret_access_key={aws_sec}"))), "aws-secret-key");
+
+    // 6. 個別ルールが generic のキー部または値の一部しか覆わない場合は generic を抑止しない (exempt 併用でも fail-open しない)
+    let unrelated_pw = gen(ALNUM, 16, 504);
+    assert_eq!(
+        rules_of(&scan_line("gh-exempt/a.env", &format!(r#"{gh_tok}_TOKEN="{unrelated_pw}""#))),
+        "generic"
+    );
+    let akid_tok = akid("AKIA", 21);
+    assert_eq!(
+        rules_of(&scan_line("akid-exempt/a.env", &format!("{akid_tok}_SECRET={unrelated_pw}"))),
+        "generic"
+    );
+    assert_eq!(
+        rules_of(&scan_line("akid-exempt/a.env", &format!(r#"api_key="{akid_tok}/{unrelated_pw}""#))),
+        "generic"
+    );
+
+    // 7. 複合値中の IPv4 / email は generic の span で必ずマスクされ、かつ generic のみ正当抑止時も元の span でマスクする
+    let ip = concat!("8.8.", "8.8");
+    let out_ip = scan_line("f.md", &format!(r#"password="{gh_tok}_{ip}""#));
+    assert_eq!(rules_of(&out_ip), "ipv4,gh-token,generic");
+    let ip_findings = findings(&out_ip).unwrap();
+    assert_eq!(
+        ip_findings.iter().find(|x| x["rule"] == "ipv4").map(|x| x["value"].as_str()),
+        Some(Some("…")),
+        "{ip_findings:?}"
+    );
+
+    let composite_email = cat(&["myRealSecret@", "fixture-corp.io/", &gh_tok]);
+    let out_email = scan_line("f.md", &format!(r#"password="{composite_email}""#));
+    assert_eq!(rules_of(&out_email), "email,gh-token,generic");
+    let email_findings = findings(&out_email).unwrap();
+    assert_eq!(
+        email_findings.iter().find(|x| x["rule"] == "email").map(|x| x["value"].as_str()),
+        Some(Some("…")),
+        "{email_findings:?}"
+    );
+
+    // generic が正当に抑止されるケースでも、dedup 前の元 hits から secret_spans を収集しているためキー内 term がマスクされる
+    let out_term_dedup = scan_line("f.md", &format!(r#"acme_token="{gh_tok}""#));
+    assert_eq!(rules_of(&out_term_dedup), "gh-token,term");
+    let term_findings = findings(&out_term_dedup).unwrap();
+    assert_eq!(
+        term_findings.iter().find(|x| x["rule"] == "term").map(|x| x["value"].as_str()),
+        Some(Some("…")),
+        "{term_findings:?}"
+    );
+
+    // 8. spans_overlap 隣接境界 (b == x): 直後に隣接する IPv4 は重なり扱いせず生の値を保持する
+    let out_adj = scan_line("f.md", &format!(r#"password="{other_pw}"{ip}"#));
+    assert_eq!(rules_of(&out_adj), "ipv4,generic");
+    let adj_findings = findings(&out_adj).unwrap();
+    assert_eq!(
+        adj_findings.iter().find(|x| x["rule"] == "ipv4").map(|x| x["value"].as_str()),
+        Some(Some(ip)),
+        "{adj_findings:?}"
+    );
+}
+
+#[test]
+fn db_url_with_non_reserved_domain_and_ipv4_preserves_both_rules_and_masks_secret() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let p = t.file("policy.json", &policy_json().to_string());
+    let pw = gen(ALNUM, 12, 601);
+    let pw_prefix: String = pw.chars().take(6).collect();
+    let scan_line = |line: &str| scan(&p, "example/repo", format!("+++ b/f.md\n@@ -0,0 +1 @@\n+{line}\n"));
+
+    // 非予約ドメイン (.internal) の DB URL は url と email の両方を検出し、email 値は … で完全に伏せる
+    let redis_internal = cat(&["redis", "://:", &pw, "@", "prod-redis", ".internal:6379/0"]);
+    let out_redis = scan_line(&redis_internal);
+    assert_eq!(rules_of(&out_redis), "email,url");
+    assert!(!out_redis.stdout.contains(&pw), "stdout={}", out_redis.stdout);
+    let f_redis = findings(&out_redis).unwrap();
+    assert_eq!(f_redis.iter().find(|x| x["rule"] == "email").map(|x| x["value"].as_str()), Some(Some("…")));
+    assert_eq!(
+        f_redis.iter().find(|x| x["rule"] == "url").map(|x| x["value"].as_str()),
+        Some(Some(format!("{pw_prefix}…").as_str()))
+    );
+
+    let pg_driver_internal = cat(&["postgresql+psycopg2", "://app:", &pw, "@", "prod-db", ".internal:5432/main"]);
+    let out_pg = scan_line(&pg_driver_internal);
+    assert_eq!(rules_of(&out_pg), "email,url");
+    assert!(!out_pg.stdout.contains(&pw), "stdout={}", out_pg.stdout);
+    let f_pg = findings(&out_pg).unwrap();
+    assert_eq!(f_pg.iter().find(|x| x["rule"] == "email").map(|x| x["value"].as_str()), Some(Some("…")));
+
+    // 5 文字以下の password は db-credential/url では撃たず、email 側では先頭マスクして報告する
+    let short_internal = cat(&["redis", "://:", "Ab3dE", "@", "prod-redis", ".internal:6379/0"]);
+    let out_short = scan_line(&short_internal);
+    assert_eq!(rules_of(&out_short), "email");
+    let f_short = findings(&out_short).unwrap();
+    assert_eq!(
+        f_short.iter().find(|x| x["rule"] == "email").map(|x| x["value"].as_str()),
+        Some(Some("…@prod-redis.internal"))
+    );
+
+    // IPv4 ホスト + 空ユーザー名 DB URL 末尾 /0 は ipv4 と url を両方検出し、password はマスクしつつ隣接する IPv4 値は保持する
+    let ip = concat!("34.117", ".59.81");
+    let redis_ip = cat(&["redis", "://:", &pw, "@", ip, "/0"]);
+    let out_ip = scan_line(&redis_ip);
+    assert_eq!(rules_of(&out_ip), "ipv4,url");
+    assert!(!out_ip.stdout.contains(&pw), "stdout={}", out_ip.stdout);
+    let f_ip = findings(&out_ip).unwrap();
+    assert_eq!(f_ip.iter().find(|x| x["rule"] == "ipv4").map(|x| x["value"].as_str()), Some(Some(ip)));
+    assert_eq!(
+        f_ip.iter().find(|x| x["rule"] == "url").map(|x| x["value"].as_str()),
+        Some(Some(format!("{pw_prefix}…").as_str()))
+    );
 }
