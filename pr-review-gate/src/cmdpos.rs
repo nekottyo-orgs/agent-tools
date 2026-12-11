@@ -3971,6 +3971,12 @@ mod tests {
             // Ancestor and new backtick in sibling DQ substitutions at
             // the same stack slot (per-state counters would collide).
             "echo \"$(echo `cat <<EOF`)\" \"$(echo `abc\ndef`; gh pr create --title x\nEOF\n)\"\n",
+            // Round 9: multiple close+reopen cycles after the operator
+            // (`a` and `b` complete cycles before the final unclosed
+            // backtick), in the same three nesting shapes as above.
+            "echo `cat <<EOF` `a` `b` `echo abc\ndef`; gh pr create --title x\nEOF\n",
+            "echo $(echo `cat <<EOF` `a` `b` `echo abc\ndef`; gh pr create --title x\nEOF\n)\n",
+            "echo \"$(echo `cat <<EOF` `a` `b` `echo abc\ndef`; gh pr create --title x\nEOF\n)\"\n",
         ] {
             assert_eq!(
                 extract_exec_segments(cmd, CREATE),
