@@ -58,8 +58,8 @@ struct Hit<'a> {
     rule: &'a secret_rules::Rule,
     value: String,
     span: Option<(usize, usize)>,
-    /// `credential/generic` の値部分 (capture group 2..=5) の span。
-    /// 重複排除は一致全体ではなく、この値範囲が個別ルールに完全に包含される場合のみ行う。
+    /// `MASKED_CLASSES` に属するルールの秘密値範囲。
+    /// 重複排除は一致全体 (`span`) ではなく、この値範囲が個別ルールに完全に包含される場合のみ行う。
     value_span: Option<(usize, usize)>,
 }
 
@@ -70,7 +70,8 @@ fn deduplicate_generic_hits(hits: &mut Vec<Hit<'_>>) {
     let specific_spans: Vec<(usize, usize)> = hits
         .iter()
         .filter(|h| MASKED_CLASSES.contains(&h.rule.class) && !is_generic_credential(h.rule.class, h.rule.id))
-        .filter_map(|h| h.span)
+        // 個別ルールの秘密値範囲。値用の capture group が無い場合は一致全体が秘密値なので span で補う。
+        .filter_map(|h| h.value_span.or(h.span))
         .collect();
     if specific_spans.is_empty() {
         return;
@@ -1227,8 +1228,8 @@ pub fn run(args: Vec<String>) -> i32 {
                     Ok(c) => match (r.check)(c, content) {
                         Some(v) => {
                             let span = c.get(0).map(|m| (m.start(), m.end()));
-                            let value_span = if is_generic_credential(r.class, r.id) {
-                                secret_rules::generic_value_match(c).map(|m| (m.start(), m.end()))
+                            let value_span = if MASKED_CLASSES.contains(&r.class) {
+                                secret_rules::masked_value_match(r.class, r.id, c).map(|m| (m.start(), m.end()))
                             } else {
                                 None
                             };

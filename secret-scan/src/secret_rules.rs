@@ -490,10 +490,15 @@ fn is_os_file_path(value: &str) -> bool {
         && is_path_like_value(value)
 }
 
-// `_` 区切りの各語が `[a-z]+` に末尾 0〜2 桁の数字を付けた識別子 (例: `admin_pw2`, `oauth2`, `s3_bucket`) か。
+fn strip_edge_underscores(seg: &str) -> &str {
+    let s = seg.strip_prefix("__").or_else(|| seg.strip_prefix('_')).unwrap_or(seg);
+    s.strip_suffix("__").or_else(|| s.strip_suffix('_')).unwrap_or(s)
+}
+
+// `_` 区切りの各語が `[a-z]+` に末尾 0〜2 桁の数字を付けた識別子 (例: `admin_pw2`, `oauth2`, `s3_bucket`, `__database__`) か。
 // ランダム英数字トークン (`a9f3e8c2d4b60175`, `abcdef1234567890`) を誤除外しないよう、文字と数字の混在や 3 桁以上の数字列は拒否する
 fn is_lower_word_seg(seg: &str) -> bool {
-    let trimmed = seg.strip_prefix('_').unwrap_or(seg);
+    let trimmed = strip_edge_underscores(seg);
     !trimmed.is_empty()
         && trimmed.split('_').all(|w| {
             let mut b = w.bytes().peekable();
@@ -570,7 +575,63 @@ pub(crate) fn generic_value_match<'t>(c: &Captures<'t, str>) -> Option<fancy_reg
     [2, 3, 4, 5].iter().find_map(|&i| c.get(i))
 }
 
-fn is_non_secret_generic_value(key: &str, value: &str, is_unquoted: bool) -> bool {
+/// `MASKED_CLASSES` に属するルールの秘密値範囲 (個別ルールは group 1 があれば group 1、無ければ全体一致) を返す。
+/// `deduplicate_generic_hits` が `jdbc:...` 等の広い一致全体で無関係な `credential/generic` を巻き込むのを防ぐ。
+pub(crate) fn masked_value_match<'t>(cls: &str, id: &str, c: &Captures<'t, str>) -> Option<fancy_regex::Match<'t>> {
+    if cls == "credential" && id == "generic" {
+        generic_value_match(c)
+    } else {
+        c.get(1).or_else(|| c.get(0))
+    }
+}
+
+// 2 語以上の PascalCase 識別子 (例: `OptionalSecurityToken`, `EncryptedApiSecret`) か。
+// 各語は `[A-Z][a-z]{2,}` に限定し、ランダム英字列 (`AbCdEfGh...`) や 1 語のみの大文字始まり値は除外しない
+fn is_pascal_word_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut words = 0usize;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_uppercase() {
+            return false;
+        }
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_lowercase() {
+            i += 1;
+        }
+        if i - start < 2 {
+            return false;
+        }
+        words += 1;
+    }
+    words >= 2
+}
+
+// Python / TypeScript 等の型注釈 (`key: TypeName = ...` / `key: TypeName | ...`) の型名か
+fn is_type_annotation_ctx(value: &str, key_val_sep: &str, after_val: &str) -> bool {
+    if !key_val_sep.contains(':') || key_val_sep.contains('=') {
+        return false;
+    }
+    if !after_val.starts_with([' ', '\t']) {
+        return false;
+    }
+    let after_trimmed = after_val.trim_start();
+    if !(after_trimmed.starts_with('=') && !after_trimmed.starts_with("==")) && !after_trimmed.starts_with('|') {
+        return false;
+    }
+    value.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase())
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && value.bytes().filter(|b| b.is_ascii_lowercase()).count() >= 2
+}
+
+fn is_non_secret_generic_value(
+    key: &str,
+    value: &str,
+    is_unquoted: bool,
+    key_val_sep: &str,
+    after_val: &str,
+) -> bool {
     // パス形はリソース参照キー (secret_id 等) または標準 OS ファイルパス (/etc/.../*.key 等) のみ除外し、
     // password = "word/word/word/word" のようなスラッシュ区切りパスワードは除外しない
     if is_path_like_value(value) && (is_resource_ref_key(key) || is_os_file_path(value)) {
@@ -578,6 +639,11 @@ fn is_non_secret_generic_value(key: &str, value: &str, is_unquoted: bool) -> boo
     }
     if !is_unquoted {
         return false;
+    }
+    // 型注釈 (`token: OptionalSecurityToken = None`) の型名。注釈の外にある PascalCase の値は
+    // 識別子とは限らないため除外しない (検知漏れを作らない)。
+    if is_pascal_word_ident(value) && is_type_annotation_ctx(value, key_val_sep, after_val) {
+        return true;
     }
     // 非クォートのドット区切り属性参照 (例: process.env.OPENAI_API_KEY, config.database.admin_pw)
     if value.contains('.') {
@@ -606,14 +672,20 @@ fn is_non_secret_generic_value(key: &str, value: &str, is_unquoted: bool) -> boo
 }
 
 fn generic_check(threshold: f64) -> Check {
-    Box::new(move |c, _| {
+    Box::new(move |c, line| {
         let key = group(c, 1);
         if is_non_secret_key(key) {
             return None;
         }
         let is_unquoted = c.get(5).is_some();
-        let value = generic_value_match(c).map_or("", |m| m.as_str());
-        if is_non_secret_generic_value(key, value, is_unquoted) {
+        let val_m = generic_value_match(c);
+        let value = val_m.map_or("", |m| m.as_str());
+        let key_val_sep = match (c.get(1), val_m) {
+            (Some(km), Some(vm)) => &line[km.end()..vm.start()],
+            _ => "",
+        };
+        let after_val = val_m.map_or("", |vm| &line[vm.end()..]);
+        if is_non_secret_generic_value(key, value, is_unquoted, key_val_sep, after_val) {
             return None;
         }
         assigned_value(value, threshold)
@@ -779,7 +851,7 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
             "credential",
             "generic",
             concat!(
-                r"(?i)(?<![A-Za-z0-9_<X>-])(?=[A-Za-z<X>])",
+                r"(?i)(?<![A-Za-z0-9_<X>-])(?:--?)?(?=[A-Za-z<X>])",
                 r#"(?=[A-Za-z0-9_<X>-]{4,96}["']?[<S>]*(?::=(?!=)|[:=](?!=)))"#,
                 r"((?:[A-Za-z0-9_<X>-]{0,47}(?:password|passwd|secret|token|ap[i<X>][_-]?key|access[_-]?key)|",
                 r"(?:[A-Za-z0-9_<X>-]{0,46}(?:[_-]|(?<=(?-i:[a-z]))(?=(?-i:[A-Z]))))?pass)",
