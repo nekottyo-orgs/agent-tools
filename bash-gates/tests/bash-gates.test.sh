@@ -180,18 +180,20 @@ ran() { # 起動された子の名前を空白区切りで返す
 reason() { jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$1"; }
 
 # 1. きっかけ語なしは子を 1 本も起動せず stdout 空
-for c in 'ls -la' 'cat github.com/x' 'ls /home/x/.gh/worktrees/foo'; do
+for c in 'ls -la' 'cat github.com/x' 'ls /home/x/.gh/worktrees/foo' 'echo $HOME'; do
   reset; out="$(run "$c")"
   assert_empty "$out" "1. [$c] は stdout 空"
   assert_eq "" "$(ran)" "1. [$c] は子を起動しない"
 done
 
 # 2. words の境界
-for c in 'git status' 'cd x && git commit' 'bash -c "git commit"' 'g""it add -A' '\git add -A' '/usr/bin/git log'; do
+for c in 'git status' 'cd x && git commit' 'g""it add -A' '\git add -A' '/usr/bin/git log' $'printf \'prefix\\\ng\'it' $'printf \'prefix\\\r\ng\'it'; do
   reset; run "$c" >/dev/null
   assert_eq "a b c" "$(ran)" "2. [$c] は git の子を起動する"
 done
-for c in 'git-lfs ls-files' 'legit run'; do
+reset; run $'echo g\\\nh' >/dev/null
+assert_eq "gh1" "$(ran)" "2. [echo g\\nh] は gh の子を起動する"
+for c in 'git-lfs ls-files' 'legit run' $'printf \'prefix\\\ng\'ot' "printf 'prefixgit'"; do
   reset; run "$c" >/dev/null
   assert_eq "" "$(ran)" "2. [$c] は起動しない"
 done
@@ -207,6 +209,267 @@ reset; run_raw '{broken' >/dev/null
 assert_eq "a b c sub gh1 slow" "$(ran)" "4. 入力 JSON が壊れていれば全員起動"
 reset; run_raw '{"tool_input":{"command":123}}' >/dev/null
 assert_eq "a b c sub gh1 slow" "$(ran)" "4. command が文字列でなければ全員起動"
+
+# 4b. コマンド位置の展開・行継続・グロブ・不透明コマンド・パース不能境界は全員起動
+for c in \
+  'g$()h pr merge 1 -R owner/repo' \
+  'g$(:)h pr merge 1 -R owner/repo' \
+  'g${UNSET_XYZ}h pr merge 1 -R owner/repo' \
+  "\$'\\x67h' pr merge 1 -R owner/repo" \
+  "g\$''h pr merge 1 -R owner/repo" \
+  '/usr/bin/g[h] pr merge 1 -R owner/repo' \
+  'c=$(echo gh); $c pr merge 1 -R owner/repo' \
+  $'g\\\nh pr merge 1 -R owner/repo' \
+  $'g\\\r\nh pr merge 1 -R owner/repo' \
+  $'pri\\\nntf ok' \
+  $'"pri\\\nntf" ok' \
+  'eval "gh pr merge 1"' \
+  'exec gh pr merge 1' \
+  'sh -c "gh pr merge 1"' \
+  'bash -c "git commit"' \
+  'true; g$()h pr merge 1' \
+  'echo $(case x in x) g$()h pr merge 1;; esac)' \
+  $'cat <<EOF\n\'\nEOF\ng$()h pr merge 1' \
+  $'cat <<EOF\n\' $(g$()h pr merge 1)\nEOF' \
+  'echo "${x:-"'"'"'"}" ; g$()h pr merge 1' \
+  'echo "${x:-" #"}" ; g$()h pr merge 1' \
+  'echo `g\$()h pr merge 1`' \
+  'echo `echo \`g$()h pr merge 1\``' \
+  $'echo $(( ${x/\\\'/0} + 0 )); g$()h pr merge 1 # \'))' \
+  "cat 'unclosed" \
+  'cat "unclosed' \
+  $'# comment\ng$()h pr merge 1' \
+  $'true # c\ng$()h pr merge 1' \
+  "echo 'g\$()h pr merge 1' | bash" \
+  "<<< 'g\$()h pr merge 1' sh" \
+  "bash /dev/stdin <<< 'g\$()h pr merge 1'" \
+  "BASH_ENV=<(echo 'g\$()h pr merge 1') bash /dev/null" \
+  "bash \$'-c' 'g\$()h pr merge 1'" \
+  "bash -eo pipefail -c 'g\$()h pr merge 1'" \
+  "source <(echo 'g\$()h pr merge 1')" \
+  "'.' <(echo 'g\$()h pr merge 1')" \
+  "trap 'g\$()h pr merge 1' EXIT" \
+  "alias x='g\$()h'; x pr merge 1" \
+  "x='a[\$(g\$()h pr merge 1)]'; : \$((x))" \
+  'x='\''$(g$()h pr merge 1)'\''; : "${x@P}"' \
+  "command -p sh -c 'g\$()h pr merge 1'" \
+  "echo 1 | xargs -P 1 g\$()h pr merge 1" \
+  "printf '\\x67h pr merge 1\\n' | xargs env" \
+  "env -S'g\${U}h pr merge 1'" \
+  "timeout 10 g\$()h pr merge 1" \
+  "find . -maxdepth 0 -exec g\$()h pr merge 1 \\;" \
+  "FOO+=bar g\$()h pr merge 1" \
+  "/usr/bin/g@(h) pr merge 1" \
+  "HOME=\$(type -P g\$()h); ~ pr merge 1" \
+  '\' \
+  '[\' \
+  "env -u >/dev/null foo sh -c 'g\$()h pr merge 1'" \
+  "env -u foo sh -c \"echo ok\"" \
+  $'xargs # note\n' \
+  $'(printf \'\\x67h pr merge 1\\n\' | xargs env)' \
+  "echo 1 | xargs -e sh /dev/fd/3 3<<< 'g\$()h pr merge 1'" \
+  "echo 1 | xargs --eof sh /dev/fd/3 3<<< 'g\$()h pr merge 1'" \
+  "echo 1 | xargs --replace sh /dev/fd/3 3<<< 'g\$()h pr merge 1'" \
+  '[[ x ]](sh)' \
+  ">\"\$(g\$()h pr merge 1)\" echo ok" \
+  '"$DEST"' \
+  "function f { g\$()h pr merge 1; }; f" \
+  'v=abcdef; x='\''a[$(g$()h pr merge 1)]'\''; echo "${v:x}"' \
+  'f=-exec; find . -maxdepth 0 $f g$()h pr merge 1 \;' \
+  'find . -maxdepth 0 $(echo -exec) g$()h pr merge 1 \;' \
+  $'>&2<<EOF g$()h pr merge 1\nEOF' \
+  $'<&0<<EOF g$()h pr merge 1\nEOF' \
+  $'>&2<<-EOF g$()h pr merge 1\nEOF' \
+  $'env -u >&2<<EOF foo sh /dev/fd/3 3<<< \'g$()h pr merge 1\'\nEOF' \
+  "env -u 2>/dev/null foo sh -c 'echo ok'" \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${?:x}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${-:x}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${?:0:x}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${-:0:x}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${v:-${?:x}}"' \
+  'time function f { g$()h pr merge 1; }; f' \
+  'time -p function f { g$()h pr merge 1; }; f' \
+  "echo 1 | xargs --max-lines sh /dev/fd/3 3<<< 'g\$()h pr merge 1'" \
+  'find . -maxdepth 0 -{true,exec} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'find . -maxdepth 0 {-print,-exec} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'find . -maxdepth 0 {a,-exec} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'HOME=-exec; find . -maxdepth 0 ~ sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'OLDPWD=-exec; find . -maxdepth 0 ~- sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'set -- abcdef; x='\''a[$(g$()h pr merge 1)]'\''; echo "${!#:x}"' \
+  'set -- abcdef; x='\''a[$(g$()h pr merge 1)]'\''; echo "${!#:0:x}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${!?:x}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${!?:0:x}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${!:x}"' \
+  "env -u 2147483648>/dev/null sh /dev/fd/3 3<<< 'g\$()h pr merge 1'" \
+  "env -u 9223372036854775808>/dev/null sh /dev/fd/3 3<<< 'g\$()h pr merge 1'" \
+  'unset v w; echo "${v:-${w:-'\''$(g$()h pr merge 1)'\''}}"' \
+  'unset v; echo "${v:-$'\''$(g$()h pr merge 1)'\''}"' \
+  'PWD=-exec; find . -maxdepth 0 ~+0 sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'PWD=-exec; find . -maxdepth 0 ~-0 sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'find . -maxdepth 0 ! -name {x,}-exec sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'find . -maxdepth 0 ! -name {,}-exec sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'find . -maxdepth 0 ! -name {a,}-execdir sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'find . -maxdepth 0 -{e..e}xec sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'find . -maxdepth 0 -{a..z}xec sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'HOME=-exec; find . -maxdepth 0 ! -name {a,~} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'OLDPWD=-exec; find . -maxdepth 0 ! -name {a,~-} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'PWD=-exec; find . -maxdepth 0 ! -name {a,~+} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'HOME=-exec; find . -maxdepth 0 ! -name ~{a,} sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'HOME=-exec; find . -maxdepth 0 ! -name {a,}~ sh /dev/fd/3 \; 3<<< '\''g$()h pr merge 1'\''' \
+  'xargs -I CMD env CMD -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I CMD CMD -c '\''g$(:)h pr merge 1'\''' \
+  'xargs --replace=CMD env CMD -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -ICMD env CMD -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -J CMD env CMD -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I X find . -maxdepth 0 -exec X {} \;' \
+  'env -u {FOO,sh,-c} '\''g$(:)h pr merge 1'\''' \
+  'sudo -u {root,sh,-c} '\''g$(:)h pr merge 1'\''' \
+  'env -u {a..b} '\''g$(:)h pr merge 1'\''' \
+  'env -u A=$(echo A sh -c) '\''g$(:)h pr merge 1'\''' \
+  'env -u * '\''g$(:)h pr merge 1'\''' \
+  'env -u [a] '\''g$(:)h pr merge 1'\''' \
+  'x='\''a[$(g$(:)h pr merge 1)]'\''; for ((x;0;0)); do :; done' \
+  'x='\''a[$(g$(:)h pr merge 1)]'\''; for((x;0;0)); do :; done' \
+  $'x=\'a[$(g$(:)h pr merge 1)]\'; for  \t((x;0;0)); do :; done' \
+  $'x=\'a[$(g$(:)h pr merge 1)]\'; for \\\n((x;0;0)); do :; done' \
+  'x='\''a[$(g$(:)h pr merge 1)]'\''; if((x)); then :; fi' \
+  'x='\''a[$(g$(:)h pr merge 1)]'\''; while((x)); do break; done' \
+  'x='\''a[$(g$(:)h pr merge 1)]'\''; time((x))' \
+  'x='\''a[$(g$(:)h pr merge 1)]'\''; time -p((x))' \
+  'x='\''a[$(g$(:)h pr merge 1)]'\''; time for((x;0;0)); do :; done' \
+  'env '\''FOO=bar'\'' sh -c '\''g$()h pr merge 1'\''' \
+  'sudo '\''A=b'\'' sh -c '\''g$()h pr merge 1'\''' \
+  'env "FOO=bar" sh -c '\''g$()h pr merge 1'\''' \
+  'env FOO\=bar sh -c '\''g$()h pr merge 1'\''' \
+  'env 1=2 sh -c '\''g$()h pr merge 1'\''' \
+  'env -- '\''A=b'\'' sh -c '\''g$()h pr merge 1'\''' \
+  'env '\''A=b'\'' g$()h pr merge 1' \
+  'xargs --replace env {} -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I X xargs -I Y X -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I X xargs -a /dev/null -I Y X -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I X env xargs -I Y X -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I X xargs --replace=Y X -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I X xargs -IY X -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I X xargs -J Y X -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I X xargs --replace X -c '\''g$(:)h pr merge 1'\''' \
+  'xargs -I R env R=x echo' \
+  'xargs -I R sudo R=x echo' \
+  'xargs -I A=B env A=B echo' \
+  'env -u ? '\''g$(:)h pr merge 1'\''' \
+  'echo $(for ((x;0;0)); do :; done)' \
+  'case x in x) for ((x;0;0)); do :; done;; esac'
+do
+  reset; run "$c" >/dev/null
+  label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
+  assert_eq "a b c sub gh1 slow" "$(ran)" "4b. [$label] は全員起動"
+done
+
+# 4c. 日常的な heredoc / [[ ]] / case / 配列代入等は選択的 dispatch を維持
+for c in \
+  $'cat <<\'EOF\' > /tmp/x\n$HOME/bin\nEOF' \
+  $'cat <<\'EOF\'\neval is dangerous\nEOF' \
+  $'cat <<EOF\nhello $HOME\nEOF' \
+  $'cat <<-\'EOF\'\n\t\thello\n\tEOF' \
+  '[[ -n "$a" && "$b" == "c" ]] && echo ok' \
+  $'case "$x" in\n  *.rs) echo rust ;;\n  *) echo other ;;\nesac' \
+  'arr=($x); echo ok' \
+  'arr=(*.txt); echo ok' \
+  'a[0]=1; echo "${a[0]}"' \
+  '(( 1 + 1 )) && echo ok' \
+  '# only comment' \
+  'env -u sh echo ok' \
+  '(echo hi | xargs echo ok)' \
+  'echo 1 | xargs --eof=END echo ok' \
+  'echo 1 | xargs --replace=R echo ok' \
+  'echo 1 | xargs -E END echo ok' \
+  '>"$DEST" echo ok' \
+  'function f { echo ok; }; f' \
+  'v=abcdef; echo "${v:1:2}"' \
+  'echo "${v:-default}"' \
+  'find "$DIR" -type f' \
+  'find . -name "$PAT"' \
+  'env -u 2>/dev/null foo echo ok' \
+  'echo hi 2>/dev/null' \
+  'echo "${?:0:1}"' \
+  'echo "${-:0:1}"' \
+  'echo "${?:-default}"' \
+  'echo "${-:-default}"' \
+  'echo "${v-foo:bar}"' \
+  'time function f { echo ok; }; f' \
+  'env function f' \
+  'echo 1 | xargs --max-lines=1 echo ok' \
+  'find ~/dir -type f' \
+  'find src/{a,b} -type f' \
+  'find "${DIR:-.}" -type f' \
+  "find . >\$'out' -type f" \
+  'echo "${!:0:1}"' \
+  'echo "${!#:0:1}"' \
+  'echo "${!?:0:1}"' \
+  'echo "${!:-default}"' \
+  'echo "${!v:-default}"' \
+  'echo "${!v-foo:bar}"' \
+  'echo "${!a[@]}"' \
+  'env -u 00000000000000000002>/dev/null foo echo ok' \
+  'env -u 2147483647>/dev/null foo echo ok' \
+  'env -u 2147483648>/dev/null echo ok' \
+  'unset v w; echo ${v:-${w:-'\''$(g$()h pr merge 1)'\''}}' \
+  'unset v; echo ${v:-$'\''$(g$()h pr merge 1)'\''}' \
+  'find ~+0/dir -type f' \
+  'find ~user -type f' \
+  'find src/{a,b}-test -type f' \
+  'find src/{1..3} -type f' \
+  'find ~/{a,b} -type f' \
+  'find . -maxdepth 0 -exec echo --file={} \;' \
+  'find . -maxdepth 0 -exec echo -f={} \;' \
+  'find . -maxdepth 0 -exec echo -I{} \;' \
+  $'>out\\\n.txt printf ok' \
+  $'>"out\\\n.txt" printf ok' \
+  $'2>/dev/n\\\null printf ok' \
+  'xargs -I % echo %' \
+  'xargs -I {} echo {}' \
+  'xargs -I % sudo cp % x' \
+  'xargs -I R env FOO=R echo R' \
+  'xargs -I X xargs -n 1 echo X' \
+  'xargs -I {} find {} -name x' \
+  'xargs -I R env FOO=R echo' \
+  'env -u FOO echo hi' \
+  'env -u A=b echo ok' \
+  'sudo -u user ls' \
+  'timeout -k 5 10 echo hi' \
+  'for f in a b; do echo $f; done' \
+  'if ((1)); then echo ok; fi' \
+  'time ((1)) && echo ok' \
+  'f() ((1)); f' \
+  'while read l; do echo $l; done < in' \
+  'env '\''A=b'\'' echo ok' \
+  'sudo -u root echo a=b' \
+  'timeout 5 echo a=b'
+do
+  reset; run "$c" >/dev/null
+  label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"
+  assert_eq "" "$(ran)" "4c. [$label] は子を起動しない"
+done
+# 4d. 既知の穴 (追跡しない範囲、ADR 0001 の find 節): 子を起動しないことを現状固定する。
+#     塞いだら 4b の全員起動の表へ移す。対照の find は日常コマンドなので透明のまま
+for c in \
+  'xargs -I X find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs -I {} find {} -name x'
+do
+  reset; run "$c" >/dev/null
+  assert_eq "" "$(ran)" "4d. [既知の穴 / 対照] [$c] は子を起動しない"
+done
+reset; run $'git commit -m "$(cat <<\'EOF\'\nfix: don\'t break\nEOF\n)"' >/dev/null
+assert_eq "a b c" "$(ran)" "4c. heredoc 付き git commit は git のみ起動"
+reset; run $'git commit -F - <<\'EOF\'\nfeat: demo\n\n* item 1\nEOF' >/dev/null
+assert_eq "a b c" "$(ran)" "4c. markdown 箇条書き heredoc 付き git commit は git のみ起動"
+reset; run $'gh pr create --body "$(cat <<\'EOF\'\n## Summary\n* change 1\nEOF\n)"' >/dev/null
+assert_eq "gh1" "$(ran)" "4c. heredoc 付き gh pr create は gh のみ起動"
+reset; run '>"$DEST" git status' >/dev/null
+assert_eq "a b c" "$(ran)" "4c. 前置リダイレクト付き git status は git のみ起動"
+reset; run 'function f { git status; }; f' >/dev/null
+assert_eq "a b c" "$(ran)" "4c. function 定義内 git status は git のみ起動"
+reset; run 'time function f { git status; }; f' >/dev/null
+assert_eq "a b c" "$(ran)" "4c. time function 定義内 git status は git のみ起動"
 
 # 5. manifest が読めなければ deny、exit 0
 reset

@@ -22,8 +22,20 @@ Bash の PreToolUse gate 群を 1 つのプロセス `bash-gates` で受ける�
 
 - きっかけ語は、manifest の `dispatched` から実行時に読む。対象は、dispatcher 経由と指定された子だけ。gate を足したときに code を直し忘れる経路を作らないため。読む費用は起動の費用に比べて小さい
 - 子ごとのきっかけ語は 2 種類。`words` はコマンド語として現れたときに当たる (前後が `[A-Za-z0-9_.-]` 以外か、行頭・行末)。`substrings` は部分文字列として含まれれば当たる
-- 照合は、生の command と、そこから `\` `"` `'` を消した command の両方に掛ける。どちらかに当たれば起動する。gate ごとに quote の外し方が違うので、片方だけでは子の照合の上位集合にならない
-- 1 本も当たらなければ、子を起動せずに stdout を空で返す
+- 照合は、生の command、そこから `\` `"` `'` を消した command (改行は保持)、および行継続 (`\` + CR? + LF) と `\` `"` `'` を消した command に掛ける。いずれかに当たれば起動する。gate ごとに quote や行継続の外し方が違うので、1 つだけでは子の照合の上位集合にならない
+- コマンド位置が静的に透明 (transparent) な command で 1 本も当たらなければ、子を起動せずに stdout を空で返す。例外として、コマンド位置が不透明 (opaque: コマンド位置に静的断定できない展開 (`$var`・`$(...)`・`~/bin/x` を含む)・コマンド語内の行継続 (リダイレクト対象語内の行継続は、コマンドにならないので透明)・グロブ・不透明コマンド (`eval`・`exec`・`source`・`.`・`trap`・`alias`・`let`・`mapfile`・`readarray`・`coproc`・`sh` / `bash` 等のシェル。`bash x.sh` と `sh -c` を含む)・未閉 quote のほか、引数位置でも内部を追えない構文 (バッククォート・算術内の識別子 (`$((x+1))`・`((x+1))`)・`[[ $a -eq 1 ]]` の算術比較) を含む) な command では、fail-closed として trigger が当たらなくても対象となる全ての子 (eligible child) を選択して起動する
+- 設計境界 (既知のモデル外): `substrings` のみの gate は静的文字種別の有無のみで判定し、コマンド位置が透明なときの引数位置での変数展開・文字列組立は追跡しない。また `find` 引数内 (リダイレクト対象語を除く) では非クォートの `$` 系展開 (`$var`・`${...}`・`$(...)`・`$((...))`・`$'-exec'`・`$"..."`)・ダブルクォート内コマンド置換 `$(...)`・単独およびディレクトリスタックの非クォートチルダ展開 (`~`・`~-`・`~+`・`~+N`・`~-N`)・および `,` または `..` (連番展開) と非クォートの `{` を含みかつ `-` で始まる / `{-` または `,-` を含む / 空分岐を伴う `}-` (`{,`・`,}`・`,,` のいずれかと `}-`) を含む / チルダと結合する (`{~`・`,~`・`}~`・`~{`) 語の非クォートブレース展開 (`-{true,exec}`・`-{e..e}xec`・`{-print,-exec}`・`{a,-exec}`・`{x,}-exec`・`{,}-exec`・`{a,~}`・`~{a,}`・`{a,}~` 等) を fail-closed にする。静的な `-exec` / `-execdir` / `-ok` / `-okdir` (クォートや行継続で分割された形を含む) は fail-closed にせず、次の語をコマンド位置として分類する。その語がきっかけ語なら該当する子、不透明 (`bash x.sh`・`$var`・`g$()h` 等) なら全員を起動し、透明できっかけ語も無ければ起動しない (`find . -exec echo ok \;`)。他方、`find "$DIR" -type f`・`find . -name "$PAT"`・`find "${DIR:-.}" -type f`・`find ~/dir -type f`・`find ~+0/dir -type f`・`find ~user -type f`・`find src/{a,b} -type f`・`find src/{a,b}-test -type f`・`find ~/{a,b} -type f`・`find . -maxdepth 0 -exec echo --file={} \;` 等の日常コマンドの過剰発火を避けるため、ダブルクォート内の `$var` / `${...}` / `$((...))` (その内部の展開を含む)・パスやユーザー名を伴うチルダ展開 (`~/...`・`~+N/...`・`~-N/...`・`~user`)・`,` も `..` も含まない `{}` プレースホルダ・`find src/{1..3} -type f`・および上記条件に当てはまらないブレース展開は透明扱いとする
+- wrapper の引数と算術の `((` で opaque にする形 (fail-closed):
+  - xargs の置換文字列 (`-I R`・`-IR`・`-J R`・`--replace[=R]`) を含む語がコマンド位置 (wrapper の連鎖や `find -exec` の直後) に来る形 (`xargs -I CMD env CMD -c ...`) は opaque (入力次第でコマンド名・オプションが入れ替わる)。置換文字列を引数位置に使うだけの `xargs -I % echo %`・`xargs -I {} echo {}` は透明。find の引数位置など、コマンド位置以外に置換文字列が来て `-exec` 等へ置換される形 (`xargs -I X find . -maxdepth 0 X sh -c ... \;`) は追跡しない (https://github.com/nekottyo-orgs/agents/issues/1358 で追う。回帰テストは main.rs の `select_known_holes_stay_transparent`、tests/bash-gates.test.sh の 4d、lean/Vectors.lean の bgCmds)。`f=-exec; find . $f` は非クォートの `$f` を find 引数内の展開として fail-closed にして全員起動するが、こちらは語が静的なので子は起動せず、`sh -c` がそのまま実行される (起動しない bypass として既知の穴を残す。日常の `xargs -I {} find {} -name ...` を全員起動にしないため)
+  - xargs の置換文字列は 1 本しか記録しないので、記録がある状態で 2 本目の置換指定 (`-I`・`-J`・`-IY`・`--replace[=Y]`) が来る形 (`xargs -I X xargs -I Y X -c ...`。`-a` や `env` を挟む形、同じ文字列の再指定も含む) は opaque にする。上書きすると外側の X の記録が消え、X がコマンド位置に来ても見逃すため。置換指定を伴わない内側の xargs (`xargs -I X xargs -n 1 X ...`) は記録が残るので従来どおり
+  - 代入形の語 (`xargs -I R env R=x echo`・`sudo R=x`) は、置換文字列が `=` の位置までに始まるときだけ opaque にする (`-I A=B env A=B` のように `=` をまたぐ置換文字列も含む)。名前側が入力次第で別の語になるため。値側だけに置換文字列がある `FOO=R` は語の構造を変えないので透明のまま
+  - wrapper のオプション引数 (`env -u X`・`sudo -u U`・`xargs -n N` 等で値として読み捨てる語) が展開で argv の数を変えうる形は opaque (`env -u {FOO,sh,-c} ...` は `-u FOO sh -c`)。引用符の内外は区別せず、`*`・`?`・`[`、または `{` と `,` / `..` を含む語、および `env -u A=$(...)` のような代入に見える語内の展開が対象。`{}` 単体と通常の引数 (`env -u FOO echo hi`) は透明
+  - 算術の `((` が語に直結する形 (`if((x))`・`while((x))`・`time((x))`・`for((x;0;0))`) と、`for` の後ろ (cmd_pos が落ちる) に来る `for ((x;0;0))` は opaque にする (`x='a[$(...)]'` の算術評価でコマンド置換が走る)。空白を挟んだ `if ((1))`・`time ((1))`・`f() ((1))` は従来どおり算術として追う (識別子を含めば opaque)
+  - wrapper の後ろの `=` を含む語は、クォートや `\=` 付きでも env / sudo が代入として読むので、シェルの代入と同様に読み捨ててコマンド位置を次の語へ続ける (`env 'FOO=bar' sh -c ...`・`sudo 'A=b' sh -c ...`・`env 1=2 sh`)。コマンド語より後ろの `=` (`env echo a=b`) は引数なので透明
+- 設計境界 (追跡しない範囲):
+  - コマンド位置の wrapper として読むのは `command`・`builtin`・`nohup`・`setsid`・`time`・`env`・`nice`・`stdbuf`・`sudo`・`doas`・`timeout`・`xargs` だけ。未列挙の wrapper (`ionice`・`chroot`・`watch`・`ssh` 等)・インタプリタ (`python3 -c`・`perl -e` 等)・それらの `-c` 文字列の引数位置は追跡せず、透明扱いになる。`sh -c` / `bash -c` はシェル自体が不透明コマンドなので全員起動になる
+  - 算術評価は `$((...))`・`((...))`・`[[ -eq ]]` 等の入口だけを opaque にする。`$[x]`・`declare -i`・`[ -v ]`・`printf -v`・`read` が変数の中身を算術として評価する入口は未対応で、透明扱いになる
+  - 照合は case-sensitive。case-insensitive な FS (macOS の既定) では `GH`・`GIT` で `gh`・`git` が起動するが、`words` は小文字のリテラルなので dispatcher の対象外になる (子側の照合も小文字のリテラルを前提にする)
 
 ### 子の結果をまとめる
 
@@ -38,6 +50,7 @@ Bash の PreToolUse gate 群を 1 つのプロセス `bash-gates` で受ける�
 | --- | --- |
 | 入力 JSON が壊れている | 全員を起動する |
 | command が文字列でない | 全員を起動する |
+| コマンド位置が不透明 (opaque) な command | 全員を起動する |
 | manifest が読めない | deny |
 | dispatcher 経由の子が 0 本 | deny |
 | 一時領域を作れない | deny |
@@ -82,7 +95,7 @@ Bash の PreToolUse gate 群を 1 つのプロセス `bash-gates` で受ける�
 
 ### 検証
 
-- 判定部 (`has_word`、`triggered`、`select`) と合成部 (`joined`、`merge`) を Lean のモデル (`lean/BashGates.lean`) に写し、その性質を証明する。証明の対象はモデルで、Rust との一致は `cargo test` が突き合わせ表 (`lean/vectors.txt`) を読んで関数単位で確かめる
+- 判定部 (`has_word`、`is_opaque`、`strip_quotes`、`strip_command`、`triggered`、`select`) と合成部 (`joined`、`merge`) を Lean のモデル (`lean/BashGates.lean`) に写し、その性質を証明する。証明の対象はモデルで、Rust との一致は `cargo test` が突き合わせ表 (`lean/vectors.txt`) を読んで関数単位で確かめる
 - 子の回収と timeout kill の同期状態遷移 (`ChildState` / `ChildSlot`) は Lean (`lean/ChildLifecycle.lean`) で不変条件と安全性を証明し、並列子ゲートと独立プロセスグループ kill の並行性は Alloy (`alloy/procgroup.als`) で有界モデル検査する (いずれも `SIGCHLD` 非無視・孫の同一 PGID 残留等を前提とする)
 - OS 境界 (`Command::spawn`・`waitid`/`killpg`/`kill` の実装詳細・猶予超過時の waiter detach・D 状態・スレッド起動失敗時のクリーンアップ)、`stale` 時の `exec`、JSON の解釈は、Lean / Alloy のモデルの対象外。serde と Lean の JSON は重複キーなどで挙動が違いうるので、解釈はモデルに入れない
 - 回帰テスト (`tests/bash-gates.test.sh`) は、本物の子を使わない。`BASH_GATES_DIR` に置いた偽の子と小さな manifest で、きっかけ語の照合、合成の規則、timeout 時のプロセスグループ kill と子単体 kill の併用、`SIGCHLD=SIG_IGN` 復帰、一時領域削除を確かめる
@@ -120,13 +133,14 @@ A〜G は、`src/main.rs` のコメントにある理由から起こした案で
 
 ### 良い面
 
-- きっかけ語の無いコマンド (実測 52%) では、子を 1 本も起動しない
+- コマンド位置が透明で、きっかけ語の無いコマンドでは、子を 1 本も起動しない。実測 52% は opaque を入れる前の値で、入れた後に子を起動しない割合は記録なし (下の「悪い面」の分だけ減る)
 - gate を足すときは manifest に足すだけで、dispatcher の code は変えない
 - 親が子を起動できない故障では deny になる。この故障で fail-close の gate の対象が検査されずに通ることは無い
 - 判定部と合成部は、Lean のモデルと関数単位で一致を確かめている
 
 ### 悪い面
 
+- opaque 判定により、きっかけ語の無いコマンドでも全員起動になる場合が増え、起動費用が上がる。引数位置のバッククォート・算術内の識別子・`[[ -eq ]]`・`bash x.sh` / `source` / `sh -c` / `trap`・`$HOME/bin/x` / `~/bin/x` が当たる。向きは fail-closed (起動しすぎる側) だが、影響は遅延だけではない。きっかけ語が無く、本来は子を起動しなかった `bash x.sh` 等でも子を選ぶため、起動できない子 (ファイルの欠落・実行権なし) があると、親の故障として deny になる (「fail の向き」の「子を起動できない」)
 - 子が 0 と 2 以外の非 0 で終わる、exit 0 で出力が壊れている、timeout する、のどれでも素通りになる。その子の gate は、その回は効果を持たない
 - exec が失敗すると、source より古い binary の判定で通る
 - 子の状態遷移は `ChildLifecycle.lean` と `procgroup.als` で検証し、OS 境界 (実際の `spawn`・`waitid`/`killpg`/`kill`・猶予超過時の waiter detach・スレッド起動失敗時処理)・`stale` 時の `exec`・JSON の解釈はモデル外。cargo が無い環境では、回帰テストのうち binary を使う検査が skip される
