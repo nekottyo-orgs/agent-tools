@@ -9,9 +9,64 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::cmdpos::{cmdpos_line, Mode};
+use crate::cmdpos::{consume_backtick_end, consume_subst_end, extract_first_segment_and_prefix};
 
 pub const GH_POST_PREFIX: &str = r"(^|[^[:alnum:]_.-])gh([[:space:]]+-[^[:space:]]+([[:space:]]+[^-][^[:space:]]*)?)*[[:space:]]+";
+
+pub const CREATE_VALUE_FLAGS: &[&str] = &[
+    "-a",
+    "--assignee",
+    "--attach",
+    "-B",
+    "--base",
+    "-b",
+    "--body",
+    "-F",
+    "--body-file",
+    "-H",
+    "--head",
+    "--hostname",
+    "-l",
+    "--label",
+    "-m",
+    "--milestone",
+    "-p",
+    "--project",
+    "--recover",
+    "-R",
+    "--repo",
+    "-r",
+    "--reviewer",
+    "-T",
+    "--template",
+    "-t",
+    "--title",
+];
+
+pub const EDIT_VALUE_FLAGS: &[&str] = &[
+    "--add-assignee",
+    "--add-label",
+    "--add-project",
+    "--add-reviewer",
+    "--attach",
+    "-B",
+    "--base",
+    "-b",
+    "--body",
+    "-F",
+    "--body-file",
+    "--hostname",
+    "-m",
+    "--milestone",
+    "--remove-assignee",
+    "--remove-label",
+    "--remove-project",
+    "--remove-reviewer",
+    "-R",
+    "--repo",
+    "-t",
+    "--title",
+];
 
 fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("static regex"))
@@ -25,30 +80,22 @@ fn var_ref_re() -> &'static Regex {
     )
 }
 
-fn gh_cmd_any_re() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    re(
-        &R,
-        &format!(r"{GH_POST_PREFIX}(pr|issue|release|api)([[:space:]]|$)"),
-    )
-}
-
-fn gh_kind_re() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    re(
-        &R,
-        &format!(
-            r"{GH_POST_PREFIX}(pr|issue|release)[[:space:]]+[a-z-]+|{GH_POST_PREFIX}api([[:space:]]|$)"
-        ),
-    )
-}
-
-fn gh_strip_prefix_re() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    re(
-        &R,
-        r".*gh([[:space:]]+-[^[:space:]]+([[:space:]]+[^-][^[:space:]]*)?)*[[:space:]]+",
-    )
+/// Whether the `|` at `chars[i]` is the second half of a `>|`
+/// force-clobber redirection rather than a pipeline operator:
+/// directly preceded by an unescaped `>` that is not itself preceded
+/// by another `>` (`>>|` is append + pipe).
+fn force_clobber_pipe_at(chars: &[char], i: usize) -> bool {
+    if i == 0 || chars[i - 1] != '>' || (i >= 2 && chars[i - 2] == '>') {
+        return false;
+    }
+    // An odd run of backslashes escapes the `>`.
+    let mut backslashes = 0usize;
+    let mut j = i - 1;
+    while j > 0 && chars[j - 1] == '\\' {
+        backslashes += 1;
+        j -= 1;
+    }
+    backslashes.is_multiple_of(2)
 }
 
 /// 単純コマンド文字列をシェル引数トークンへ分解する (`_gh_post_tokenize` の移植)。
@@ -87,6 +134,15 @@ pub fn tokenize(s: &str) -> Vec<String> {
                     in_q.push(next);
                     i += 1;
                 }
+            } else if c == '$' && matches!(chars.get(i + 1), Some('(') | Some('{')) {
+                // Keep substitutions as one word; nested quotes stay inside.
+                let end = consume_subst_end(&chars, i);
+                in_q.extend(&chars[i..end]);
+                i = end.saturating_sub(1);
+            } else if c == '`' {
+                let end = consume_backtick_end(&chars, i);
+                in_q.extend(&chars[i..end]);
+                i = end.saturating_sub(1);
             } else if c == '"' {
                 tok = format!("{pre_q}{in_q}");
                 q = None;
@@ -110,10 +166,19 @@ pub fn tokenize(s: &str) -> Vec<String> {
                         has = true;
                     }
                 }
+                '|' if force_clobber_pipe_at(&chars, i) => {
+                    tok.push(c);
+                    has = true;
+                }
                 ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' => {
                     if has {
                         tokens.push(std::mem::take(&mut tok));
                         has = false;
+                    }
+                }
+                '#' if !has => {
+                    while i + 1 < len && chars[i + 1] != '\n' {
+                        i += 1;
                     }
                 }
                 '"' | '\'' => {
@@ -121,6 +186,30 @@ pub fn tokenize(s: &str) -> Vec<String> {
                     pre_q = std::mem::take(&mut tok);
                     in_q.clear();
                     has = true;
+                }
+                '$' if matches!(chars.get(i + 1), Some('(') | Some('{')) => {
+                    // One top-level word token; inner `--` etc. stays inside.
+                    let end = consume_subst_end(&chars, i);
+                    tok.extend(&chars[i..end]);
+                    has = true;
+                    i = end.saturating_sub(1);
+                }
+                '<' | '>' if chars.get(i + 1) == Some(&'(') => {
+                    // Process substitution <(...) / >(...): one word
+                    // component, with the same boundary rules as the
+                    // slicer (the `<`/`>` must directly precede `(`).
+                    // A real top-level `--` after it stays effective
+                    // because the token scan resumes after the `)`.
+                    let end = consume_subst_end(&chars, i);
+                    tok.extend(&chars[i..end]);
+                    has = true;
+                    i = end.saturating_sub(1);
+                }
+                '`' => {
+                    let end = consume_backtick_end(&chars, i);
+                    tok.extend(&chars[i..end]);
+                    has = true;
+                    i = end.saturating_sub(1);
                 }
                 _ => {
                     tok.push(c);
@@ -303,6 +392,9 @@ pub fn effective_cwd(prefix: &str, cur: &str, home: &str, tmpdir: &str) -> Strin
                     }
                     seg.push(c);
                 }
+                '|' if seg.ends_with('>') && !seg.ends_with(">>") && !seg.ends_with("\\>") => {
+                    seg.push(c);
+                }
                 ';' | '&' | '|' | '\n' => {
                     if !seg.chars().all(|ch| ch.is_whitespace()) {
                         stmts.push(std::mem::take(&mut seg));
@@ -361,79 +453,139 @@ pub fn effective_cwd(prefix: &str, cur: &str, home: &str, tmpdir: &str) -> Strin
     current
 }
 
+fn skip_gh_flags(tokens: &[String], mut idx: usize) -> usize {
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if tok == "-R" || tok == "--repo" || tok == "--hostname" {
+            idx += 2;
+        } else if tok.starts_with('-') {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
 /// 実行位置にある `gh` コマンドの種別 (`"pr create"` 等) を返す。
 pub fn cmd_kind(cmd: &str) -> Option<String> {
     let pattern = format!(r"{GH_POST_PREFIX}(pr|issue|release|api)([[:space:]]|$)");
-    let n = cmdpos_line(cmd, &pattern, Mode::Execute)?;
-    let line = cmd.split('\n').nth(n - 1)?;
-    let m = gh_kind_re().find(line)?.as_str();
-    let stripped = gh_strip_prefix_re().replace(m, "");
-    let trimmed = stripped.trim();
-    if trimmed.is_empty() {
-        return None;
+    let (seg, _) = extract_first_segment_and_prefix(cmd, &pattern)?;
+    let tokens = tokenize(&seg);
+    let gh_pos = tokens.iter().position(|t| t == "gh")?;
+    let group_pos = skip_gh_flags(&tokens, gh_pos + 1);
+    let group = tokens.get(group_pos)?.as_str();
+    match group {
+        "api" => Some("api".to_string()),
+        "pr" | "issue" | "release" => {
+            let sub_pos = skip_gh_flags(&tokens, group_pos + 1);
+            let sub = tokens.get(sub_pos)?.as_str();
+            let norm_sub = if group == "pr" && sub == "new" {
+                "create"
+            } else {
+                sub
+            };
+            Some(format!("{group} {norm_sub}"))
+        }
+        _ => None,
     }
-    let normalized = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-    Some(normalized)
 }
 
 /// 実行位置の `gh` から、その単純コマンドの終わりまで `(seg, prefix)` を返す。
 pub fn cmd_segment_and_prefix(cmd: &str) -> (String, String) {
     let pattern = format!(r"{GH_POST_PREFIX}(pr|issue|release|api)([[:space:]]|$)");
-    let Some(n) = cmdpos_line(cmd, &pattern, Mode::Execute) else {
-        return (cmd.to_string(), String::new());
+    extract_first_segment_and_prefix(cmd, &pattern)
+        .unwrap_or_else(|| (cmd.to_string(), String::new()))
+}
+
+fn is_short_value_flag(ch: char, value_flags: &[&str]) -> bool {
+    ch.is_ascii()
+        && value_flags
+            .iter()
+            .any(|f| f.len() == 2 && f.as_bytes()[0] == b'-' && f.as_bytes()[1] == ch as u8)
+}
+
+/// トークン列から `long_flag` / `short_flag` の値を出現順に抽出する。
+/// 他の値を取るフラグ (`value_flags`) や結合短縮フラグ (`-fr`, `-fd=false`) を正確に扱う。
+pub fn extract_flag_values_tokenized(
+    seg: &str,
+    long_flag: &str,
+    short_flag: Option<&str>,
+    value_flags: &[&str],
+) -> Vec<String> {
+    let tokens = tokenize(seg);
+    let long_eq = if long_flag.is_empty() {
+        None
+    } else {
+        Some(format!("{long_flag}="))
     };
-    let lines: Vec<&str> = cmd.split('\n').collect();
-    let Some(&first_line) = lines.get(n - 1) else {
-        return (cmd.to_string(), String::new());
-    };
-    let Some(m) = gh_cmd_any_re().find(first_line) else {
-        return (cmd.to_string(), String::new());
-    };
-    let m_str = m.as_str();
-    let rest_lines = lines[n - 1..].join("\n");
-    let after_m = &rest_lines[m.end()..];
-    let chars: Vec<char> = after_m.chars().collect();
-    let mut out = String::from(m_str);
-    let mut q: Option<char> = None;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if let Some(quote) = q {
-            if quote == '"' && c == '\\' {
-                out.push(c);
-                if i + 1 < chars.len() {
-                    i += 1;
-                    out.push(chars[i]);
-                }
+    let target_short = short_flag
+        .and_then(|sf| sf.strip_prefix('-'))
+        .and_then(|s| {
+            let mut cs = s.chars();
+            let c = cs.next()?;
+            cs.next().is_none().then_some(c)
+        });
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if !long_flag.is_empty() && tok == long_flag {
+            if let Some(val) = tokens.get(i + 1) {
+                out.push(val.clone());
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(prefix) = long_eq.as_deref() {
+            if let Some(val) = tok.strip_prefix(prefix) {
+                out.push(val.to_string());
                 i += 1;
                 continue;
-            } else if c == quote {
-                q = None;
-            }
-        } else {
-            match c {
-                '"' | '\'' => q = Some(c),
-                '\\' => {
-                    out.push(c);
-                    if i + 1 < chars.len() {
-                        i += 1;
-                        out.push(chars[i]);
-                    }
-                    i += 1;
-                    continue;
-                }
-                ';' | '&' | '|' | '\n' => break,
-                _ => {}
             }
         }
-        out.push(c);
+        if value_flags.contains(&tok) && tok.starts_with("--") {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') && !tok.starts_with("--") && tok.len() >= 2 {
+            let cluster = &tok[1..];
+            let mut step = 1usize;
+            for (off, ch) in cluster.char_indices() {
+                let rest = &cluster[off + ch.len_utf8()..];
+                if target_short == Some(ch) {
+                    if rest.is_empty() {
+                        if let Some(val) = tokens.get(i + 1) {
+                            out.push(val.clone());
+                        }
+                        step = 2;
+                    } else if let Some(val) = rest.strip_prefix('=') {
+                        out.push(val.to_string());
+                    } else {
+                        out.push(rest.to_string());
+                    }
+                    break;
+                }
+                if is_short_value_flag(ch, value_flags) {
+                    if rest.is_empty() {
+                        step = 2;
+                    }
+                    break;
+                }
+                if rest.starts_with('=') {
+                    break;
+                }
+            }
+            i += step;
+            continue;
+        }
         i += 1;
     }
-    let prefix = cmd
-        .split_once(&out)
-        .map(|(p, _)| p.to_string())
-        .unwrap_or_default();
-    (out, prefix)
+    out
 }
 
 fn has_escaped_newlines(body: &str) -> bool {
@@ -589,15 +741,61 @@ pub fn extract_create_body(
     BashBodyResult::Ok { body, invalid_utf8 }
 }
 
-/// `gh pr create` のトークン列から `--draft` / `-d` の最後の指定を読む。
+fn parse_pflag_bool(val: &str) -> bool {
+    matches!(val, "1" | "t" | "T" | "TRUE" | "true" | "True")
+}
+
+/// `gh pr create` のトークン列から `--draft` / `-d` (結合短縮フラグ含む) の最後の指定を読む。
 pub fn is_draft_command(seg: &str) -> bool {
+    let tokens = tokenize(seg);
     let mut draft = false;
-    for token in tokenize(seg) {
-        match token.as_str() {
-            "-d" | "--draft" | "-d=true" | "--draft=true" => draft = true,
-            "-d=false" | "--draft=false" => draft = false,
-            _ => {}
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = tokens[i].as_str();
+        if token == "--" {
+            break;
         }
+        if token == "--draft" {
+            draft = true;
+            i += 1;
+            continue;
+        }
+        if let Some(val) = token.strip_prefix("--draft=") {
+            draft = parse_pflag_bool(val);
+            i += 1;
+            continue;
+        }
+        if CREATE_VALUE_FLAGS.contains(&token) && token.starts_with("--") {
+            i += 2;
+            continue;
+        }
+        if token.starts_with('-') && !token.starts_with("--") && token.len() >= 2 {
+            let cluster = &token[1..];
+            let mut step = 1usize;
+            for (off, ch) in cluster.char_indices() {
+                let rest = &cluster[off + ch.len_utf8()..];
+                if ch == 'd' {
+                    if let Some(val) = rest.strip_prefix('=') {
+                        draft = parse_pflag_bool(val);
+                        break;
+                    }
+                    draft = true;
+                    continue;
+                }
+                if is_short_value_flag(ch, CREATE_VALUE_FLAGS) {
+                    if rest.is_empty() {
+                        step = 2;
+                    }
+                    break;
+                }
+                if rest.starts_with('=') {
+                    break;
+                }
+            }
+            i += step;
+            continue;
+        }
+        i += 1;
     }
     draft
 }
@@ -615,6 +813,30 @@ mod tests {
         assert!(is_draft_command("gh pr create --draft false"));
         assert!(is_draft_command("gh pr create -d=false -d=true"));
         assert!(!is_draft_command("gh pr create -d=true -d=false"));
+    }
+
+    #[test]
+    fn regression_round6_c_substitution_tokens_are_top_level_only() {
+        assert!(is_draft_command(
+            "gh pr create --title $(git log -1 --format=%s -- README.md) --draft"
+        ));
+        assert!(!is_draft_command("gh pr create --title $(printf --draft)"));
+        assert_eq!(
+            tokenize("gh pr create --title $(git log -1 --format=%s -- README.md) --draft"),
+            vec![
+                "gh",
+                "pr",
+                "create",
+                "--title",
+                "$(git log -1 --format=%s -- README.md)",
+                "--draft"
+            ]
+        );
+        assert!(is_draft_command("gh pr create --title `printf --` --draft"));
+        assert!(!is_draft_command("gh pr create --title ${X:- --draft}"));
+        assert!(is_draft_command(
+            "gh pr create --title ${X:-one;two} --draft"
+        ));
     }
 
     #[test]
@@ -714,5 +936,392 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn at8_cmd_segment_and_prefix_ignores_quoted_gh() {
+        let cmd = "echo \"gh pr create\" && gh pr create --body-file /tmp/b.md";
+        let (seg, prefix) = cmd_segment_and_prefix(cmd);
+        assert_eq!(seg, "gh pr create --body-file /tmp/b.md");
+        assert_eq!(prefix, "echo \"gh pr create\" && ");
+        assert_eq!(cmd_kind(cmd).as_deref(), Some("pr create"));
+
+        let kind_cmd = "echo \"gh issue list\" && gh pr create --body-file /tmp/b.md";
+        assert_eq!(cmd_kind(kind_cmd).as_deref(), Some("pr create"));
+    }
+
+    #[test]
+    fn draft_flag_skips_value_taking_flag_arguments() {
+        assert!(!is_draft_command("gh pr create --title \"--draft\""));
+        assert!(!is_draft_command("gh pr create --title \"fix -d bug\""));
+        assert!(is_draft_command("gh pr create --title \"--draft\" --draft"));
+        assert!(!is_draft_command("gh pr create --title x # --draft"));
+        assert!(is_draft_command(
+            "gh pr create --title \"#notacomment\" --draft"
+        ));
+        assert!(is_draft_command("gh pr create --draft=TRUE"));
+        assert!(!is_draft_command("gh pr create --draft --draft=FALSE"));
+    }
+
+    #[test]
+    fn cmd_kind_and_segment_support_wrappers() {
+        let cmd_wrapped = "bash -c 'gh pr create -R owner/repo --body-file /tmp/b.md'";
+        assert_eq!(cmd_kind(cmd_wrapped).as_deref(), Some("pr create"));
+        let (seg, prefix) = cmd_segment_and_prefix(cmd_wrapped);
+        assert_eq!(seg, "gh pr create -R owner/repo --body-file /tmp/b.md");
+        assert_eq!(prefix, "");
+
+        let cmd_command = "cd /tmp && command gh pr create -R owner/repo --body b";
+        assert_eq!(cmd_kind(cmd_command).as_deref(), Some("pr create"));
+        let (seg2, prefix2) = cmd_segment_and_prefix(cmd_command);
+        assert_eq!(seg2, "gh pr create -R owner/repo --body b");
+        assert_eq!(prefix2, "cd /tmp && ");
+    }
+
+    #[test]
+    fn extract_flag_values_tokenized_handles_combined_and_short_attached() {
+        assert_eq!(
+            extract_flag_values_tokenized(
+                "gh pr create --draft --reviewer copilot -r alice",
+                "--reviewer",
+                Some("-r"),
+                CREATE_VALUE_FLAGS,
+            ),
+            vec!["copilot".to_string(), "alice".to_string()]
+        );
+        assert_eq!(
+            extract_flag_values_tokenized(
+                "gh pr create --draft --title \"-r bob\" -ralice",
+                "--reviewer",
+                Some("-r"),
+                CREATE_VALUE_FLAGS,
+            ),
+            vec!["alice".to_string()]
+        );
+        assert_eq!(
+            extract_flag_values_tokenized(
+                "gh pr edit 123 -R owner/repo --add-reviewer alice",
+                "",
+                Some("-R"),
+                EDIT_VALUE_FLAGS,
+            ),
+            vec!["owner/repo".to_string()]
+        );
+    }
+
+    #[test]
+    fn regression_round1_attach_and_combined_short_flags_and_pr_new() {
+        assert!(!is_draft_command("gh pr create --attach --draft --title x"));
+        assert!(!is_draft_command(
+            "gh pr create --draft -fd=false --title x"
+        ));
+        assert!(!is_draft_command("gh pr create -ft --draft --title x"));
+        assert_eq!(
+            extract_flag_values_tokenized(
+                "gh pr create --draft -fr alice",
+                "--reviewer",
+                Some("-r"),
+                CREATE_VALUE_FLAGS,
+            ),
+            vec!["alice".to_string()]
+        );
+        assert_eq!(
+            extract_flag_values_tokenized(
+                "gh pr create --draft -dr alice",
+                "--reviewer",
+                Some("-r"),
+                CREATE_VALUE_FLAGS,
+            ),
+            vec!["alice".to_string()]
+        );
+        assert_eq!(
+            extract_flag_values_tokenized(
+                "gh pr create --draft -fralice",
+                "--reviewer",
+                Some("-r"),
+                CREATE_VALUE_FLAGS,
+            ),
+            vec!["alice".to_string()]
+        );
+        assert_eq!(
+            extract_flag_values_tokenized(
+                "gh pr edit 123 -R owner/repo --attach -Rother/wrongrepo --add-reviewer alice",
+                "--repo",
+                Some("-R"),
+                EDIT_VALUE_FLAGS,
+            ),
+            vec!["owner/repo".to_string()]
+        );
+        assert_eq!(
+            cmd_kind("gh pr -R owner/repo create --body b").as_deref(),
+            Some("pr create")
+        );
+        assert_eq!(cmd_kind("gh pr new --body b").as_deref(), Some("pr create"));
+    }
+
+    #[test]
+    fn regression_round10_p1_process_substitution_is_one_word_component() {
+        // <(...) / >(...): inner `--` must not stop the draft scan.
+        assert!(is_draft_command(
+            "gh pr create --body-file <(printf -- x) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --body-file >(printf -- x) --draft"
+        ));
+        assert_eq!(
+            tokenize("gh pr create --body-file <(printf -- x) --draft"),
+            vec![
+                "gh",
+                "pr",
+                "create",
+                "--body-file",
+                "<(printf -- x)",
+                "--draft"
+            ]
+        );
+        assert_eq!(
+            tokenize("gh pr create --body-file >(printf -- x) --draft"),
+            vec![
+                "gh",
+                "pr",
+                "create",
+                "--body-file",
+                ">(printf -- x)",
+                "--draft"
+            ]
+        );
+        // Nested parens / quoted `)` inside the process substitution.
+        assert!(is_draft_command(
+            "gh pr create --body-file <(printf -- ')') --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --body-file <(printf -- $(printf -- y)) --draft"
+        ));
+        // Attached to a word / as a redirect target value.
+        assert!(is_draft_command(
+            "gh pr create --body-file=<(printf -- x) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title x --body-file <(printf -- x) --draft"
+        ));
+        // A real top-level `--` after the substitution stays effective.
+        assert!(!is_draft_command(
+            "gh pr create --body-file <(printf x) -- --draft"
+        ));
+        assert!(!is_draft_command("gh pr create --body-file <(printf -- x)"));
+        // Unclosed process substitution stays fail-closed: no draft is seen.
+        assert!(!is_draft_command(
+            "gh pr create --body-file <(printf -- x --draft"
+        ));
+        // Inside double quotes `<(` is literal text, not a substitution;
+        // the quoted `--` is part of the title value either way.
+        assert!(is_draft_command(
+            r#"gh pr create --title "<(printf -- x)" --draft"#
+        ));
+        assert!(!is_draft_command(
+            r#"gh pr create --title "<(printf -- x)""#
+        ));
+    }
+
+    #[test]
+    fn regression_round10_p2_case_inside_substitution_is_consumed_whole() {
+        // The case arm's `)` must not end the substitution early.
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in x) printf -- x;; esac) --draft"
+        ));
+        assert_eq!(
+            tokenize("gh pr create --title $(case x in x) printf -- x;; esac) --draft"),
+            vec![
+                "gh",
+                "pr",
+                "create",
+                "--title",
+                "$(case x in x) printf -- x;; esac)",
+                "--draft"
+            ]
+        );
+        // Optional leading paren, alternation, fallthrough operators.
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in (a|b) printf -- x;;& *) printf -- y;; esac) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in x) printf -- x;& esac) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in x) printf -- x;;& esac) --draft"
+        ));
+        // Last arm without `;;`, comment with unbalanced quote in the body.
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in x) printf -- x\nesac) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(case a in a) echo hi # don't\n;; esac) --draft"
+        ));
+        // Nested case in a case body.
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in x) case y in y) printf --;; esac;; esac) --draft"
+        ));
+        // Case inside a nested substitution / subshell / parameter expansion.
+        assert!(is_draft_command(
+            "gh pr create --title $(printf %s \"$(case x in x) printf --;; esac)\") --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title ${X:-$(case x in x) printf --;; esac)} --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $( (case x in x) printf --;; esac) ) --draft"
+        ));
+        // Case inside a process substitution (P1 x P2 interaction).
+        assert!(is_draft_command(
+            "gh pr create --body-file <(case x in x) printf --;; esac) --draft"
+        ));
+        // Extglob pattern in a case arm.
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in @(a|b)) printf --;; esac) --draft"
+        ));
+        // A real top-level `--` after the substitution stays effective.
+        assert!(!is_draft_command(
+            "gh pr create --title $(case x in x) printf -- x;; esac) -- --draft"
+        ));
+        assert!(!is_draft_command(
+            "gh pr create --title $(case x in x) printf -- x;; esac)"
+        ));
+        // Unterminated case / substitution stays fail-closed: `--` inside
+        // is never exposed, and no draft after the construct is invented.
+        assert!(!is_draft_command(
+            "gh pr create --title $(case x in x) printf -- x;;) --draft"
+        ));
+        // Argument / redirect-target words named case/esac are not constructs.
+        assert!(is_draft_command(
+            "gh pr create --title $(echo case esac --) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(printf -- >case) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(printf -- >esac) --draft"
+        ));
+        // Arithmetic: a variable named `case` is not a case construct.
+        assert!(is_draft_command("gh pr create --title $((case+1)) --draft"));
+        assert!(is_draft_command(
+            "gh pr create --title $((case + 1)) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $((x>1?2:3)) --draft"
+        ));
+        // More valid case/context shapes inside the substitution.
+        assert!(is_draft_command(
+            "gh pr create --title $(case esac in (esac) printf --;; esac) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in *) printf --;; esac) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(case x in x)printf -- x;;esac) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(case $(printf -- x) in x) printf --;; esac) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $( { case x in x) printf --;; esac; } ) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(if true; then case x in x) printf --;; esac; fi) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title ${X:-<(printf --)} --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(( $(case x in x) printf -- 1;; esac) + 1 )) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(echo @(a|--b)) --draft"
+        ));
+        assert!(is_draft_command(
+            "gh pr create --title $(printf -- `echo x`) --draft"
+        ));
+    }
+
+    #[test]
+    fn regression_round10_p3_force_clobber_is_one_redirect_token() {
+        assert_eq!(
+            tokenize("gh pr create --title x >| /dev/null --draft"),
+            vec![
+                "gh",
+                "pr",
+                "create",
+                "--title",
+                "x",
+                ">|",
+                "/dev/null",
+                "--draft"
+            ]
+        );
+        assert_eq!(
+            tokenize("gh pr create --title x>|/dev/null --draft"),
+            vec!["gh", "pr", "create", "--title", "x>|/dev/null", "--draft"]
+        );
+        assert!(is_draft_command(
+            "gh pr create --title x >| /dev/null --draft"
+        ));
+        // `>>|` is append + pipe in bash, not force-clobber: the pipe token
+        // boundary is preserved (segment slicing cuts there, see cmdpos).
+        assert_eq!(
+            tokenize("gh pr create --title x >>| cat --draft"),
+            vec!["gh", "pr", "create", "--title", "x", ">>", "cat", "--draft"]
+        );
+    }
+
+    #[test]
+    fn regression_round11_arith_comparison_paren_case_variable_is_grouping() {
+        // `<` / `>` inside $((...)) are comparison/shift operators; a
+        // following `(` is arithmetic grouping, not process substitution.
+        // A variable named `case` in the group must not push a Case frame
+        // that swallows the closing parens (and the trailing --draft).
+        assert_eq!(
+            tokenize("gh pr create --title t --body $((x>(case))) --draft"),
+            vec![
+                "gh",
+                "pr",
+                "create",
+                "--title",
+                "t",
+                "--body",
+                "$((x>(case)))",
+                "--draft"
+            ]
+        );
+        for arith in [
+            "$((x>(case)))",
+            "$((x<(case)))",
+            "$((x>=(case)))",
+            "$((x>>(case)))",
+            "$((x<<(case)))",
+            "$((2<(case)))",
+            "$((>(case)))",
+            "$((x>(case )))",
+        ] {
+            assert!(
+                is_draft_command(&format!("gh pr create --title t --body {arith} --draft")),
+                "arithmetic grouping {arith} must expose --draft"
+            );
+            assert!(
+                !is_draft_command(&format!("gh pr create --title t --body {arith}")),
+                "arithmetic grouping {arith} without --draft must stay non-draft"
+            );
+        }
+        // Preserved shapes: nested $(...) inside arithmetic and a real
+        // case inside that substitution still consume the whole construct.
+        assert!(is_draft_command(
+            "gh pr create --title $(( $(case x in x) printf -- 1;; esac) + 1 )) --draft"
+        ));
+        assert!(is_draft_command("gh pr create --title $((case+1)) --draft"));
+        // Unterminated arithmetic / grouping stays fail-closed.
+        assert!(!is_draft_command(
+            "gh pr create --title t --body $((x>(case)) --draft"
+        ));
+        assert!(!is_draft_command(
+            "gh pr create --title t --body $((x>(case) --draft"
+        ));
     }
 }
