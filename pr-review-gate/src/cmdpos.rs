@@ -406,11 +406,16 @@ impl UnquotedState {
                             self.at_cmd_start = false;
                         }
                         Some(SliceFrame::ArithParen) => {
-                            // Consumer-only: a nested expansion inside
+                            // Consumer-only: a nested `$(...)` inside
                             // arithmetic starts a fresh command context;
                             // any other `(` is an arithmetic grouping paren
-                            // whose words are not commands.
-                            if matches!(self.prev, Some('$' | '<' | '>')) {
+                            // whose words are not commands. In particular
+                            // a `(` after `<`/`>` is grouping behind a
+                            // comparison/shift operator, not process
+                            // substitution (which does not exist inside
+                            // arithmetic: `$(( <(echo 1) ))` is a bash
+                            // syntax error).
+                            if matches!(self.prev, Some('$')) {
                                 self.frame_stack.push(SliceFrame::WordParen);
                                 self.at_word_start = true;
                                 self.at_cmd_start = true;

@@ -1271,4 +1271,57 @@ mod tests {
             vec!["gh", "pr", "create", "--title", "x", ">>", "cat", "--draft"]
         );
     }
+
+    #[test]
+    fn regression_round11_arith_comparison_paren_case_variable_is_grouping() {
+        // `<` / `>` inside $((...)) are comparison/shift operators; a
+        // following `(` is arithmetic grouping, not process substitution.
+        // A variable named `case` in the group must not push a Case frame
+        // that swallows the closing parens (and the trailing --draft).
+        assert_eq!(
+            tokenize("gh pr create --title t --body $((x>(case))) --draft"),
+            vec![
+                "gh",
+                "pr",
+                "create",
+                "--title",
+                "t",
+                "--body",
+                "$((x>(case)))",
+                "--draft"
+            ]
+        );
+        for arith in [
+            "$((x>(case)))",
+            "$((x<(case)))",
+            "$((x>=(case)))",
+            "$((x>>(case)))",
+            "$((x<<(case)))",
+            "$((2<(case)))",
+            "$((>(case)))",
+            "$((x>(case )))",
+        ] {
+            assert!(
+                is_draft_command(&format!("gh pr create --title t --body {arith} --draft")),
+                "arithmetic grouping {arith} must expose --draft"
+            );
+            assert!(
+                !is_draft_command(&format!("gh pr create --title t --body {arith}")),
+                "arithmetic grouping {arith} without --draft must stay non-draft"
+            );
+        }
+        // Preserved shapes: nested $(...) inside arithmetic and a real
+        // case inside that substitution still consume the whole construct.
+        assert!(is_draft_command(
+            "gh pr create --title $(( $(case x in x) printf -- 1;; esac) + 1 )) --draft"
+        ));
+        assert!(is_draft_command("gh pr create --title $((case+1)) --draft"));
+        // Unterminated arithmetic / grouping stays fail-closed.
+        assert!(!is_draft_command(
+            "gh pr create --title t --body $((x>(case)) --draft"
+        ));
+        assert!(!is_draft_command(
+            "gh pr create --title t --body $((x>(case) --draft"
+        ));
+    }
 }

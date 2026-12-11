@@ -2682,3 +2682,52 @@ fn regression_round10_p4_heredoc_dash_differential() {
         "R10 P4: bash argv must be pr edit 123 --add-reviewer alice: {calls:?}"
     );
 }
+
+// ---- fix round 11 (delta9 must-1 regression: arithmetic grouping) ----
+
+#[test]
+fn regression_round11_arith_comparison_grouping_differential() {
+    let env = TestEnv::new(StubConfig::default());
+    std::fs::write(
+        env.work_dir.join("body.md"),
+        "Deploy body prose for the round11 differential cases.\n",
+    )
+    .unwrap();
+    // Exact failing input from the delta9 review: bash-valid, gate must
+    // Allow (the `--draft` after $((x>(case))) is a real flag).
+    assert_differential_exec(
+        &env,
+        "R11 exact body arith gt (case) draft",
+        "gh pr create --title t --body $((x>(case))) --draft",
+    );
+    // Bash-valid remainder of the family (the bare $((>(case))) shape is
+    // a bash syntax error as a whole expression, so it is covered at the
+    // tokenize level in bash_post unit tests instead).
+    for (label, arith) in [
+        ("gt", "$((x>(case)))"),
+        ("lt", "$((x<(case)))"),
+        ("ge", "$((x>=(case)))"),
+        ("rshift", "$((x>>(case)))"),
+        ("lshift", "$((x<<(case)))"),
+        ("num-lt", "$((2<(case)))"),
+        ("trailing-space", "$((x>(case )))"),
+    ] {
+        assert_differential_exec(
+            &env,
+            &format!("R11 arith {label} grouping draft"),
+            &format!("gh pr create --title {arith} --body-file body.md --draft"),
+        );
+    }
+    assert_differential(
+        &env,
+        "R11 arith gt (case) non-draft",
+        "gh pr create --title $((x>(case))) --body-file body.md",
+        true,
+    );
+    // Preserved shape: a variable named `case` directly in arithmetic.
+    assert_differential_exec(
+        &env,
+        "R11 arith case variable draft",
+        "gh pr create --title $((case+1)) --body-file body.md --draft",
+    );
+}
