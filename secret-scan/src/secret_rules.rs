@@ -755,6 +755,12 @@ fn union_assignment_rhs(tail: &str) -> Option<&str> {
 
 // Python / TypeScript 等の型注釈 (`key: TypeName = ...` / `key: TypeName | ...`) の型名か。
 // 代入先が秘密らしいリテラルの場合は型名を抑止しない (SS-5 の fail-open 防止)
+fn is_query_start(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('?') else { return false };
+    let name = rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')).count();
+    name > 0 && rest[name..].starts_with('=')
+}
+
 fn is_type_annotation_ctx(value: &str, key_val_sep: &str, after_val: &str, threshold: f64) -> bool {
     if !key_val_sep.contains(':') || key_val_sep.contains('=') {
         return false;
@@ -1116,7 +1122,8 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
             Box::new(|c, _| {
                 let v = group(c, 1);
                 let digits = v.bytes().take_while(u8::is_ascii_digit).count();
-                if (1..=5).contains(&digits) && v[digits..].starts_with(['?', '#']) {
+                // 実パスワードが数字始まりで `?` を含む場合に備え、`?name=` の形まで見たときだけ除く (上限: `2?ab=…` 形のパスワードは取りこぼす)
+                if (1..=5).contains(&digits) && is_query_start(&v[digits..]) {
                     return None;
                 }
                 assigned_value(v, 2.0)
