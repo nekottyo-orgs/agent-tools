@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.2.5](https://github.com/nekottyo-orgs/agent-tools/compare/bash-gates/v0.2.4...bash-gates/v0.2.5) - 2026-12-11
+
+### Changes
+- fix(bash-gates): select() の展開・行継続による gate 回避を修正 by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/112
+
 ## [v0.2.4](https://github.com/nekottyo-orgs/agent-tools/compare/bash-gates/v0.2.3...bash-gates/v0.2.4) - 2026-12-08
 
 ### Changes
