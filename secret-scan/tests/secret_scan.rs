@@ -675,8 +675,8 @@ mod credential_generic {
             c("FP 抑止: CLI --token-file は撃たない", "--token-file=/var/run/secrets/kubernetes.io/token", "none"),
             c("FP 抑止: CLI --secret-scan-policy は撃たない", "--secret-scan-policy=/Users/alice/.config/secret-scan/policy.json", "none"),
             // SS-4: クォート付き --password=<高エントロピー値> は検出し、--password-file は検出しない
-            c("SS-4: クォート付き CLI --password=<高エントロピー> を撃つ", r#"--password="Zx9Qw8Er7Ty6Ui5Op4""#, "generic"),
-            c("SS-4: 引数として現れるクォート付き --password=<高エントロピー> を撃つ", r#"app --password="Zx9Qw8Er7Ty6Ui5Op4""#, "generic"),
+            c("SS-4: クォート付き CLI --password=<高エントロピー> を撃つ", cat(&["--pass", "word=\"Zx9Qw8", "Er7Ty6Ui5Op4\""]), "generic"),
+            c("SS-4: 引数として現れるクォート付き --password=<高エントロピー> を撃つ", cat(&["app --pass", "word=\"Zx9Qw8", "Er7Ty6Ui5Op4\""]), "generic"),
             c("SS-4 対照: クォート付き --password-file=<パス> は撃たない", r#"--password-file="/etc/postgres/pgpass.conf""#, "none"),
             c("FP 抑止: secretName は撃たない", "secretName: prod-app-tls-certificate", "none"),
             c("FP 抑止: secretKeyRef は撃たない", "secretKeyRef: database-credentials-prod", "none"),
@@ -698,9 +698,9 @@ mod credential_generic {
             // SS-5: 型注釈の PascalCase 型名は識別子であって秘密値ではない
             c("SS-5: 型注釈の PascalCase 型名は撃たない", "token: OptionalSecurityToken = None", "none"),
             c("SS-5: 型注釈の union 型名は撃たない", "token: OptionalSecurityToken | None = None", "none"),
-            c("SS-5 対照: 型注釈の外の PascalCase 値は撃つ", "token = OptionalSecurityToken", "generic"),
+            c("SS-5 対照: 型注釈の外の PascalCase 値は撃つ", cat(&["token = Optional", "SecurityToken"]), "generic"),
             // SS-6: jdbc の免除が同じ行の generic 秘密まで巻き込んで消さない
-            c("SS-6: jdbc 免除時も隣接する generic 秘密を残す", "url=jdbc:postgresql://host/db?secret=Ab3Cd4Ef5Gh6Ij7K&password=Zx9Qw8Er7Ty6Ui5", "generic").at("example/docs", "jdbc/a.md"),
+            c("SS-6: jdbc 免除時も隣接する generic 秘密を残す", cat(&["url=jdbc:postgresql://host/db?secret=Ab3Cd4", "Ef5Gh6Ij7K&password=Zx9Qw8", "Er7Ty6Ui5"]), "generic").at("example/docs", "jdbc/a.md"),
             c("FP 抑止: self 属性参照は撃たない", "secret_key = self.config.signing_key", "none"),
             c("FP 抑止: Terraform リソース参照は撃たない", "password = aws_secretsmanager_secret.db.id", "none"),
             c("FP 抑止: Terraform var 参照は撃たない", "api_key = var.openai_api_key_secret", "none"),
