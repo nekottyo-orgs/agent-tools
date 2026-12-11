@@ -119,11 +119,12 @@ enum SliceFrame {
     ExtglobParen,
     ParamBrace,
     Case(CasePhase),
-    /// Arithmetic `$((...))` grouping frame. Only the substitution
-    /// consumer (`consume_subst_end`) pushes this; the slicer never does,
-    /// so slicer behaviour is unchanged. Words directly inside arithmetic
-    /// are not commands (a variable named `case` is not a case construct),
-    /// mirroring `ParamBrace`/`ExtglobParen` in `finish_word`.
+    /// Arithmetic `$((...))` grouping frame, pushed by
+    /// `push_arith_if_present` (consumer) and by the `$(` pending flag
+    /// in `advance_char` (slicer/WalkScanner/DQ sub-states). Words
+    /// directly inside arithmetic are not commands (a variable named
+    /// `case` is not a case construct), mirroring
+    /// `ParamBrace`/`ExtglobParen` in `finish_word`.
     ArithParen,
     /// Quote frames for the substitution consumer's shared stack:
     /// single-quote, double-quote and backtick regions. The slicer keeps
@@ -142,6 +143,7 @@ struct LineContState {
     word_buf: [u8; 8],
     word_len: u8,
     word_cmd_start: bool,
+    dollar_paren_pending: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +164,9 @@ struct UnquotedState {
     word_len: u8,
     word_cmd_start: bool,
     extglob_enabled: bool,
+    // True only immediately after a `$(` opener: a following `(` is
+    // the arithmetic second paren, not a subshell/process subst.
+    dollar_paren_pending: bool,
 }
 
 impl Default for UnquotedState {
@@ -185,6 +190,7 @@ impl UnquotedState {
             word_len: 0,
             word_cmd_start: false,
             extglob_enabled,
+            dollar_paren_pending: false,
         }
     }
 
@@ -223,6 +229,7 @@ impl UnquotedState {
             self.word_buf = cont.word_buf;
             self.word_len = cont.word_len;
             self.word_cmd_start = cont.word_cmd_start;
+            self.dollar_paren_pending = cont.dollar_paren_pending;
         } else {
             self.at_word_start = true;
             self.at_cmd_start = !self.in_non_cmd_frame();
@@ -230,6 +237,7 @@ impl UnquotedState {
             self.bang_at_cmd_start = false;
             self.word_len = 0;
             self.word_cmd_start = false;
+            self.dollar_paren_pending = false;
         }
     }
 
@@ -242,11 +250,13 @@ impl UnquotedState {
             word_buf: self.word_buf,
             word_len: self.word_len,
             word_cmd_start: self.word_cmd_start,
+            dollar_paren_pending: self.dollar_paren_pending,
         });
         self.at_word_start = false;
         self.at_cmd_start = false;
         self.prev = None;
         self.bang_at_cmd_start = false;
+        self.dollar_paren_pending = false;
     }
 
     fn after_escape(&mut self) {
@@ -255,6 +265,7 @@ impl UnquotedState {
         self.at_cmd_start = false;
         self.prev = None;
         self.bang_at_cmd_start = false;
+        self.dollar_paren_pending = false;
     }
 
     fn after_quote_open(&mut self, q: char) {
@@ -263,6 +274,7 @@ impl UnquotedState {
         self.at_cmd_start = false;
         self.prev = Some(q);
         self.bang_at_cmd_start = false;
+        self.dollar_paren_pending = false;
     }
 
     fn after_quote_close(&mut self, q: char) {
@@ -271,6 +283,7 @@ impl UnquotedState {
         self.at_cmd_start = false;
         self.prev = Some(q);
         self.bang_at_cmd_start = false;
+        self.dollar_paren_pending = false;
     }
 
     fn toggle_backtick(&mut self, next_bt_id: &mut u64) {
@@ -287,6 +300,7 @@ impl UnquotedState {
         self.at_cmd_start = false;
         self.prev = Some('`');
         self.bang_at_cmd_start = false;
+        self.dollar_paren_pending = false;
     }
 
     fn finish_word(&mut self) {
@@ -353,6 +367,7 @@ impl UnquotedState {
     }
 
     fn advance_char(&mut self, c: char) {
+        let dollar_paren_pending = std::mem::replace(&mut self.dollar_paren_pending, false);
         match c {
             '!' => {
                 if self.word_len == 0 {
@@ -381,13 +396,22 @@ impl UnquotedState {
                     self.prev == Some('!') && self.bang_at_cmd_start && !self.extglob_enabled;
                 let is_extglob_prefix = matches!(self.prev, Some('@' | '+' | '*' | '?'))
                     || (self.prev == Some('!') && !is_negation_subshell);
-                if !self.in_bt {
+                if !self.in_bt && dollar_paren_pending {
+                    // Second `(` of `$((`: arithmetic expansion. Its
+                    // words are not commands, so a variable named
+                    // `case` behind `<`/`>` (or any other operator)
+                    // must not push a Case frame.
+                    self.frame_stack.push(SliceFrame::ArithParen);
+                    self.at_word_start = false;
+                    self.at_cmd_start = false;
+                } else if !self.in_bt {
                     match self.frame_stack.last() {
                         Some(SliceFrame::ParamBrace) => {
                             if self.prev == Some('$') {
                                 self.frame_stack.push(SliceFrame::WordParen);
                                 self.at_word_start = true;
                                 self.at_cmd_start = true;
+                                self.dollar_paren_pending = true;
                             } else {
                                 self.at_word_start = false;
                                 self.at_cmd_start = false;
@@ -402,11 +426,14 @@ impl UnquotedState {
                                 SliceFrame::SubshellParen
                             };
                             self.frame_stack.push(frame);
+                            if self.prev == Some('$') {
+                                self.dollar_paren_pending = true;
+                            }
                             self.at_word_start = false;
                             self.at_cmd_start = false;
                         }
                         Some(SliceFrame::ArithParen) => {
-                            // Consumer-only: a nested `$(...)` inside
+                            // A nested `$(...)` inside
                             // arithmetic starts a fresh command context;
                             // any other `(` is an arithmetic grouping paren
                             // whose words are not commands. In particular
@@ -419,6 +446,7 @@ impl UnquotedState {
                                 self.frame_stack.push(SliceFrame::WordParen);
                                 self.at_word_start = true;
                                 self.at_cmd_start = true;
+                                self.dollar_paren_pending = true;
                             } else {
                                 self.frame_stack.push(SliceFrame::ArithParen);
                                 self.at_word_start = false;
@@ -430,6 +458,9 @@ impl UnquotedState {
                                 self.frame_stack.push(SliceFrame::WordParen);
                                 self.at_word_start = true;
                                 self.at_cmd_start = true;
+                                if self.prev == Some('$') {
+                                    self.dollar_paren_pending = true;
+                                }
                             } else if is_extglob_prefix {
                                 self.frame_stack.push(SliceFrame::ExtglobParen);
                                 self.at_word_start = false;
@@ -697,6 +728,14 @@ enum QuoteStepOutcome {
     CommentInCmdSubst,
 }
 
+/// Fresh DQ `$(...)` sub-state: a directly following `(` is the
+/// arithmetic second paren (see `dollar_paren_pending`).
+fn new_dollar_paren_sub(extglob_enabled: bool) -> Box<UnquotedState> {
+    let mut sub = UnquotedState::new(extglob_enabled);
+    sub.dollar_paren_pending = true;
+    Box::new(sub)
+}
+
 fn step_quote_stack<I>(
     c: char,
     it: &mut I,
@@ -755,9 +794,9 @@ where
             } else if *prev_dollar && c == '(' {
                 *prev_dollar = false;
                 push_buf(&mut quote_buf, c);
-                StackStep::Push(QuoteFrame::DqCmdSubst(Box::new(UnquotedState::new(
+                StackStep::Push(QuoteFrame::DqCmdSubst(new_dollar_paren_sub(
                     extglob_enabled,
-                ))))
+                )))
             } else {
                 *prev_dollar = false;
                 push_buf(&mut quote_buf, c);
@@ -784,9 +823,9 @@ where
             } else if *prev_dollar && c == '(' {
                 *prev_dollar = false;
                 push_buf(&mut quote_buf, c);
-                StackStep::Push(QuoteFrame::DqCmdSubst(Box::new(UnquotedState::new(
+                StackStep::Push(QuoteFrame::DqCmdSubst(new_dollar_paren_sub(
                     extglob_enabled,
-                ))))
+                )))
             } else {
                 *prev_dollar = false;
                 push_buf(&mut quote_buf, c);
@@ -1230,10 +1269,13 @@ fn feed_dollar_opener(state: &mut UnquotedState, opener: char) {
 }
 
 /// After a `$(` opener, a directly following `(` makes this arithmetic
-/// expansion `$((...))`: push the consumer-only [`SliceFrame::ArithParen`]
-/// frame instead of letting the slicer machine open a subshell whose
-/// first word (e.g. a variable named `case`) would be misread as a
-/// command. Returns the index just past the arithmetic `(`.
+/// expansion `$((...))`: push the [`SliceFrame::ArithParen`] frame
+/// instead of letting the frame machine open a subshell whose first
+/// word (e.g. a variable named `case`) would be misread as a command.
+/// The char-by-char slicer paths get the same frame from
+/// `dollar_paren_pending` in `advance_char`; this manual push clears
+/// that flag so a grouping `(` next is not mistaken for the opener.
+/// Returns the index just past the arithmetic `(`.
 fn push_arith_if_present(state: &mut UnquotedState, chars: &[char], i: usize) -> usize {
     if chars.get(i) == Some(&'(') {
         state.frame_stack.push(SliceFrame::ArithParen);
@@ -1241,6 +1283,7 @@ fn push_arith_if_present(state: &mut UnquotedState, chars: &[char], i: usize) ->
         state.at_cmd_start = false;
         state.prev = Some('(');
         state.bang_at_cmd_start = false;
+        state.dollar_paren_pending = false;
         i + 1
     } else {
         i
@@ -4188,6 +4231,109 @@ mod tests {
         assert_eq!(
             cmdpos_line("echo x | gh pr create --title y", CREATE, Mode::Execute),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn regression_round12_slicer_arith_paren_case_does_not_overrun_separator() {
+        // Round 12 (delta10 must-1, fail-open): `>` / `<` inside
+        // $((...)) must not turn the following `(` into process
+        // substitution in the slicer/WalkScanner paths. Otherwise a
+        // variable named `case` pushes a Case frame that never closes
+        // and the segment overruns `;` / `|` / `&&` / newline into a
+        // later unrelated `--draft`.
+        for arith in ["$((x>(case)))", "$((x<(case)))"] {
+            let first = format!("gh pr create --title t --body {arith}");
+            for sep in [
+                "; echo --draft",
+                " && echo --draft",
+                " | cat --draft",
+                "\necho --draft",
+            ] {
+                assert_eq!(
+                    extract_exec_segments(&format!("{first}{sep}"), CREATE),
+                    vec![first.clone()],
+                    "arith {arith} separator {sep:?} must end the segment"
+                );
+            }
+            assert_eq!(
+                extract_exec_segments(&format!("{first}; gh pr create --title u --draft"), CREATE),
+                vec![first.clone(), "gh pr create --title u --draft".to_string()]
+            );
+            // With-draft EOL form (round 11) stays one segment.
+            assert_eq!(
+                extract_exec_segments(&format!("{first} --draft"), CREATE),
+                vec![format!("{first} --draft")]
+            );
+            assert_eq!(
+                extract_exec_segments(&format!("{first} --draft; echo hi"), CREATE),
+                vec![format!("{first} --draft")]
+            );
+            // Wrapper peeling goes through split_unquoted_separators.
+            assert_eq!(
+                extract_exec_segments(&format!("command {first} --draft"), CREATE),
+                vec![format!("{first} --draft")]
+            );
+            assert_eq!(
+                extract_exec_segments(&format!("command {first}; echo --draft"), CREATE),
+                vec![first.clone()]
+            );
+            // DQ arithmetic: the DqCmdSubst sub-state must track the
+            // arithmetic frame too.
+            assert_eq!(
+                extract_exec_segments(
+                    &format!("gh pr create --title t --body \"{arith}\"; echo --draft"),
+                    CREATE
+                ),
+                vec![format!("gh pr create --title t --body \"{arith}\"")]
+            );
+        }
+        // The rest of the comparison/shift family from round 11.
+        for arith in ["$((x>=(case)))", "$((x>>(case)))", "$((x<<(case)))"] {
+            assert_eq!(
+                extract_exec_segments(
+                    &format!("gh pr create --title t --body {arith}; echo --draft"),
+                    CREATE
+                ),
+                vec![format!("gh pr create --title t --body {arith}")]
+            );
+        }
+        // Controls that already behaved: extglob-shaped `+`, a real case
+        // inside a command substitution inside arithmetic, and process
+        // substitution inside a nested $(...).
+        assert_eq!(
+            extract_exec_segments(
+                "gh pr create --title t --body $((x+(case))); echo --draft",
+                CREATE
+            ),
+            vec!["gh pr create --title t --body $((x+(case)))".to_string()]
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "gh pr create --title t --body $(( $(case x in x) printf -- 1;; esac) + 1 )); echo --draft",
+                CREATE
+            ),
+            vec![
+                "gh pr create --title t --body $(( $(case x in x) printf -- 1;; esac) + 1 ))"
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "gh pr create --title t --body $(cat <(echo hi)); echo --draft",
+                CREATE
+            ),
+            vec!["gh pr create --title t --body $(cat <(echo hi))".to_string()]
+        );
+        // Unterminated arithmetic stays fail-closed: the segment runs
+        // to EOL, and tokenize/is_draft_command deny it (round 11 tests
+        // in bash_post.rs).
+        assert_eq!(
+            extract_exec_segments(
+                "gh pr create --title t --body $((x>(case)); echo --draft",
+                CREATE
+            ),
+            vec!["gh pr create --title t --body $((x>(case)); echo --draft".to_string()]
         );
     }
 }

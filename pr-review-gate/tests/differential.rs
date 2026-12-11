@@ -2731,3 +2731,44 @@ fn regression_round11_arith_comparison_grouping_differential() {
         "gh pr create --title $((case+1)) --body-file body.md --draft",
     );
 }
+
+// ---- fix round 12 (delta10 must-1, fail-open: slicer overrun) ----
+
+#[test]
+fn regression_round12_arith_case_slicer_overrun_differential() {
+    let env = TestEnv::new(StubConfig::default());
+    for (label, arith) in [("gt", "$((x>(case)))"), ("lt", "$((x<(case)))")] {
+        for (sep_label, sep) in [
+            ("semicolon", "; echo --draft"),
+            ("and", " && echo --draft"),
+            ("pipe", " | cat --draft"),
+            ("newline", "\necho --draft"),
+        ] {
+            assert_differential(
+                &env,
+                &format!("R12 arith {label} {sep_label} later draft"),
+                &format!("gh pr create --title t --body {arith}{sep}"),
+                true,
+            );
+        }
+        assert_differential(
+            &env,
+            &format!("R12 arith {label} semicolon second create draft"),
+            &format!("gh pr create --title t --body {arith}; gh pr create --title u --draft"),
+            true,
+        );
+        // With-draft EOL forms from round 11 stay Allow.
+        assert_differential_exec(
+            &env,
+            &format!("R12 arith {label} draft eol"),
+            &format!("gh pr create --title t --body {arith} --draft"),
+        );
+    }
+    // Control: extglob-shaped grouping already denied via the separator.
+    assert_differential(
+        &env,
+        "R12 arith plus (case) later draft",
+        "gh pr create --title t --body $((x+(case))); echo --draft",
+        true,
+    );
+}
