@@ -933,7 +933,16 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
                 r"(?:\+[A-Za-z0-9._<X>-]+)?://",
                 r#"[^:@/<S>"']{0,64}:([^@/<S>"']{6,})@"#
             ),
-            assigned(1, ent("db", 2.0)),
+            // `host:5432?query=a@b` はポートの直後にクエリが続く形で、userinfo ではない。
+            // `?` `#` を文字クラスから外すと生の `?` を含む実パスワードを取りこぼすので、先頭が `<ポート>[?#]` の値だけ除く
+            Box::new(|c, _| {
+                let v = group(c, 1);
+                let digits = v.bytes().take_while(u8::is_ascii_digit).count();
+                if (1..=5).contains(&digits) && v[digits..].starts_with(['?', '#']) {
+                    return None;
+                }
+                assigned_value(v, 2.0)
+            }),
         ),
         rule(
             "db-credential",

@@ -504,6 +504,8 @@ mod db_credential {
             // SS-6: 空ユーザー名・+driver スキーム・128 文字超パスワード
             c("SS-6: 空ユーザー名の redis URL", cat(&["redis", "://:", &pw_ss, "@cache.example.test:6379/0"]), "url"),
             c("SS-6: +driver スキーム (postgresql+psycopg2)", cat(&["postgresql+psycopg2", "://app:", &pw_ss, "@db.example.test:5432/main"]), "url"),
+            c("SS-6 対照: +driver スキームでポート直後のクエリは password にしない", "postgresql+psycopg2://db:5432?application_name=worker@cache.test", "none"),
+            c("SS-6 対照: ポート直後のフラグメントも password にしない", "postgresql://db:5432#frag-ment-text@cache.test", "none"),
             c("SS-6: +driver スキーム (mysql+pymysql)", cat(&["mysql+pymysql", "://app:", &pw_ss, "@db.example.test:3306/main"]), "url"),
             c("SS-6: +driver スキーム (mssql+pyodbc)", cat(&["mssql+pyodbc", "://app:", &pw_ss, "@db.example.test:1433/main"]), "url"),
             c("SS-6 境界: 6 文字の password は撃つ", cat(&["postgresql", "://app:", &pw6, "@db.example.test:5432/main"]), "url"),
