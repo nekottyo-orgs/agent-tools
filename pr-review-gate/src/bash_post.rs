@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::cmdpos::extract_first_segment_and_prefix;
+use crate::cmdpos::{consume_backtick_end, consume_subst_end, extract_first_segment_and_prefix};
 
 pub const GH_POST_PREFIX: &str = r"(^|[^[:alnum:]_.-])gh([[:space:]]+-[^[:space:]]+([[:space:]]+[^-][^[:space:]]*)?)*[[:space:]]+";
 
@@ -116,6 +116,15 @@ pub fn tokenize(s: &str) -> Vec<String> {
                     in_q.push(next);
                     i += 1;
                 }
+            } else if c == '$' && matches!(chars.get(i + 1), Some('(') | Some('{')) {
+                // Keep substitutions as one word; nested quotes stay inside.
+                let end = consume_subst_end(&chars, i);
+                in_q.extend(&chars[i..end]);
+                i = end.saturating_sub(1);
+            } else if c == '`' {
+                let end = consume_backtick_end(&chars, i);
+                in_q.extend(&chars[i..end]);
+                i = end.saturating_sub(1);
             } else if c == '"' {
                 tok = format!("{pre_q}{in_q}");
                 q = None;
@@ -155,6 +164,19 @@ pub fn tokenize(s: &str) -> Vec<String> {
                     pre_q = std::mem::take(&mut tok);
                     in_q.clear();
                     has = true;
+                }
+                '$' if matches!(chars.get(i + 1), Some('(') | Some('{')) => {
+                    // One top-level word token; inner `--` etc. stays inside.
+                    let end = consume_subst_end(&chars, i);
+                    tok.extend(&chars[i..end]);
+                    has = true;
+                    i = end.saturating_sub(1);
+                }
+                '`' => {
+                    let end = consume_backtick_end(&chars, i);
+                    tok.extend(&chars[i..end]);
+                    has = true;
+                    i = end.saturating_sub(1);
                 }
                 _ => {
                     tok.push(c);
@@ -755,6 +777,30 @@ mod tests {
         assert!(is_draft_command("gh pr create --draft false"));
         assert!(is_draft_command("gh pr create -d=false -d=true"));
         assert!(!is_draft_command("gh pr create -d=true -d=false"));
+    }
+
+    #[test]
+    fn regression_round6_c_substitution_tokens_are_top_level_only() {
+        assert!(is_draft_command(
+            "gh pr create --title $(git log -1 --format=%s -- README.md) --draft"
+        ));
+        assert!(!is_draft_command("gh pr create --title $(printf --draft)"));
+        assert_eq!(
+            tokenize("gh pr create --title $(git log -1 --format=%s -- README.md) --draft"),
+            vec![
+                "gh",
+                "pr",
+                "create",
+                "--title",
+                "$(git log -1 --format=%s -- README.md)",
+                "--draft"
+            ]
+        );
+        assert!(is_draft_command("gh pr create --title `printf --` --draft"));
+        assert!(!is_draft_command("gh pr create --title ${X:- --draft}"));
+        assert!(is_draft_command(
+            "gh pr create --title ${X:-one;two} --draft"
+        ));
     }
 
     #[test]

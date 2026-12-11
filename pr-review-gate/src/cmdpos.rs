@@ -64,6 +64,9 @@ struct MaskedLine {
     byte_map: Vec<usize>,
     /// `masked` 内の閉じた `__Q__` の開始バイト位置と内側文字列。
     closed_quotes: Vec<(usize, String)>,
+    /// Double-quote inners eligible for substitution extraction:
+    /// (byte offset of the inner text in the raw line, inner text).
+    dq_inners: Vec<(usize, String)>,
     /// `masked` 内の `__E__` プレースホルダの開始バイト位置とエスケープされた 1 文字。
     escaped_chars: Vec<(usize, char)>,
     /// `raw_line` 内で最初に非クォート状態が始まるバイト位置。
@@ -832,6 +835,8 @@ fn lex_line(raw_line: &str, state: &mut LexState, build_mask: bool) -> Option<Ma
     let mut escaped_chars = Vec::new();
     let mut quote_inner = String::new();
     let mut quote_orig_start = 0usize;
+    let mut dq_inners: Vec<(usize, String)> = Vec::new();
+    let mut open_quote_start: Option<usize> = None;
     let started_in_quote = !state.quote_stack.is_empty();
     let mut first_close_after: Option<usize> = None;
     let mut active_len = raw_line.len();
@@ -857,6 +862,15 @@ fn lex_line(raw_line: &str, state: &mut LexState, build_mask: bool) -> Option<Ma
                     if build_mask {
                         let q_masked_start = masked.len();
                         push_str_mapped(&mut masked, &mut byte_map, "__Q__", quote_orig_start);
+                        if c == '"' {
+                            let inner_start = if is_multiline_close {
+                                0
+                            } else {
+                                quote_orig_start + 1
+                            };
+                            dq_inners.push((inner_start, quote_inner.clone()));
+                        }
+                        open_quote_start = None;
                         if is_multiline_close {
                             // 複数行クォートの閉じ行断片は単一行クォート語として展開しない
                             quote_inner.clear();
@@ -906,6 +920,7 @@ fn lex_line(raw_line: &str, state: &mut LexState, build_mask: bool) -> Option<Ma
             '"' | '\'' => {
                 state.unquoted.after_quote_open(c);
                 quote_orig_start = idx;
+                open_quote_start = Some(idx);
                 quote_inner.clear();
                 state.quote_stack.push(if c == '\'' {
                     QuoteFrame::Single
@@ -946,6 +961,11 @@ fn lex_line(raw_line: &str, state: &mut LexState, build_mask: bool) -> Option<Ma
         if started_in_quote && masked.is_empty() {
             return None;
         }
+        if matches!(state.quote_stack.first(), Some(QuoteFrame::Double { .. })) {
+            if let Some(s) = open_quote_start {
+                dq_inners.push((s + 1, quote_inner.clone()));
+            }
+        }
         push_str_mapped(&mut masked, &mut byte_map, "__Q__", quote_orig_start);
     }
 
@@ -959,6 +979,7 @@ fn lex_line(raw_line: &str, state: &mut LexState, build_mask: bool) -> Option<Ma
         masked,
         byte_map,
         closed_quotes,
+        dq_inners,
         escaped_chars,
         unquoted_tail_start,
         active_len,
@@ -1015,7 +1036,12 @@ fn unescape_double_quoted(s: &str) -> String {
     while let Some(c) = it.next() {
         if c == '\\' {
             if let Some(&next) = it.peek() {
-                if matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                if next == '\n' {
+                    // \<newline> is removed entirely by bash.
+                    it.next();
+                    continue;
+                }
+                if matches!(next, '"' | '\\' | '$' | '`') {
                     out.push(next);
                     it.next();
                     continue;
@@ -1106,49 +1132,340 @@ fn is_redirect_amp(prev: Option<char>, next: Option<char>) -> bool {
 
 /// クォート外の `;`, `&`, `|` で文字列を分割する。
 /// `2>&1` や `&>` のようなリダイレクトの `&` は区切りとして扱わない。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubstScanFrame {
+    Paren,
+    Brace,
+    Sq,
+    Dq,
+    Bt,
+}
+
+/// End index (exclusive) of the backtick substitution starting at `start`.
+pub(crate) fn consume_backtick_end(chars: &[char], start: usize) -> usize {
+    if chars.get(start) != Some(&'`') {
+        return start;
+    }
+    let mut i = start + 1;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '$' | '`' | '\\') {
+            i += 2;
+        } else if chars[i] == '`' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    chars.len()
+}
+
+/// End index (exclusive) of the `$(...)` / `${...}` starting at `start`
+/// (which must point at `$`). Unterminated input consumes to the end.
+pub(crate) fn consume_subst_end(chars: &[char], start: usize) -> usize {
+    if chars.get(start) != Some(&'$') {
+        return start;
+    }
+    let init = match chars.get(start + 1) {
+        Some('(') => SubstScanFrame::Paren,
+        Some('{') => SubstScanFrame::Brace,
+        _ => return (start + 1).min(chars.len()),
+    };
+    let mut stack = vec![init];
+    let mut i = start + 2;
+    while i < chars.len() && !stack.is_empty() {
+        let c = chars[i];
+        match *stack.last().unwrap() {
+            SubstScanFrame::Sq => {
+                if c == '\'' {
+                    stack.pop();
+                }
+                i += 1;
+            }
+            SubstScanFrame::Dq => {
+                if c == '\\'
+                    && i + 1 < chars.len()
+                    && matches!(chars[i + 1], '$' | '"' | '\\' | '`' | '\n')
+                {
+                    i += 2;
+                } else if c == '"' {
+                    stack.pop();
+                    i += 1;
+                } else if c == '$' && chars.get(i + 1) == Some(&'(') {
+                    stack.push(SubstScanFrame::Paren);
+                    i += 2;
+                } else if c == '$' && chars.get(i + 1) == Some(&'{') {
+                    stack.push(SubstScanFrame::Brace);
+                    i += 2;
+                } else if c == '`' {
+                    stack.push(SubstScanFrame::Bt);
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            SubstScanFrame::Bt => {
+                if c == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '$' | '`' | '\\') {
+                    i += 2;
+                } else if c == '`' {
+                    stack.pop();
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            SubstScanFrame::Paren => {
+                if c == '\\' {
+                    i += if i + 1 < chars.len() { 2 } else { 1 };
+                } else if c == '\'' {
+                    stack.push(SubstScanFrame::Sq);
+                    i += 1;
+                } else if c == '"' {
+                    stack.push(SubstScanFrame::Dq);
+                    i += 1;
+                } else if c == '`' {
+                    stack.push(SubstScanFrame::Bt);
+                    i += 1;
+                } else if c == '#'
+                    && (i == start + 2
+                        || matches!(
+                            chars[i - 1],
+                            ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')'
+                        ))
+                {
+                    while i < chars.len() && chars[i] != '\n' {
+                        i += 1;
+                    }
+                } else if c == '$' && chars.get(i + 1) == Some(&'(') {
+                    stack.push(SubstScanFrame::Paren);
+                    i += 2;
+                } else if c == '$' && chars.get(i + 1) == Some(&'{') {
+                    stack.push(SubstScanFrame::Brace);
+                    i += 2;
+                } else if c == '(' {
+                    stack.push(SubstScanFrame::Paren);
+                    i += 1;
+                } else if c == ')' {
+                    stack.pop();
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            SubstScanFrame::Brace => {
+                if c == '\\' {
+                    i += if i + 1 < chars.len() { 2 } else { 1 };
+                } else if c == '\'' {
+                    stack.push(SubstScanFrame::Sq);
+                    i += 1;
+                } else if c == '"' {
+                    stack.push(SubstScanFrame::Dq);
+                    i += 1;
+                } else if c == '`' {
+                    stack.push(SubstScanFrame::Bt);
+                    i += 1;
+                } else if c == '$' && chars.get(i + 1) == Some(&'(') {
+                    stack.push(SubstScanFrame::Paren);
+                    i += 2;
+                } else if c == '$' && chars.get(i + 1) == Some(&'{') {
+                    stack.push(SubstScanFrame::Brace);
+                    i += 2;
+                } else if c == '}' {
+                    stack.pop();
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    i
+}
+
+struct DqSubstSpan {
+    content_start: usize,
+    content_end: usize,
+    is_backtick: bool,
+}
+
+/// Find `$(...)` / `` `...` `` spans inside double-quoted text `inner`
+/// (the raw text between the outer quotes). `${...}` is transparent:
+/// substitutions nested in its word are reported. `$((...))` arithmetic
+/// is transparent too, via recursion into its interior.
+fn find_dq_substitution_spans(inner: &str) -> Vec<DqSubstSpan> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Ctx {
+        Dq,
+        Brace,
+    }
+    let chars: Vec<char> = inner.chars().collect();
+    let mut byte_of: Vec<usize> = inner.char_indices().map(|(i, _)| i).collect();
+    byte_of.push(inner.len());
+    let byte_at = |char_idx: usize, byte_of: &[usize]| byte_of[char_idx.min(byte_of.len() - 1)];
+
+    let mut spans = Vec::new();
+    let mut stack: Vec<Ctx> = vec![Ctx::Dq];
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        // Substitution starts are recognised in both contexts.
+        if c == '$' && chars.get(i + 1) == Some(&'(') {
+            let arith = chars.get(i + 2) == Some(&'(');
+            let end = consume_subst_end(&chars, i);
+            if arith {
+                let istart = (i + 3).min(chars.len());
+                let iend = end.saturating_sub(2).max(istart);
+                let sub = &inner[byte_at(istart, &byte_of)..byte_at(iend, &byte_of)];
+                let off = byte_at(istart, &byte_of);
+                for s in find_dq_substitution_spans(sub) {
+                    spans.push(DqSubstSpan {
+                        content_start: off + s.content_start,
+                        content_end: off + s.content_end,
+                        is_backtick: s.is_backtick,
+                    });
+                }
+            } else {
+                let cstart = (i + 2).min(chars.len());
+                let cend = if end > cstart && chars.get(end - 1) == Some(&')') {
+                    end - 1
+                } else {
+                    end.min(chars.len())
+                };
+                spans.push(DqSubstSpan {
+                    content_start: byte_at(cstart, &byte_of),
+                    content_end: byte_at(cend, &byte_of),
+                    is_backtick: false,
+                });
+            }
+            i = end.max(i + 1);
+            continue;
+        }
+        if c == '$' && chars.get(i + 1) == Some(&'{') {
+            stack.push(Ctx::Brace);
+            i += 2;
+            continue;
+        }
+        if c == '`' {
+            let end = consume_backtick_end(&chars, i);
+            let cstart = (i + 1).min(chars.len());
+            let cend = if end > cstart && chars.get(end - 1) == Some(&'`') {
+                end - 1
+            } else {
+                end.min(chars.len())
+            };
+            spans.push(DqSubstSpan {
+                content_start: byte_at(cstart, &byte_of),
+                content_end: byte_at(cend, &byte_of),
+                is_backtick: true,
+            });
+            i = end.max(i + 1);
+            continue;
+        }
+        match *stack.last().unwrap() {
+            Ctx::Dq => {
+                if c == '\\'
+                    && i + 1 < chars.len()
+                    && matches!(chars[i + 1], '$' | '"' | '\\' | '`' | '\n')
+                {
+                    i += 2;
+                } else if c == '"' && stack.len() > 1 {
+                    stack.pop();
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            Ctx::Brace => {
+                if c == '\\' {
+                    // Word escapes: the next character is literal.
+                    i += if i + 1 < chars.len() { 2 } else { 1 };
+                } else if c == '"' {
+                    stack.push(Ctx::Dq);
+                    i += 1;
+                } else if c == '}' {
+                    stack.pop();
+                    i += 1;
+                } else {
+                    // Single quotes inside ${...} do not suppress expansion.
+                    i += 1;
+                }
+            }
+        }
+    }
+    spans
+}
+
 fn split_unquoted_separators(s: &str) -> Vec<&str> {
+    // Same shell-boundary rules as command slicing: separators inside
+    // quotes, backticks, $(...), ${...} and other frames are inert.
     let mut out = Vec::new();
     let mut it = s.char_indices().peekable();
-    let mut q: Option<char> = None;
-    let mut prev: Option<char> = None;
+    let mut state = LexState::default();
     let mut seg_start = 0usize;
 
     while let Some((idx, c)) = it.next() {
-        if let Some(quote) = q {
-            if quote == '"' && c == '\\' {
-                if let Some((_, next_c)) = it.next() {
-                    prev = Some(next_c);
-                } else {
-                    prev = Some(c);
-                }
-                continue;
-            } else if c == quote {
-                q = None;
-            }
-            prev = Some(c);
+        if !state.quote_stack.is_empty() {
+            let _ = step_quote_stack(c, &mut it, &mut state, None, true);
             continue;
         }
         match c {
             '\\' => {
-                let _ = it.next();
-                prev = None;
-                continue;
+                if let Some((_, nc)) = it.next() {
+                    if nc == '\n' {
+                        state.unquoted.save_line_cont();
+                        state.unquoted.begin_line();
+                    } else {
+                        state.unquoted.after_escape();
+                    }
+                } else {
+                    state.unquoted.after_escape();
+                }
             }
-            '"' | '\'' => q = Some(c),
-            '&' => {
+            '"' | '\'' => {
+                state.unquoted.after_quote_open(c);
+                state.quote_stack.push(if c == '\'' {
+                    QuoteFrame::Single
+                } else {
+                    QuoteFrame::Double { prev_dollar: false }
+                });
+            }
+            '`' => {
+                state.unquoted.toggle_backtick();
+            }
+            '#' if !state.unquoted.in_bt
+                && state.unquoted.at_word_start
+                && !state.unquoted.suppress_hash_comment() =>
+            {
+                while let Some(&(_, nc)) = it.peek() {
+                    if nc == '\n' {
+                        break;
+                    }
+                    it.next();
+                }
+            }
+            '&' if state.unquoted.frame_stack.is_empty() && !state.unquoted.in_bt => {
                 let next_c = it.peek().map(|&(_, nc)| nc);
-                if !is_redirect_amp(prev, next_c) {
+                if !is_redirect_amp(state.unquoted.prev, next_c) {
                     out.push(&s[seg_start..idx]);
                     seg_start = idx + c.len_utf8();
                 }
+                state.unquoted.advance_char(c);
             }
-            ';' | '|' => {
+            ';' | '|' if state.unquoted.frame_stack.is_empty() && !state.unquoted.in_bt => {
                 out.push(&s[seg_start..idx]);
                 seg_start = idx + c.len_utf8();
+                state.unquoted.advance_char(c);
             }
-            _ => {}
+            ')' => {
+                state.unquoted.advance_char(c);
+            }
+            '\n' => {
+                state.unquoted.finish_word();
+                state.unquoted.begin_line();
+            }
+            _ => {
+                state.unquoted.advance_char(c);
+            }
         }
-        prev = Some(c);
     }
     out.push(&s[seg_start..]);
     out
@@ -1237,14 +1554,19 @@ fn scan_quote_and_backtick(s: &str, state: &mut LexState) {
 fn is_inside_backtick_at(s: &str, pos: usize) -> bool {
     let mut indoc = false;
     let mut delim = String::new();
+    let mut pending_delims: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut state = LexState::default();
 
     for (line_start, raw_line) in iter_lines_with_offsets(&s[..pos]) {
         let is_complete_line = line_start + raw_line.len() < pos;
         if indoc {
             if is_complete_line && trim(raw_line) == delim {
-                indoc = false;
-                state.unquoted.line_cont = None;
+                clear_lex_line_cont(&mut state);
+                if let Some(next) = pending_delims.pop_front() {
+                    delim = next;
+                } else {
+                    indoc = false;
+                }
             }
             continue;
         }
@@ -1252,9 +1574,14 @@ fn is_inside_backtick_at(s: &str, pos: usize) -> bool {
             if let Some(ml) = mask_line(raw_line, &mut state) {
                 update_extglob_from_line(raw_line, &ml, &mut state);
                 if let Some(d) = detect_heredoc(&ml) {
-                    delim = d;
-                    indoc = true;
-                    state.unquoted.line_cont = None;
+                    pending_delims.push_back(d);
+                }
+                if !lex_line_continued(&state) {
+                    if let Some(d) = pending_delims.pop_front() {
+                        delim = d;
+                        indoc = true;
+                        clear_lex_line_cont(&mut state);
+                    }
                 }
             }
         } else {
@@ -1330,6 +1657,18 @@ fn slice_simple_command_with_backtick(s: &str, start: usize, started_in_backtick
             ';' | '|' | '\n' if state.unquoted.frame_stack.is_empty() && !state.unquoted.in_bt => {
                 return &tail[..idx];
             }
+            '#' if !state.unquoted.in_bt
+                && state.unquoted.at_word_start
+                && !state.unquoted.suppress_hash_comment() =>
+            {
+                // Comment text must not update nesting frames.
+                while let Some(&(_, nc)) = it.peek() {
+                    if nc == '\n' {
+                        break;
+                    }
+                    it.next();
+                }
+            }
             '\n' => {
                 state.unquoted.finish_word();
                 state.unquoted.begin_line();
@@ -1394,9 +1733,17 @@ fn detect_heredoc(ml: &MaskedLine) -> Option<String> {
                 if let Some((_, inner)) = ml.closed_quotes.iter().find(|(pos, _)| *pos == i) {
                     resolved.push_str(inner);
                     i += 5;
-                } else {
+                } else if i + 5 <= ml.byte_map.len()
+                    && ml.byte_map[i..i + 5].iter().all(|&b| b == ml.byte_map[i])
+                {
+                    // Generated placeholder without a closed entry (e.g. an
+                    // unfinished quoted delimiter): stay fail-closed.
                     valid = false;
                     break;
+                } else {
+                    // Literal "__Q__" text typed in the command.
+                    resolved.push('_');
+                    i += 1;
                 }
             } else if ml.masked[i..].starts_with("__E__") {
                 if let Some(&(_, ch)) = ml.escaped_chars.iter().find(|(pos, _)| *pos == i) {
@@ -1458,14 +1805,138 @@ struct PendingQuote {
     buf: String,
 }
 
+enum OwnedWalkEvent {
+    Direct {
+        line_nr: usize,
+        abs_start: usize,
+        started_in_backtick: bool,
+    },
+    Wrapper {
+        line_nr: usize,
+        wrapper_abs_start: usize,
+        peeled: String,
+    },
+}
+
+impl OwnedWalkEvent {
+    fn order_key(&self) -> usize {
+        match *self {
+            OwnedWalkEvent::Direct { abs_start, .. } => abs_start,
+            OwnedWalkEvent::Wrapper {
+                wrapper_abs_start, ..
+            } => wrapper_abs_start,
+        }
+    }
+
+    fn remap(&self, abs_base: usize, line_base: usize, in_bt_or: bool) -> OwnedWalkEvent {
+        match self {
+            OwnedWalkEvent::Direct {
+                line_nr,
+                abs_start,
+                started_in_backtick,
+            } => OwnedWalkEvent::Direct {
+                line_nr: line_base + line_nr - 1,
+                abs_start: abs_base + abs_start,
+                started_in_backtick: *started_in_backtick || in_bt_or,
+            },
+            OwnedWalkEvent::Wrapper {
+                line_nr,
+                wrapper_abs_start,
+                peeled,
+            } => OwnedWalkEvent::Wrapper {
+                line_nr: line_base + line_nr - 1,
+                wrapper_abs_start: abs_base + wrapper_abs_start,
+                peeled: peeled.clone(),
+            },
+        }
+    }
+}
+
+fn lex_line_continued(state: &LexState) -> bool {
+    if state.unquoted.line_cont.is_some() {
+        return true;
+    }
+    matches!(state.quote_stack.last(), Some(QuoteFrame::DqCmdSubst(sub)) if sub.line_cont.is_some())
+}
+
+fn clear_lex_line_cont(state: &mut LexState) {
+    state.unquoted.line_cont = None;
+    if let Some(QuoteFrame::DqCmdSubst(sub)) = state.quote_stack.last_mut() {
+        sub.line_cont = None;
+    }
+}
+
+/// Recursively collect events from substitutions inside double-quoted text.
+fn collect_dq_inner_events(
+    inner: &str,
+    inner_abs_base: usize,
+    line_nr: usize,
+    pattern: &Regex,
+    mode: Mode,
+    events: &mut Vec<OwnedWalkEvent>,
+    depth: usize,
+) {
+    if depth >= 32 {
+        return;
+    }
+    for span in find_dq_substitution_spans(inner) {
+        let content = &inner[span.content_start..span.content_end];
+        let mut sub_events = Vec::new();
+        collect_walk_events(content, pattern, mode, &mut sub_events, depth + 1);
+        let base = inner_abs_base + span.content_start;
+        for ev in sub_events {
+            events.push(ev.remap(base, line_nr, span.is_backtick));
+        }
+    }
+}
+
 fn walk_command(
     command: &str,
     pattern: &Regex,
     mode: Mode,
     mut on_event: impl FnMut(WalkEvent<'_>) -> WalkCtrl,
 ) {
+    let mut events: Vec<OwnedWalkEvent> = Vec::new();
+    collect_walk_events(command, pattern, mode, &mut events, 0);
+    // Emit in source order (stable for ties at the same offset).
+    events.sort_by_key(|e| e.order_key());
+    for ev in &events {
+        let w = match ev {
+            OwnedWalkEvent::Direct {
+                line_nr,
+                abs_start,
+                started_in_backtick,
+            } => WalkEvent::Direct {
+                line_nr: *line_nr,
+                abs_start: *abs_start,
+                started_in_backtick: *started_in_backtick,
+            },
+            OwnedWalkEvent::Wrapper {
+                line_nr,
+                wrapper_abs_start,
+                peeled,
+            } => WalkEvent::Wrapper {
+                line_nr: *line_nr,
+                wrapper_abs_start: *wrapper_abs_start,
+                peeled,
+            },
+        };
+        if matches!(on_event(w), WalkCtrl::Stop) {
+            return;
+        }
+    }
+}
+
+fn collect_walk_events(
+    command: &str,
+    pattern: &Regex,
+    mode: Mode,
+    events: &mut Vec<OwnedWalkEvent>,
+    depth: usize,
+) {
     let mut indoc = false;
     let mut delim = String::new();
+    let mut pending_delims: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut lex_state = LexState::default();
     let mut pending_quote: Option<PendingQuote> = None;
 
@@ -1473,14 +1944,40 @@ fn walk_command(
         let line_nr = idx + 1;
         if indoc {
             if trim(raw_line) == delim {
-                indoc = false;
-                lex_state.unquoted.line_cont = None;
+                clear_lex_line_cont(&mut lex_state);
+                if let Some(next) = pending_delims.pop_front() {
+                    delim = next;
+                } else {
+                    indoc = false;
+                }
             }
             continue;
         }
         let started_in_quote = !lex_state.quote_stack.is_empty();
         let line_start_state = lex_state.clone();
         let Some(ml) = mask_line(raw_line, &mut lex_state) else {
+            // A line wholly inside double quotes: substitutions still run.
+            if matches!(
+                line_start_state.quote_stack.first(),
+                Some(QuoteFrame::Double { .. })
+            ) && depth < 32
+            {
+                let top_is_cmd_subst = matches!(
+                    line_start_state.quote_stack.last(),
+                    Some(QuoteFrame::DqCmdSubst(_))
+                );
+                if top_is_cmd_subst {
+                    let mut sub_events = Vec::new();
+                    collect_walk_events(raw_line, pattern, mode, &mut sub_events, depth + 1);
+                    for ev in sub_events {
+                        events.push(ev.remap(line_start, line_nr, false));
+                    }
+                } else {
+                    collect_dq_inner_events(
+                        raw_line, line_start, line_nr, pattern, mode, events, depth,
+                    );
+                }
+            }
             if let Some(pq) = pending_quote.as_mut() {
                 pq.buf.push('\n');
                 pq.buf.push_str(raw_line);
@@ -1495,16 +1992,39 @@ fn walk_command(
                     let abs_start = line_start + orig_start;
                     let mut match_state = line_start_state.clone();
                     scan_quote_and_backtick(&raw_line[..orig_start], &mut match_state);
-                    if matches!(
-                        on_event(WalkEvent::Direct {
-                            line_nr,
-                            abs_start,
-                            started_in_backtick: match_state.unquoted.in_bt,
-                        }),
-                        WalkCtrl::Stop
-                    ) {
-                        return;
+                    events.push(OwnedWalkEvent::Direct {
+                        line_nr,
+                        abs_start,
+                        started_in_backtick: match_state.unquoted.in_bt,
+                    });
+                }
+            }
+        }
+
+        // Substitutions inside double quotes execute but are masked out above.
+        {
+            let top_is_cmd_subst = matches!(
+                line_start_state.quote_stack.last(),
+                Some(QuoteFrame::DqCmdSubst(_))
+            );
+            for (inner_orig, inner) in &ml.dq_inners {
+                if *inner_orig == 0 && top_is_cmd_subst && depth < 32 {
+                    // Fragment is command-substitution code on this line.
+                    let mut sub_events = Vec::new();
+                    collect_walk_events(inner, pattern, mode, &mut sub_events, depth + 1);
+                    for ev in sub_events {
+                        events.push(ev.remap(line_start, line_nr, false));
                     }
+                } else {
+                    collect_dq_inner_events(
+                        inner,
+                        line_start + inner_orig,
+                        line_nr,
+                        pattern,
+                        mode,
+                        events,
+                        depth,
+                    );
                 }
             }
         }
@@ -1539,16 +2059,11 @@ fn walk_command(
                             if peeled != trimmed {
                                 let trim_lead =
                                     trimmed.as_ptr() as usize - pq.buf.as_ptr() as usize;
-                                if matches!(
-                                    on_event(WalkEvent::Wrapper {
-                                        line_nr: pq.start_line,
-                                        wrapper_abs_start: pq.abs_start + trim_lead,
-                                        peeled: &peeled,
-                                    }),
-                                    WalkCtrl::Stop
-                                ) {
-                                    return;
-                                }
+                                events.push(OwnedWalkEvent::Wrapper {
+                                    line_nr: pq.start_line,
+                                    wrapper_abs_start: pq.abs_start + trim_lead,
+                                    peeled: peeled.to_string(),
+                                });
                             }
                         }
                     }
@@ -1564,16 +2079,11 @@ fn walk_command(
                     let peeled = peel_wrapper(trimmed);
                     if peeled != trimmed {
                         let trimmed_offset = trimmed.as_ptr() as usize - raw_line.as_ptr() as usize;
-                        if matches!(
-                            on_event(WalkEvent::Wrapper {
-                                line_nr,
-                                wrapper_abs_start: line_start + trimmed_offset,
-                                peeled: &peeled,
-                            }),
-                            WalkCtrl::Stop
-                        ) {
-                            return;
-                        }
+                        events.push(OwnedWalkEvent::Wrapper {
+                            line_nr,
+                            wrapper_abs_start: line_start + trimmed_offset,
+                            peeled: peeled.to_string(),
+                        });
                     }
                 }
             }
@@ -1594,9 +2104,16 @@ fn walk_command(
         update_extglob_from_line(raw_line, &ml, &mut lex_state);
 
         if let Some(d) = detect_heredoc(&ml) {
-            delim = d;
-            indoc = true;
-            lex_state.unquoted.line_cont = None;
+            pending_delims.push_back(d);
+        }
+        // Bash joins continuations before the heredoc body starts, so a
+        // heredoc line ending in `\` stays command line.
+        if !lex_line_continued(&lex_state) {
+            if let Some(d) = pending_delims.pop_front() {
+                delim = d;
+                indoc = true;
+                clear_lex_line_cont(&mut lex_state);
+            }
         }
     }
 }
@@ -2766,5 +3283,149 @@ mod tests {
             ),
             vec!["gh pr create --title `date` --draft"]
         );
+    }
+
+    #[test]
+    fn regression_round6_a_heredoc_continuation_line_is_command_line() {
+        for cmd in [
+            "cat <<EOF \\\n; gh pr create --title x\nEOF\n",
+            "cat <<EOF \\\n; echo hi \\\n; gh pr create --title x\nEOF\n",
+            "echo $(cat <<EOF \\\n; gh pr create --title x\nEOF\n)\n",
+        ] {
+            assert_eq!(
+                extract_exec_segments(cmd, CREATE),
+                vec!["gh pr create --title x"],
+                "heredoc continuation failed for {cmd:?}"
+            );
+        }
+        assert_eq!(
+            extract_exec_segments(
+                "cat <<EOF \\\n; gh pr merge 1 -R owner/repo --squash\nEOF\n",
+                MERGE
+            ),
+            vec!["gh pr merge 1 -R owner/repo --squash"]
+        );
+        assert_eq!(
+            extract_exec_segments(
+                "cat <<EOF \\\n&& gh pr ready 1 -R owner/repo\nEOF\n",
+                r"gh[[:space:]]+pr[[:space:]]+ready([[:space:]]|$)"
+            ),
+            vec!["gh pr ready 1 -R owner/repo"]
+        );
+    }
+
+    #[test]
+    fn regression_round6_b_gh_inside_double_quoted_substitution() {
+        for cmd in [
+            "echo \"$(gh pr create --title x)\"",
+            "echo \"$(echo \"$(gh pr create --title x)\")\"",
+            "echo \"${x:-\"$(gh pr create --title x)\"}\"",
+            "echo \"$(gh pr create --title x)\nfoo\"",
+            "echo \"foo\n$(gh pr create --title x)\nbar\"",
+            "echo \"$(gh pr create --title x)",
+        ] {
+            assert_eq!(
+                extract_exec_segments(cmd, CREATE),
+                vec!["gh pr create --title x"],
+                "double-quoted substitution failed for {cmd:?}"
+            );
+        }
+        // Trailing text after the substitution stays outside the segment.
+        assert_eq!(
+            extract_exec_segments("echo \"`gh pr create --title x` --draft\"", CREATE),
+            vec!["gh pr create --title x"]
+        );
+        assert_eq!(
+            extract_exec_segments("echo \"$(gh pr create --title x) --draft\"", CREATE),
+            vec!["gh pr create --title x"]
+        );
+        // Single-quoted text inside a substitution is not a command.
+        assert!(
+            extract_exec_segments("echo \"$(echo 'gh pr create --title x')\"", CREATE).is_empty()
+        );
+    }
+
+    #[test]
+    fn regression_round6_e_semicolon_inside_param_brace_is_inert() {
+        assert_eq!(
+            extract_exec_segments(
+                "command gh pr create --title ${TITLE:-one;two} --draft --body x",
+                CREATE
+            ),
+            vec!["gh pr create --title ${TITLE:-one;two} --draft --body x"]
+        );
+        let segs: Vec<String> = split_unquoted_separators(
+            "command gh pr create --title ${TITLE:-one;two} --draft | cat",
+        )
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .collect();
+        assert_eq!(
+            segs,
+            vec![
+                "command gh pr create --title ${TITLE:-one;two} --draft",
+                "cat"
+            ]
+        );
+    }
+
+    #[test]
+    fn regression_round6_f_literal_placeholder_heredoc_delimiter() {
+        let cmd = "cat <<__Q__\ngh pr create --title x\n__Q__\ngh pr create --draft --title ok\n";
+        assert_eq!(cmdpos_line(cmd, CREATE, Mode::Execute), Some(4));
+        assert_eq!(
+            extract_exec_segments(cmd, CREATE),
+            vec!["gh pr create --draft --title ok"]
+        );
+        let cmd2 =
+            "cat <<__Q__X\ngh pr create --title x\n__Q__X\ngh pr create --draft --title ok\n";
+        assert_eq!(cmdpos_line(cmd2, CREATE, Mode::Execute), Some(4));
+        // Unfinished quoted delimiter is not resolved (stays fail-closed at
+        // the detect level); a finished quoted delimiter still resolves.
+        let mut st = LexState::default();
+        let ml = mask_line("cat <<\"EOF", &mut st).unwrap();
+        assert_eq!(detect_heredoc(&ml), None);
+        let mut st = LexState::default();
+        let ml = mask_line("cat <<__Q__", &mut st).unwrap();
+        assert_eq!(detect_heredoc(&ml).as_deref(), Some("__Q__"));
+        assert_eq!(
+            extract_exec_segments(
+                "cat <<\"EOF\"\ngh pr create --title x\nEOF\ngh pr create --draft --title ok\n",
+                CREATE
+            ),
+            vec!["gh pr create --draft --title ok"]
+        );
+    }
+
+    #[test]
+    fn regression_round6_j_matches_in_source_order() {
+        let ghall = r"\bgh\s+(pr|issue)\b";
+        assert_eq!(
+            extract_exec_segments("bash -c 'gh pr create --title x' ; gh issue list", ghall),
+            vec!["gh pr create --title x", "gh issue list"]
+        );
+        assert_eq!(
+            cmdpos_lines(
+                "bash -c '\ngh pr create --title x\n' ; gh issue list ; gh issue list",
+                ghall,
+                Mode::Execute
+            ),
+            vec![1, 3]
+        );
+    }
+
+    #[test]
+    fn regression_round6_l_comment_inside_cmd_subst_does_not_update_frames() {
+        assert_eq!(
+            extract_exec_segments(
+                "gh pr create --title ${UNSET_X:-$(printf x # (\n)}; echo --draft",
+                CREATE
+            ),
+            vec!["gh pr create --title ${UNSET_X:-$(printf x # (\n)}"]
+        );
+        let segs = extract_exec_segments("gh pr create --title x # (\n--draft", CREATE);
+        assert_eq!(segs.len(), 1);
+        assert!(segs[0].starts_with("gh pr create --title x"));
+        assert!(!segs[0].contains("--draft"));
     }
 }

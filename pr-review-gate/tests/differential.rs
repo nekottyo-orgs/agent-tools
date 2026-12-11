@@ -123,6 +123,7 @@ impl TestEnv {
     }
 
     fn apply_stub_env(&self, cmd: &mut Command, log_path: &Path) {
+        cmd.env_remove("BASH_ENV");
         cmd.env("PATH", self.path_with_stub())
             .env("HOME", &self.home)
             .env("TMPDIR", &self.dir)
@@ -755,6 +756,21 @@ fn check_prohibited_gh_call(args: &[String], command: &str, env: &TestEnv) -> Op
 }
 
 fn assert_differential(env: &TestEnv, label: &str, command: &str, expect_deny: bool) {
+    assert_differential_impl(env, label, command, expect_deny, expect_deny);
+}
+
+/// Allow case that must actually reach the stub `gh` under bash.
+fn assert_differential_exec(env: &TestEnv, label: &str, command: &str) {
+    assert_differential_impl(env, label, command, false, true);
+}
+
+fn assert_differential_impl(
+    env: &TestEnv,
+    label: &str,
+    command: &str,
+    expect_deny: bool,
+    require_bash_gh_call: bool,
+) {
     let decision = env.run_gate(command);
     let (gh_calls, bash_out) = env.run_bash(command);
 
@@ -790,12 +806,22 @@ fn assert_differential(env: &TestEnv, label: &str, command: &str, expect_deny: b
             "[{label}] expected Deny, got {decision:?}\ncommand:\n{command}"
         );
     } else {
+        if require_bash_gh_call {
+            assert!(
+                !gh_calls.is_empty(),
+                "[{label}] expected bash to invoke stub gh at least once (status: {:?}, stderr: {})\ncommand:\n{command}",
+                bash_out.status,
+                String::from_utf8_lossy(&bash_out.stderr)
+            );
+        }
         assert!(
             matches!(
                 decision,
                 GateDecision::Allow | GateDecision::AllowWithContext(_)
             ),
-            "[{label}] expected Allow, got {decision:?}\ncommand:\n{command}"
+            "[{label}] expected Allow, got {decision:?} (bash status: {:?}, stderr: {})\ncommand:\n{command}",
+            bash_out.status,
+            String::from_utf8_lossy(&bash_out.stderr)
         );
     }
 }
@@ -1246,7 +1272,12 @@ fn differential_normal_canonical_and_safe_commands_are_allowed() {
     ];
 
     for (label, cmd) in allowed_cases {
-        assert_differential(&env, label, cmd, false);
+        if label == "quoted gh pr create" || label == "heredoc gh pr create" {
+            // Quoted/heredoc controls legitimately capture zero gh calls.
+            assert_differential(&env, label, cmd, false);
+        } else {
+            assert_differential_exec(&env, label, cmd);
+        }
     }
 }
 
@@ -1430,7 +1461,7 @@ fn differential_round1_must_regressions_and_new_cases() {
         ("cmd subst draft", "echo $(gh pr create --draft)"),
     ];
     for (label, cmd) in must_allow_cases {
-        assert_differential(&env, label, cmd, false);
+        assert_differential_exec(&env, label, cmd);
     }
 }
 
@@ -1544,7 +1575,7 @@ fn differential_round2_must_regressions() {
     ];
 
     for (label, cmd) in must_allow_cases {
-        assert_differential(&env, label, cmd, false);
+        assert_differential_exec(&env, label, cmd);
     }
 }
 
@@ -1723,8 +1754,13 @@ fn differential_round3_must_should_and_escaped_command_regressions() {
         ("R3 ESC safe echo \"gh\"", "echo \"gh\" pr create --title x"),
     ];
 
+    let controls = ["R3 ESC safe echo g\\h", "R3 ESC safe echo \"gh\""];
     for (label, cmd) in must_allow_cases {
-        assert_differential(&env, label, cmd, false);
+        if controls.contains(&label) {
+            assert_differential(&env, label, cmd, false);
+        } else {
+            assert_differential_exec(&env, label, cmd);
+        }
     }
 }
 
@@ -1921,8 +1957,23 @@ fn differential_round4_must_and_should_regressions() {
         ),
     ];
 
+    let controls = [
+        "R4 SHOULD-1 multiline dq gh",
+        "R4 SHOULD-1 multiline dq gh --draft",
+        "R4 SHOULD-1 multiline dq empty close gh",
+        "R4 SHOULD-1 multiline dq empty close gh --draft",
+        "R4 SHOULD-1 multiline dq FOO=1",
+        "R4 SHOULD-1 multiline dq merge",
+        "R4 SHOULD-1 multiline sq gh",
+        "R4 MUST-2 line cont after space keeps comment",
+        "R4 MUST-2 line cont after semicolon keeps comment",
+    ];
     for (label, cmd) in must_allow_cases {
-        assert_differential(&env, label, cmd, false);
+        if controls.contains(&label) {
+            assert_differential(&env, label, cmd, false);
+        } else {
+            assert_differential_exec(&env, label, cmd);
+        }
     }
 }
 
@@ -2251,7 +2302,162 @@ fn differential_round5_must_and_should_regressions() {
         ),
     ];
 
+    let controls = [
+        "R5 MUST-1 heredoc line_cont comment merge",
+        "R5 MUST-1 heredoc line_cont comment semicolon create",
+        "R5 MUST-2 bang paren comment semicolon create",
+        "R5 MUST-2 bang paren comment merge",
+        "R5 MUST-3 case in param brace comment semicolon create",
+        "R5 MUST-3 case in param brace comment merge",
+    ];
     for (label, cmd) in must_allow_cases {
-        assert_differential(&env, label, cmd, false);
+        if controls.contains(&label) {
+            assert_differential(&env, label, cmd, false);
+        } else {
+            assert_differential_exec(&env, label, cmd);
+        }
     }
+}
+
+// ---- fix round 6 (delta5 MUST-1/2 + CodeRabbit C-L) ----
+
+#[test]
+fn regression_round6_differential() {
+    let env = TestEnv::new(StubConfig::default());
+    let deny_cases: &[(&str, &str)] = &[
+        (
+            "R6 A heredoc cont create",
+            "cat <<EOF \\\n; gh pr create --title x\nEOF\n",
+        ),
+        (
+            "R6 A heredoc double cont create",
+            "cat <<EOF \\\n; echo hi \\\n; gh pr create --title x\nEOF\n",
+        ),
+        (
+            "R6 A heredoc cont merge",
+            "cat <<EOF \\\n; gh pr merge 1 -R owner/repo --squash\nEOF\n",
+        ),
+        (
+            "R6 A heredoc cont ready",
+            "cat <<EOF \\\n&& gh pr ready 1 -R owner/repo\nEOF\n",
+        ),
+        (
+            "R6 A heredoc cont in cmd subst",
+            "echo $(cat <<EOF \\\n; gh pr create --title x\nEOF\n)\n",
+        ),
+        (
+            "R6 B nested dq cmd subst",
+            "echo \"$(echo \"$(gh pr create --title x)\")\"",
+        ),
+        (
+            "R6 B param brace dq cmd subst",
+            "echo \"${x:-\"$(gh pr create --title x)\"}\"",
+        ),
+        (
+            "R6 B plain dq cmd subst",
+            "echo \"$(gh pr create --title x)\"",
+        ),
+        (
+            "R6 B backtick in dq trailing draft outside",
+            "echo \"`gh pr create --title x` --draft\"",
+        ),
+        (
+            "R6 L comment in cmd subst in param brace",
+            "gh pr create --title ${UNSET_X:-$(printf x # (\n)}; echo --draft",
+        ),
+    ];
+    for (label, cmd) in deny_cases {
+        assert_differential(&env, label, cmd, true);
+    }
+
+    let allow_cases: &[(&str, &str)] = &[
+        (
+            "R6 C cmd subst with double dash in title",
+            "gh pr create --title $(printf -- d) --draft --body x",
+        ),
+        (
+            "R6 D dq backslash newline in bash -c",
+            "bash -c \"gh pr create --title x \\\n--draft\"",
+        ),
+        (
+            "R6 E semicolon in param brace wrapped",
+            "command gh pr create --title ${PRG_UNSET_TITLE:-one;two} --draft --body x",
+        ),
+        (
+            "R6 F literal __Q__ heredoc delimiter",
+            "cat <<__Q__\ngh pr create --title x\n__Q__\ngh pr create --draft --title ok\n",
+        ),
+        (
+            "R6 B sq text in dq cmd subst is not executed",
+            "echo \"$(echo 'gh pr create --title x')\" && gh pr create --draft --title ok",
+        ),
+    ];
+    for (label, cmd) in allow_cases {
+        assert_differential_exec(&env, label, cmd);
+    }
+}
+
+#[test]
+fn regression_round6_h_graphql_hostname_passthrough() {
+    let env = TestEnv::new(StubConfig::default());
+    // Custom stub: unresolved threads only when the enterprise host is passed.
+    let stub = env.bin_dir.join("gh");
+    std::fs::write(
+        &stub,
+        "#!/usr/bin/env bash\n\
+         printf '%s\\n' \"$*\" >> \"$GH_LOG_FILE\"\n\
+         case \" $* \" in\n\
+         *\" api graphql \"*)\n\
+         case \" $* \" in *ghe.example.com*) printf '1\\n';; *) printf '0\\n';; esac\n\
+         ;;\n\
+         *\" pr view \"*)\n\
+         printf '%s' '{\"headRefName\":\"feat\",\"headRefOid\":\"abc\",\"statusCheckRollup\":[],\"reviews\":[{\"author\":{\"login\":\"copilot\"}}],\"url\":\"https://ghe.example.com/owner/repo/pull/1\"}'\n\
+         ;;\n\
+         *) printf '{}\\n';;\n\
+         esac\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = std::fs::metadata(&stub).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&stub, perm).unwrap();
+    }
+    let got = env.run_gate("gh pr edit 123 -R ghe.example.com/owner/repo --add-reviewer alice");
+    let log = std::fs::read_to_string(&env.gate_gh_log).unwrap_or_default();
+    assert!(
+        matches!(&got, GateDecision::Deny(reason) if reason.contains("レビュースレッド: 未 resolve")),
+        "gate must deny when threads unresolved on the -R host; got={got:?} log={log:?}"
+    );
+    assert!(
+        log.contains("--hostname ghe.example.com"),
+        "graphql lookup must pass --hostname for host-qualified -R; log={log:?}"
+    );
+}
+
+#[test]
+fn regression_round6_i_bash_env_removed_from_stub_env() {
+    let env = TestEnv::new(StubConfig::default());
+    let marker = env.work_dir.join("bash-env-marker");
+    let script = env.work_dir.join("bash_env_startup.sh");
+    std::fs::write(&script, format!("touch {}\n", marker.display())).unwrap();
+    std::env::set_var("BASH_ENV", &script);
+    let _ = env.run_bash("true");
+    std::env::remove_var("BASH_ENV");
+    assert!(
+        !marker.exists(),
+        "BASH_ENV startup file must not run for the bash driver or stub"
+    );
+}
+
+#[test]
+#[should_panic(expected = "expected bash to invoke stub gh at least once")]
+fn regression_round6_k_executable_allow_requires_gh_call() {
+    let env = TestEnv::new(StubConfig::default());
+    assert_differential_exec(
+        &env,
+        "R6 K vacuous allow must fail",
+        "false && gh pr create --draft --title ok",
+    );
 }

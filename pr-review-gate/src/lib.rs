@@ -954,7 +954,7 @@ impl<'a> Gate<'a> {
       }";
             let jq = "[.data.repository.pullRequest.reviewThreads.nodes[]
              | select(.isResolved == false and .isOutdated == false)] | length";
-            let out = self.gh.run(&[
+            let mut args = vec![
                 "api".into(),
                 "graphql".into(),
                 "-F".into(),
@@ -967,7 +967,12 @@ impl<'a> Gate<'a> {
                 format!("query={query}"),
                 "--jq".into(),
                 jq.into(),
-            ]);
+            ];
+            if let Some(host) = host_from_repo(repo) {
+                args.push("--hostname".into());
+                args.push(host.into());
+            }
+            let out = self.gh.run(&args);
             if let Some(out) = out {
                 let trimmed = out.trim();
                 if let Ok(n) = trimmed.parse::<i64>() {
@@ -1226,6 +1231,17 @@ fn count_copilot_reviews(value: Option<&Value>) -> usize {
     }
 }
 
+fn host_from_repo(repo: &str) -> Option<&str> {
+    let mut parts = repo.split('/');
+    let first = parts.next()?;
+    // Host-qualified form is HOST/OWNER/REPO (at least two more segments).
+    if parts.next().is_some() && parts.next().is_some() && !first.is_empty() {
+        Some(first)
+    } else {
+        None
+    }
+}
+
 fn split_owner_name(repo: &str) -> (&str, &str) {
     let mut parts = repo.rsplit('/');
     let name = parts.next().unwrap_or(repo);
@@ -1263,6 +1279,21 @@ fn pr_number_from_url(cmd: &str) -> Option<String> {
     None
 }
 
+/// Shell redirection token: 0 = not a redirection, 1 = attached target in the
+/// same token (`>out`, `2>&1`), 2 = bare operator whose target is next (`>`).
+fn redirect_token_skip(tok: &str) -> usize {
+    let after_digits = tok.trim_start_matches(|c: char| c.is_ascii_digit());
+    if after_digits.is_empty() {
+        return 0;
+    }
+    for op in ["<<<", "&>>", ">>", "<<", ">&", "<&", "&>", ">", "<"] {
+        if let Some(after) = after_digits.strip_prefix(op) {
+            return if after.is_empty() { 2 } else { 1 };
+        }
+    }
+    0
+}
+
 fn pr_number_from_edit(cmd: &str) -> Option<String> {
     let tokens = bash_post::tokenize(cmd);
     let pr_pos = tokens.iter().position(|t| t == "pr")?;
@@ -1271,6 +1302,8 @@ fn pr_number_from_edit(cmd: &str) -> Option<String> {
         let tok = tokens[i].as_str();
         if tok == "-R" || tok == "--repo" || tok == "--hostname" {
             i += 2;
+        } else if redirect_token_skip(tok) > 0 {
+            i += redirect_token_skip(tok);
         } else if tok.starts_with('-') {
             i += 1;
         } else {
@@ -1298,6 +1331,11 @@ fn pr_number_from_edit(cmd: &str) -> Option<String> {
                 i += 1;
                 continue;
             }
+        }
+        let skip = redirect_token_skip(tok);
+        if skip > 0 {
+            i += skip;
+            continue;
         }
         if !tok.is_empty() && tok.chars().all(|c| c.is_ascii_digit()) {
             return Some(tok.to_string());
@@ -1454,6 +1492,45 @@ mod tests {
             log: &NullLog,
         }
         .handle(raw)
+    }
+
+    #[test]
+    fn regression_round6_g_redirect_target_is_not_pr_number() {
+        assert_eq!(
+            pr_number_from_edit("gh pr edit > 1 123"),
+            Some("123".to_string())
+        );
+        assert_eq!(
+            pr_number_from_edit("gh pr edit 2>err.log 456"),
+            Some("456".to_string())
+        );
+        assert_eq!(
+            pr_number_from_edit("gh pr edit 123 > out.txt"),
+            Some("123".to_string())
+        );
+        assert_eq!(
+            pr_number_from_edit("gh pr edit >out.txt 789"),
+            Some("789".to_string())
+        );
+        assert_eq!(
+            pr_number_from_edit("gh pr edit 2>&1 321"),
+            Some("321".to_string())
+        );
+        assert_eq!(
+            pr_number_from_edit("gh pr edit 2>&1 321 --repo owner/repo"),
+            Some("321".to_string())
+        );
+    }
+
+    #[test]
+    fn regression_round6_h_host_from_repo() {
+        assert_eq!(
+            host_from_repo("ghe.example.com/owner/repo"),
+            Some("ghe.example.com")
+        );
+        assert_eq!(host_from_repo("github.com/owner/repo"), Some("github.com"));
+        assert_eq!(host_from_repo("owner/repo"), None);
+        assert_eq!(host_from_repo(""), None);
     }
 
     #[test]
