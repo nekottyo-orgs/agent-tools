@@ -2461,3 +2461,51 @@ fn regression_round6_k_executable_allow_requires_gh_call() {
         "false && gh pr create --draft --title ok",
     );
 }
+
+// ---- fix round 8 (delta7 MUST-1: backtick snapshot identity) ----
+
+#[test]
+fn regression_round8_differential() {
+    let env = TestEnv::new(StubConfig::default());
+    let deny_cases: &[(&str, &str)] = &[
+        (
+            "R8 A ancestor backtick close+reopen",
+            "echo `cat <<EOF` `echo abc\ndef`; gh pr create --title x\nEOF\n",
+        ),
+        (
+            "R8 A ancestor backtick close+reopen in cmd subst",
+            "echo $(echo `cat <<EOF` `echo abc\ndef`; gh pr create --title x\nEOF\n)\n",
+        ),
+        (
+            "R8 A ancestor backtick close+reopen in dq cmd subst",
+            "echo \"$(echo `cat <<EOF` `echo abc\ndef`; gh pr create --title x\nEOF\n)\"\n",
+        ),
+        (
+            "R8 A no-ancestor backtick after operator",
+            "cat <<EOF `echo abc\ndef`; gh pr create --title x\nEOF\n",
+        ),
+        (
+            "R8 A ancestor opened on earlier line",
+            "echo `echo a\ncat <<EOF` `echo abc\ndef`; gh pr create --title x\nEOF\n",
+        ),
+        (
+            "R8 A ancestor in dq subst, new backtick top-level",
+            "echo \"$(echo `cat <<EOF`)\" `echo abc\ndef`; gh pr create --title x\nEOF\n",
+        ),
+        (
+            "R8 A sibling dq subst backticks",
+            "echo \"$(echo `cat <<EOF`)\" \"$(echo `abc\ndef`; gh pr create --title x\nEOF\n)\"\n",
+        ),
+    ];
+    for (label, cmd) in deny_cases {
+        assert_differential(&env, label, cmd, true);
+    }
+
+    // Ancestor backtick still open at EOL: the gh line is heredoc body,
+    // and only the draft after the delimiter executes.
+    assert_differential_exec(
+        &env,
+        "R8 A ancestor backtick still open body skipped",
+        "echo `cat <<EOF\ngh pr create --title x\nEOF\n`\ngh pr create --draft --title ok\n",
+    );
+}

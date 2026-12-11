@@ -135,6 +135,11 @@ struct LineContState {
 #[derive(Debug, Clone)]
 struct UnquotedState {
     in_bt: bool,
+    /// Generation id of the currently open backtick instance, allocated
+    /// from the owning `LexState`'s counter when it opens. `Some` iff
+    /// `in_bt`; distinguishes an ancestor backtick that is still open
+    /// from a different backtick opened later (round 8).
+    bt_id: Option<u64>,
     frame_stack: Vec<SliceFrame>,
     line_cont: Option<LineContState>,
     at_word_start: bool,
@@ -157,6 +162,7 @@ impl UnquotedState {
     fn new(extglob_enabled: bool) -> Self {
         Self {
             in_bt: false,
+            bt_id: None,
             frame_stack: Vec::new(),
             line_cont: None,
             at_word_start: true,
@@ -254,9 +260,16 @@ impl UnquotedState {
         self.bang_at_cmd_start = false;
     }
 
-    fn toggle_backtick(&mut self) {
+    fn toggle_backtick(&mut self, next_bt_id: &mut u64) {
         self.taint_word();
         self.in_bt = !self.in_bt;
+        self.bt_id = if self.in_bt {
+            let id = *next_bt_id;
+            *next_bt_id += 1;
+            Some(id)
+        } else {
+            None
+        };
         self.at_word_start = false;
         self.at_cmd_start = false;
         self.prev = Some('`');
@@ -594,6 +607,15 @@ enum QuoteFrame {
 struct LexState {
     quote_stack: Vec<QuoteFrame>,
     unquoted: UnquotedState,
+    /// Shared backtick generation counter for every `UnquotedState`
+    /// owned by this scan (top-level and nested DQ command
+    /// substitutions). Sharing one counter makes ids unique across
+    /// sibling/nested states, while clones started from the same
+    /// line-start state allocate identical ids for the same opening
+    /// characters in the same order — which is what lets a heredoc
+    /// snapshot (scanned from a line-start clone) recognize the same
+    /// still-open backtick instance at EOL (round 8).
+    next_bt_id: u64,
 }
 
 fn push_escaped_or_char(
@@ -781,7 +803,7 @@ where
                 StackStep::Push(QuoteFrame::Double { prev_dollar: false })
             } else if c == '`' {
                 push_buf(&mut quote_buf, c);
-                sub.toggle_backtick();
+                sub.toggle_backtick(&mut state.next_bt_id);
                 StackStep::None
             } else {
                 push_buf(&mut quote_buf, c);
@@ -929,7 +951,7 @@ fn lex_line(raw_line: &str, state: &mut LexState, build_mask: bool) -> Option<Ma
                 });
             }
             '`' => {
-                state.unquoted.toggle_backtick();
+                state.unquoted.toggle_backtick(&mut state.next_bt_id);
                 if build_mask {
                     push_char_mapped(&mut masked, &mut byte_map, c, idx);
                 }
@@ -1429,7 +1451,7 @@ fn split_unquoted_separators(s: &str) -> Vec<&str> {
                 });
             }
             '`' => {
-                state.unquoted.toggle_backtick();
+                state.unquoted.toggle_backtick(&mut state.next_bt_id);
             }
             '#' if !state.unquoted.in_bt
                 && state.unquoted.at_word_start
@@ -1641,7 +1663,7 @@ fn slice_simple_command_with_backtick(s: &str, start: usize, started_in_backtick
                 {
                     return &tail[..idx];
                 }
-                state.unquoted.toggle_backtick();
+                state.unquoted.toggle_backtick(&mut state.next_bt_id);
             }
             ')' if !state.unquoted.in_bt => {
                 state.unquoted.finish_word();
@@ -1893,7 +1915,16 @@ fn clear_lex_line_cont(state: &mut LexState) {
 /// constructs that were already open at the operator (ancestors, e.g.
 /// the `$(...)` a heredoc was opened inside) do not either, so pending
 /// heredocs snapshot these counts at the operator position.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// Backticks carry identity (the generation ids of the instances open
+/// in the state), not just a count: if an ancestor backtick closes
+/// after the operator and a different backtick opened after the
+/// operator is still unclosed at EOL, the count is unchanged (1 -> 1)
+/// yet the logical line continues inside the *new* backtick. The other
+/// kinds stay count-based: their close+reopen shapes are rejected by
+/// bash itself (syntax error), so their current decisions must not
+/// change (round 8).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct LexCounts {
     single: usize,
     double: usize,
@@ -1902,13 +1933,13 @@ struct LexCounts {
     param_brace: usize,
     word_paren: usize,
     extglob_paren: usize,
-    backtick: usize,
+    backtick_ids: Vec<u64>,
 }
 
 impl LexCounts {
     fn add_state(&mut self, state: &UnquotedState) {
-        if state.in_bt {
-            self.backtick += 1;
+        if let Some(id) = state.bt_id {
+            self.backtick_ids.push(id);
         }
         for frame in &state.frame_stack {
             match frame {
@@ -1945,7 +1976,18 @@ impl LexCounts {
             || self.param_brace > snapshot.param_brace
             || self.word_paren > snapshot.word_paren
             || self.extglob_paren > snapshot.extglob_paren
-            || self.backtick > snapshot.backtick
+            || self.backtick_exceeds(snapshot)
+    }
+
+    /// True when a backtick instance open now was not open at the
+    /// operator: a new backtick opened after the operator is still
+    /// unclosed, even if an ancestor backtick closed in between and
+    /// the plain count is unchanged. An ancestor instance still open
+    /// (same generation id) does not delay the body.
+    fn backtick_exceeds(&self, snapshot: &Self) -> bool {
+        self.backtick_ids
+            .iter()
+            .any(|id| !snapshot.backtick_ids.contains(id))
     }
 }
 
@@ -3906,6 +3948,54 @@ mod tests {
         assert_eq!(
             extract_exec_segments("`gh pr create --title x`", CREATE),
             vec!["gh pr create --title x".to_string()]
+        );
+    }
+
+    #[test]
+    fn regression_round8_a_heredoc_backtick_identity_close_reopen() {
+        // Ancestor backtick (open at the << operator) closes on the same
+        // physical line and a different backtick opened after the operator
+        // is still unclosed at EOL. The logical line therefore continues:
+        // the next physical line is executable code inside the new
+        // backtick, not the heredoc body. A mere 1 -> 1 count comparison
+        // would wrongly start body mode and skip that line.
+        for cmd in [
+            "echo `cat <<EOF` `echo abc\ndef`; gh pr create --title x\nEOF\n",
+            "echo $(echo `cat <<EOF` `echo abc\ndef`; gh pr create --title x\nEOF\n)\n",
+            "echo \"$(echo `cat <<EOF` `echo abc\ndef`; gh pr create --title x\nEOF\n)\"\n",
+            // Ancestor backtick opened on an earlier physical line.
+            "echo `echo a\ncat <<EOF` `echo abc\ndef`; gh pr create --title x\nEOF\n",
+            // Ancestor inside a DQ substitution closes; the new backtick
+            // is in a different (top-level) state.
+            "echo \"$(echo `cat <<EOF`)\" `echo abc\ndef`; gh pr create --title x\nEOF\n",
+            // Ancestor and new backtick in sibling DQ substitutions at
+            // the same stack slot (per-state counters would collide).
+            "echo \"$(echo `cat <<EOF`)\" \"$(echo `abc\ndef`; gh pr create --title x\nEOF\n)\"\n",
+        ] {
+            assert_eq!(
+                extract_exec_segments(cmd, CREATE),
+                vec!["gh pr create --title x".to_string()],
+                "backtick close+reopen after heredoc operator failed for {cmd:?}"
+            );
+        }
+        // Control (already correct pre-fix): backtick opened after <<
+        // with no ancestor backtick.
+        assert_eq!(
+            extract_exec_segments(
+                "cat <<EOF `echo abc\ndef`; gh pr create --title x\nEOF\n",
+                CREATE
+            ),
+            vec!["gh pr create --title x".to_string()]
+        );
+        // Control: ancestor backtick still open at EOL. The heredoc body
+        // starts on the next physical line and its gh line is not a
+        // command; only the draft after the delimiter is a segment.
+        assert_eq!(
+            extract_exec_segments(
+                "echo `cat <<EOF\ngh pr create --title x\nEOF\n`\ngh pr create --draft --title ok\n",
+                CREATE
+            ),
+            vec!["gh pr create --draft --title ok".to_string()]
         );
     }
 }
