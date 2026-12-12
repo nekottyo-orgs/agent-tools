@@ -681,7 +681,23 @@ fn rhs_has_secret_like_literal(rhs: &str, threshold: f64) -> bool {
     let b = rhs.as_bytes();
     let mut i = 0usize;
     let mut depth = 0i32;
+    // 括弧・角括弧・波括弧の内側にあるクォートなしトークン (`Some(SECRET)`, `[SECRET]` 等) の開始位置。
+    // 深さ 0 の後続トークン (コメントや後続コード) は対象外とし、空白あり形の先頭トークン判定と揃える。
+    let mut tok_start: Option<usize> = None;
     while i < b.len() {
+        if is_generic_value_byte(b[i]) {
+            if depth > 0 && tok_start.is_none() {
+                tok_start = Some(i);
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(start) = tok_start.take() {
+            let cand = rhs[start..i].trim_end_matches('.');
+            if meets_generic_value_criteria(cand, threshold) && !is_wordy_ident(cand) {
+                return true;
+            }
+        }
         match b[i] {
             b'"' | b'\'' | b'`' => {
                 let q = b[i];
@@ -716,6 +732,12 @@ fn rhs_has_secret_like_literal(rhs: &str, threshold: f64) -> bool {
             }
             b',' | b';' if depth == 0 => break,
             _ => i += 1,
+        }
+    }
+    if let Some(start) = tok_start {
+        let cand = rhs[start..].trim_end_matches('.');
+        if meets_generic_value_criteria(cand, threshold) && !is_wordy_ident(cand) {
+            return true;
         }
     }
     let trimmed = rhs.trim_start();
@@ -781,6 +803,11 @@ fn is_type_annotation_ctx(value: &str, key_val_sep: &str, after_val: &str, thres
         if rhs_has_secret_like_literal(rhs, threshold) {
             return false;
         }
+        // `Type==...` は比較であり代入ではないため抑止しない (空白あり形が `==` を
+        // 代入として扱わないのと揃え、検出側に倒す)
+        if rhs.starts_with('=') {
+            return false;
+        }
         if after_val.trim_start().is_empty() {
             return true;
         }
@@ -790,7 +817,9 @@ fn is_type_annotation_ctx(value: &str, key_val_sep: &str, after_val: &str, thres
             return !rhs_has_secret_like_literal(after_val.trim_start(), threshold);
         }
         if !after_val.trim_start().starts_with('|') && !after_val.trim_start().starts_with('=') {
-            return true;
+            // `Type= 値` の後尾全体を、空白あり形と同じ RHS ゲートで判定する
+            // (中身を見ずに抑止すると裸値や `Some(...)` 内のクォート入りリテラルが素通りするため)
+            return !rhs_has_secret_like_literal(after_val, threshold);
         }
     }
     let after_trimmed = after_val.trim_start();
