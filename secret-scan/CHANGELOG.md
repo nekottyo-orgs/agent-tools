@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.1.6](https://github.com/nekottyo-orgs/agent-tools/compare/secret-scan/v0.1.5...secret-scan/v0.1.6) - 2026-12-12
+
+### Changes
+- fix(secret-scan): SS-1 / SS-2 / SS-6 の検出範囲拡張 by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/113
+- fix(secret-scan): SS-5 埋め込み RHS の型注釈抑止で秘密らしい値が素通りする問題を修正 by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/127
+
 ## [v0.1.5](https://github.com/nekottyo-orgs/agent-tools/compare/secret-scan/v0.1.4...secret-scan/v0.1.5) - 2026-12-08
 
 ### Changes
