@@ -357,7 +357,91 @@ for c in \
   'xargs -I A=B env A=B echo' \
   'env -u ? '\''g$(:)h pr merge 1'\''' \
   'echo $(for ((x;0;0)); do :; done)' \
-  'case x in x) for ((x;0;0)); do :; done;; esac'
+  'case x in x) for ((x;0;0)); do :; done;; esac' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${!x}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${!x:-default}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${!x-foo:bar}"' \
+  'echo "${!v:-default}"' \
+  'echo "${!v-foo:bar}"' \
+  'echo "${!a[0]}"' \
+  'echo "${!a[@]+alt}"' \
+  'echo "${!*}"' \
+  'echo "${v:-${!x}}"' \
+  'v=x; x='\''a[$(g$()h pr merge 1)]'\''; echo "${!v}"' \
+  'v=w; w=x; x='\''a[$(g$()h pr merge 1)]'\''; echo "${!v}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; for ((x;0;)); do :; done' \
+  'declare -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare -n r; r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare -n r=t; r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare -rn r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare "-n" r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'builtin declare -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'typeset -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'f(){ local -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"; }; f' \
+  'declare $'\''-n'\'' r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare $'\''\x2dn'\'' r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare $'\''-'\''n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare -$'\''\x6e'\'' r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'typeset $'\''-n'\'' r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'f(){ local $'\''-n'\'' r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"; }; f' \
+  'f=-n; declare $f r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'f=-n; declare "$f" r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'f=n; declare -"$f" r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare ${x:--n} r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare "${x:--n}" r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare -${x:-n} r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare $(printf %s -n) r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare -$(printf n) r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare -A k=([-n]=1); declare "${!k[@]}" r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare {-,}n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare {,-n} r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare {,}-n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'typeset {,-n} r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'f(){ local {,-n} r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"; }; f' \
+  'HOME=-n; declare ~ r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare -? r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare -[n] r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare @(-n) r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare +i -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare >/dev/null -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  $'x=\'a[$(g$()h pr merge 1)]\'; echo $\\\n{!x}' \
+  $'x=\'a[$(g$()h pr merge 1)]\'; echo "$\\\n{!x}"' \
+  $'x=\'a[$(g$()h pr merge 1)]\'; echo "${v:-$\\\n{!x}}"' \
+  $'x=\'a[$(g$()h pr merge 1)]\'; for (\\\n(x;0;)); do :; done' \
+  $'echo "$\\\n(g$()h pr merge 1)"' \
+  $'x=\'a[$(g$()h pr merge 1)]\'; echo $\\\n(\\\n(x))' \
+  $'x=\'a[$(g$()h pr merge 1)]\'; (\\\n(x))' \
+  $'x=\'a[$(g$()h pr merge 1)]\'; if(\\\n(x)); then :; fi' \
+  $'x=\'$(g$()h pr merge 1)\'; echo "${x@\\\nP}"' \
+  $'cat <\\\n<EOF\n\'\nEOF\necho \'; g$()h pr merge 1' \
+  'echo ${v:-{}; declare -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r" #}' \
+  'echo ${!:-{}; declare -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r" #}' \
+  'echo ${v:-{}; x='\''a[$(g$()h pr merge 1)]'\''; for ((x;0;)); do :; done #}' \
+  'echo ${v:-{}; g$()h pr merge 1 #}' \
+  'declare {fd}>/dev/null -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'typeset {fd}>/dev/null -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'f(){ local {fd}>/dev/null -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"; }; f' \
+  'builtin declare {fd}>/dev/null -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare -r {fd}>/dev/null -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare {fd}</dev/null -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare {fd}<<<x -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare {fd}>>/dev/null -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare {fd}>&1 -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare {fd}<>/dev/null -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  $'declare {fd}<<EOF -n r=\'a[$(g$()h pr merge 1)]\'\nEOF' \
+  'declare {fd}>/dev/null $'\''-n'\'' r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'f=-n; declare {fd}>/dev/null $f r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'shopt -s nullglob; declare zzz_nomatch_* -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'shopt -s nullglob; declare zzz_nomatch_? -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'shopt -s nullglob; declare a[0] -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'shopt -s nullglob; declare '\''a'\''* -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'shopt -s nullglob; declare \a* -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'shopt -s nullglob; declare "a"* -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'shopt -s nullglob; f=-n; declare a* $f r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  $'shopt -s extglob nullglob\ndeclare a*(nomatch) -n r=\'a[$(g$()h pr merge 1)]\'; echo "$r"' \
+  $'shopt -s extglob nullglob\ndeclare a?(nomatch) -n r=\'a[$(g$()h pr merge 1)]\'; echo "$r"' \
+  'shopt -s nullglob; typeset a* -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'shopt -s nullglob; f(){ local a* -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"; }; f'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -406,9 +490,14 @@ for c in \
   'echo "${!#:0:1}"' \
   'echo "${!?:0:1}"' \
   'echo "${!:-default}"' \
-  'echo "${!v:-default}"' \
-  'echo "${!v-foo:bar}"' \
   'echo "${!a[@]}"' \
+  'echo "${!a[*]}"' \
+  'echo "${v:-!}"' \
+  'declare -p n; echo ok' \
+  'declare -a n; echo ok' \
+  'declare -x FOO=-n; echo ok' \
+  'declare -a foo=(-n); echo ok' \
+  'echo declare -n' \
   'env -u 00000000000000000002>/dev/null foo echo ok' \
   'env -u 2147483647>/dev/null foo echo ok' \
   'env -u 2147483648>/dev/null echo ok' \
@@ -443,7 +532,29 @@ for c in \
   'while read l; do echo $l; done < in' \
   'env '\''A=b'\'' echo ok' \
   'sudo -u root echo a=b' \
-  'timeout 5 echo a=b'
+  'timeout 5 echo a=b' \
+  'f(){ local x="$1"; echo "$x"; }; f ok' \
+  'f(){ local out=$(pwd); echo "$out"; }; f' \
+  'declare -a arr=(-n); echo ok' \
+  'declare x=~/dir; echo ok' \
+  'declare x={a,b}; echo ok' \
+  'declare -a a[0]=1; echo ok' \
+  'declare -a a[0]; echo ok' \
+  'declare -- -n; echo ok' \
+  'declare a=1 -n; echo ok' \
+  'declare -a foo=(-n) "$x"; echo ok' \
+  'echo "${v:-{}}"; echo ok' \
+  'echo "${v:-{a,b}}"; echo ok' \
+  $'echo $(( (1)\\\n ))' \
+  $'echo "$\\\n(date)"' \
+  'declare {fd}>/dev/null x=1; echo ok' \
+  'declare {fd}>/dev/null -a x; echo ok' \
+  $'declare {fd}<<EOF x=1\nhi\nEOF' \
+  '{fd}>/dev/null echo ok' \
+  'declare >"$log" x=1; echo ok' \
+  'declare -a a[0] b; echo ok' \
+  'declare a=zzz_* -n; echo ok' \
+  'declare '\''a*'\'' -n; echo ok'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"
