@@ -687,6 +687,10 @@ impl Frame {
         self.cmd_pos && !self.is_assign_rhs && !self.skip_redir_word && self.in_word
     }
 
+    fn expands_head(&self) -> bool {
+        (self.cmd_pos || self.decl_cmd) && !self.is_assign_rhs && !self.skip_redir_word
+    }
+
     fn finish_word(&mut self, stack: &mut Vec<Frame>) -> bool {
         if !self.in_word {
             return false;
@@ -895,8 +899,32 @@ impl Frame {
         }
         // declare/typeset/local の -n は nameref を作る。参照先の値は算術評価され
         // コマンド置換が実行されうるため、宣言時点で opaque に倒す。
-        if self.decl_cmd && self.word.starts_with(b"-") && self.word[1..].contains(&b'n') {
-            return true;
+        // オプション位置 (`--`・単独 `-`/`+`・非オプション語・代入語より前) のグロブ・ブレース展開も fail-closed にする。
+        if self.decl_cmd {
+            if self.is_assign_rhs {
+                self.decl_cmd = false;
+            } else {
+                let glob_may_dash = (self.word_has_glob || self.word_has_bracket)
+                    && (self.word.starts_with(b"-")
+                        || !self
+                            .word
+                            .first()
+                            .is_some_and(|&b| is_ident_char_b(b) || b == b'+'));
+                let brace_may_expand = self.word_has_brace
+                    && (self.word.contains(&b',') || self.word.windows(2).any(|w| w == b".."));
+                if (self.word.starts_with(b"-") && self.word[1..].contains(&b'n'))
+                    || glob_may_dash
+                    || brace_may_expand
+                {
+                    return true;
+                }
+                if self.word == b"--"
+                    || self.word.len() <= 1
+                    || !(self.word.starts_with(b"-") || self.word.starts_with(b"+"))
+                {
+                    self.decl_cmd = false;
+                }
+            }
         }
         if self.in_find {
             let is_tilde_stack = (self.word.starts_with(b"~+") || self.word.starts_with(b"~-"))
@@ -1118,9 +1146,19 @@ fn is_safe_bang_param(rest: &[u8]) -> bool {
     }
 }
 
+fn skip_cont(mut bs: &[u8]) -> &[u8] {
+    loop {
+        match bs {
+            [b'\\', b'\r', b'\n', ref rest @ ..] => bs = rest,
+            [b'\\', b'\n', ref rest @ ..] => bs = rest,
+            _ => return bs,
+        }
+    }
+}
+
 fn handle_open_paren(cur: &mut Frame, stack: &mut Vec<Frame>) -> bool {
     if cur.in_word
-        && cur.cmd_pos
+        && (cur.cmd_pos || cur.decl_cmd)
         && !cur.is_assign_rhs
         && matches!(cur.word.last(), Some(b'+' | b'@' | b'!'))
     {
@@ -1128,6 +1166,7 @@ fn handle_open_paren(cur: &mut Frame, stack: &mut Vec<Frame>) -> bool {
     }
     if cur.in_word && cur.is_assign_rhs && cur.word.last() == Some(&b'=') {
         cur.clear_word();
+        cur.decl_cmd = false;
         let parent = std::mem::replace(cur, Frame::fresh(Delim::ArrayAssign));
         stack.push(parent);
         return false;
@@ -1229,42 +1268,45 @@ fn is_opaque(bs: &[u8]) -> bool {
                     cur.in_word = true;
                     i += 1;
                 }
-                [b'$', b'(', b'(', ..] => {
-                    if cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word {
-                        return true;
-                    }
-                    stack.push(cur);
-                    cur = Frame::fresh(Delim::Arith);
-                    i += 3;
-                }
-                [b'$', b'(', ..] => {
-                    if (cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word)
-                        || (cur.in_find && !cur.skip_redir_word)
-                    {
-                        return true;
-                    }
-                    stack.push(cur);
-                    cur = Frame::fresh(Delim::CmdSub);
-                    i += 2;
-                }
-                [b'$', b'{', ..] => {
-                    if cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word {
-                        return true;
-                    }
-                    stack.push(cur);
-                    cur = Frame::fresh(Delim::ParamSub { in_double: true });
-                    i += 2;
-                }
                 [b'$', ref rest @ ..] => {
-                    if cur.cmd_pos
-                        && !cur.is_assign_rhs
-                        && !cur.skip_redir_word
-                        && rest.first().is_some_and(|&c| is_dollar_var_char(c))
-                    {
-                        return true;
+                    let after = skip_cont(rest);
+                    match after {
+                        [b'(', ref rest2 @ ..] => {
+                            let after2 = skip_cont(rest2);
+                            if after2.first() == Some(&b'(') {
+                                if cur.expands_head() {
+                                    return true;
+                                }
+                                stack.push(cur);
+                                cur = Frame::fresh(Delim::Arith);
+                                i = bs.len() - after2.len() + 1;
+                            } else {
+                                if cur.expands_head() || (cur.in_find && !cur.skip_redir_word) {
+                                    return true;
+                                }
+                                stack.push(cur);
+                                cur = Frame::fresh(Delim::CmdSub);
+                                i = bs.len() - after.len() + 1;
+                            }
+                        }
+                        [b'{', ..] => {
+                            if cur.expands_head() {
+                                return true;
+                            }
+                            stack.push(cur);
+                            cur = Frame::fresh(Delim::ParamSub { in_double: true });
+                            i = bs.len() - after.len() + 1;
+                        }
+                        _ => {
+                            if cur.expands_head()
+                                && after.first().is_some_and(|&c| is_dollar_var_char(c))
+                            {
+                                return true;
+                            }
+                            cur.add_word_byte(b'$', true);
+                            i += 1;
+                        }
                     }
-                    cur.add_word_byte(b'$', true);
-                    i += 1;
                 }
                 [b'`', ..] => return true,
                 [b, ..] => {
@@ -1274,32 +1316,43 @@ fn is_opaque(bs: &[u8]) -> bool {
                 [] => break,
             },
             Quote::None if cur.delim == Delim::Arith => match bs[i..] {
-                [b'$', b'(', b'(', ..] => {
-                    stack.push(cur);
-                    cur = Frame::fresh(Delim::Arith);
-                    i += 3;
-                }
-                [b'$', b'(', ..] => {
-                    stack.push(cur);
-                    cur = Frame::fresh(Delim::CmdSub);
-                    i += 2;
+                [b'\\', b'\r', b'\n', ..] => i += 3,
+                [b'\\', b'\n', ..] => i += 2,
+                [b'$', ref rest @ ..] => {
+                    let after = skip_cont(rest);
+                    match after {
+                        [b'(', ref rest2 @ ..] => {
+                            let after2 = skip_cont(rest2);
+                            if after2.first() == Some(&b'(') {
+                                stack.push(cur);
+                                cur = Frame::fresh(Delim::Arith);
+                                i = bs.len() - after2.len() + 1;
+                            } else {
+                                stack.push(cur);
+                                cur = Frame::fresh(Delim::CmdSub);
+                                i = bs.len() - after.len() + 1;
+                            }
+                        }
+                        _ => return true,
+                    }
                 }
                 [b'(', ..] => {
                     cur.paren_depth += 1;
                     i += 1;
                 }
-                [b')', b')', ..] => {
+                [b')', ref rest @ ..] => {
                     if cur.paren_depth > 0 {
                         cur.paren_depth -= 1;
                         i += 1;
                     } else {
-                        cur = pop_frame(cur, &mut stack);
-                        i += 2;
+                        let after = skip_cont(rest);
+                        if after.first() == Some(&b')') {
+                            cur = pop_frame(cur, &mut stack);
+                            i = bs.len() - after.len() + 1;
+                        } else {
+                            i += 1;
+                        }
                     }
-                }
-                [b')', ..] => {
-                    cur.paren_depth = cur.paren_depth.saturating_sub(1);
-                    i += 1;
                 }
                 [b, ..] => {
                     if matches!(b, b'$' | b'`' | b'\'' | b'"' | b'\\' | b'[') || is_ident_start_b(b)
@@ -1348,46 +1401,57 @@ fn is_opaque(bs: &[u8]) -> bool {
                             }
                             i += 1;
                         }
-                        [b'$', b'\'', ..] => {
-                            if !in_double {
-                                cur.quote = Quote::AnsiC;
+                        [b'$', ref rest @ ..] => {
+                            let after = skip_cont(rest);
+                            match after {
+                                [b'\'', ..] => {
+                                    if !in_double {
+                                        cur.quote = Quote::AnsiC;
+                                    }
+                                    i = bs.len() - after.len() + 1;
+                                }
+                                [b'"', ..] => {
+                                    cur.quote = Quote::Double;
+                                    i = bs.len() - after.len() + 1;
+                                }
+                                [b'(', ref rest2 @ ..] => {
+                                    let after2 = skip_cont(rest2);
+                                    if after2.first() == Some(&b'(') {
+                                        stack.push(cur);
+                                        cur = Frame::fresh(Delim::Arith);
+                                        i = bs.len() - after2.len() + 1;
+                                    } else {
+                                        stack.push(cur);
+                                        cur = Frame::fresh(Delim::CmdSub);
+                                        i = bs.len() - after.len() + 1;
+                                    }
+                                }
+                                [b'{', ..] => {
+                                    stack.push(cur);
+                                    cur = Frame::fresh(Delim::ParamSub { in_double });
+                                    i = bs.len() - after.len() + 1;
+                                }
+                                _ => i += 1,
                             }
-                            i += 2;
                         }
-                        [b'$', b'"', ..] => {
-                            cur.quote = Quote::Double;
-                            i += 2;
+                        [b'`', ..] => return true,
+                        [b'@', ref rest @ ..] => {
+                            if skip_cont(rest).first() == Some(&b'P') {
+                                return true;
+                            }
+                            cur.in_word = true;
+                            i += 1;
                         }
-                        [b'$', b'(', b'(', ..] => {
-                            stack.push(cur);
-                            cur = Frame::fresh(Delim::Arith);
-                            i += 3;
-                        }
-                        [b'$', b'(', ..] => {
-                            stack.push(cur);
-                            cur = Frame::fresh(Delim::CmdSub);
-                            i += 2;
-                        }
-                        [b'$', b'{', ..] => {
-                            stack.push(cur);
-                            cur = Frame::fresh(Delim::ParamSub { in_double });
-                            i += 2;
-                        }
-                        [b'`', ..] | [b'@', b'P', ..] => return true,
                         // ${!name} 等は name の値をパラメータ名として再評価し、a[$(...)] の添字で
                         // コマンド置換が実行されうる。演算子右辺 (${v:-!}) や安全な特殊形式は通す。
                         [b'!', ref rest @ ..] => {
                             if !cur.in_word
                                 && !cur.param_seen_op
                                 && cur.paren_depth == 0
-                                && !is_safe_bang_param(rest)
+                                && !is_safe_bang_param(skip_cont(rest))
                             {
                                 return true;
                             }
-                            i += 1;
-                        }
-                        [b'{', ..] => {
-                            cur.paren_depth += 1;
                             i += 1;
                         }
                         [b'}', ..] => {
@@ -1400,18 +1464,21 @@ fn is_opaque(bs: &[u8]) -> bool {
                         }
                         [b'[', ref rest @ ..] => {
                             if !cur.param_seen_op && cur.paren_depth == 0 {
-                                let Some(consumed) = is_safe_array_subscript(rest) else {
+                                let after = skip_cont(rest);
+                                let Some(consumed) = is_safe_array_subscript(after) else {
                                     return true;
                                 };
-                                i += 1 + consumed;
+                                i = bs.len() - after.len() + consumed;
                             } else {
                                 i += 1;
                             }
                         }
                         [b':', ref rest @ ..] => {
                             if !cur.param_seen_op && cur.paren_depth == 0 {
-                                let is_substr =
-                                    !matches!(rest.first(), Some(b'-' | b'=' | b'?' | b'+'));
+                                let is_substr = !matches!(
+                                    skip_cont(rest).first(),
+                                    Some(b'-' | b'=' | b'?' | b'+')
+                                );
                                 cur.param_seen_op = true;
                                 cur.param_arith = is_substr;
                             }
@@ -1461,72 +1528,66 @@ fn is_opaque(bs: &[u8]) -> bool {
                         cur.word_had_quotes = true;
                         i += 1;
                     }
-                    [b'$', b'(', b'(', ..] => {
-                        if (cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word)
-                            || (cur.in_find && !cur.skip_redir_word)
-                        {
-                            return true;
-                        }
-                        stack.push(cur);
-                        cur = Frame::fresh(Delim::Arith);
-                        i += 3;
-                    }
-                    [b'$', b'(', ..] => {
-                        if (cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word)
-                            || (cur.in_find && !cur.skip_redir_word)
-                        {
-                            return true;
-                        }
-                        stack.push(cur);
-                        cur = Frame::fresh(Delim::CmdSub);
-                        i += 2;
-                    }
-                    [b'$', b'{', ..] => {
-                        if (cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word)
-                            || (cur.in_find && !cur.skip_redir_word)
-                        {
-                            return true;
-                        }
-                        stack.push(cur);
-                        cur = Frame::fresh(Delim::ParamSub { in_double: false });
-                        i += 2;
-                    }
-                    [b'$', b'\'', ..] => {
-                        if (cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word)
-                            || (cur.in_find && !cur.skip_redir_word)
-                        {
-                            return true;
-                        }
-                        cur.quote = Quote::AnsiC;
-                        cur.in_word = true;
-                        cur.word_had_quotes = true;
-                        i += 2;
-                    }
-                    [b'$', b'"', ..] => {
-                        if (cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word)
-                            || (cur.in_find && !cur.skip_redir_word)
-                        {
-                            return true;
-                        }
-                        cur.quote = Quote::Double;
-                        cur.in_word = true;
-                        cur.word_had_quotes = true;
-                        i += 2;
-                    }
                     [b'$', ref rest @ ..] => {
-                        if ((cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word)
-                            || (cur.in_find && !cur.skip_redir_word))
-                            && rest.first().is_some_and(|&c| is_dollar_var_char(c))
-                        {
-                            return true;
+                        let head_or_find =
+                            cur.expands_head() || (cur.in_find && !cur.skip_redir_word);
+                        let after = skip_cont(rest);
+                        match after {
+                            [b'(', ref rest2 @ ..] => {
+                                if head_or_find {
+                                    return true;
+                                }
+                                let after2 = skip_cont(rest2);
+                                if after2.first() == Some(&b'(') {
+                                    stack.push(cur);
+                                    cur = Frame::fresh(Delim::Arith);
+                                    i = bs.len() - after2.len() + 1;
+                                } else {
+                                    stack.push(cur);
+                                    cur = Frame::fresh(Delim::CmdSub);
+                                    i = bs.len() - after.len() + 1;
+                                }
+                            }
+                            [b'{', ..] => {
+                                if head_or_find {
+                                    return true;
+                                }
+                                stack.push(cur);
+                                cur = Frame::fresh(Delim::ParamSub { in_double: false });
+                                i = bs.len() - after.len() + 1;
+                            }
+                            [b'\'', ..] => {
+                                if head_or_find {
+                                    return true;
+                                }
+                                cur.quote = Quote::AnsiC;
+                                cur.in_word = true;
+                                cur.word_had_quotes = true;
+                                i = bs.len() - after.len() + 1;
+                            }
+                            [b'"', ..] => {
+                                if head_or_find {
+                                    return true;
+                                }
+                                cur.quote = Quote::Double;
+                                cur.in_word = true;
+                                cur.word_had_quotes = true;
+                                i = bs.len() - after.len() + 1;
+                            }
+                            _ => {
+                                if head_or_find
+                                    && after.first().is_some_and(|&c| is_dollar_var_char(c))
+                                {
+                                    return true;
+                                }
+                                cur.add_word_byte(b'$', false);
+                                i += 1;
+                            }
                         }
-                        cur.add_word_byte(b'$', false);
-                        i += 1;
                     }
                     [b'`', ..] => return true,
                     [b'~', ..] => {
-                        if !cur.in_word && cur.cmd_pos && !cur.is_assign_rhs && !cur.skip_redir_word
-                        {
+                        if !cur.in_word && cur.expands_head() {
                             return true;
                         }
                         cur.add_word_byte(b'~', false);
@@ -1540,105 +1601,123 @@ fn is_opaque(bs: &[u8]) -> bool {
                         }
                         i += 1;
                     }
-                    [b';', b';', b'&', ..] => {
-                        if cur.finish_word(&mut stack)
-                            || cur.delim != Delim::CaseBody
-                            || cur.paren_depth > 0
-                            || (cur.used_xargs && cur.wrapper != WrapperKind::None)
-                        {
-                            return true;
+                    [b';', ref rest @ ..] => {
+                        let after = skip_cont(rest);
+                        match after {
+                            [b';', ref rest2 @ ..] => {
+                                if cur.finish_word(&mut stack)
+                                    || cur.delim != Delim::CaseBody
+                                    || cur.paren_depth > 0
+                                    || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                                {
+                                    return true;
+                                }
+                                cur.reset_cmd();
+                                cur.delim = Delim::CasePattern;
+                                cur.cmd_pos = false;
+                                let after2 = skip_cont(rest2);
+                                i = if after2.first() == Some(&b'&') {
+                                    bs.len() - after2.len() + 1
+                                } else {
+                                    bs.len() - after.len() + 1
+                                };
+                            }
+                            [b'&', ..] => {
+                                if cur.finish_word(&mut stack)
+                                    || cur.delim != Delim::CaseBody
+                                    || cur.paren_depth > 0
+                                    || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                                {
+                                    return true;
+                                }
+                                cur.reset_cmd();
+                                cur.delim = Delim::CasePattern;
+                                cur.cmd_pos = false;
+                                i = bs.len() - after.len() + 1;
+                            }
+                            _ => {
+                                if cur.finish_word(&mut stack)
+                                    || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                                {
+                                    return true;
+                                }
+                                cur.reset_cmd();
+                                i += 1;
+                            }
                         }
-                        cur.reset_cmd();
-                        cur.delim = Delim::CasePattern;
-                        cur.cmd_pos = false;
-                        i += 3;
                     }
-                    [b';', b';', ..] | [b';', b'&', ..] => {
-                        if cur.finish_word(&mut stack)
-                            || cur.delim != Delim::CaseBody
-                            || cur.paren_depth > 0
-                            || (cur.used_xargs && cur.wrapper != WrapperKind::None)
-                        {
-                            return true;
+                    [b'&', ref rest @ ..] => {
+                        let after = skip_cont(rest);
+                        match after {
+                            [b'>', ref rest2 @ ..] => {
+                                if cur.finish_word(&mut stack) {
+                                    return true;
+                                }
+                                cur.skip_redir_word = true;
+                                let after2 = skip_cont(rest2);
+                                i = if after2.first() == Some(&b'>') {
+                                    bs.len() - after2.len() + 1
+                                } else {
+                                    bs.len() - after.len() + 1
+                                };
+                            }
+                            [b'&', ..] => {
+                                if cur.finish_word(&mut stack)
+                                    || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                                {
+                                    return true;
+                                }
+                                if cur.delim != Delim::Cond {
+                                    cur.reset_cmd();
+                                }
+                                i = bs.len() - after.len() + 1;
+                            }
+                            _ => {
+                                if cur.finish_word(&mut stack)
+                                    || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                                {
+                                    return true;
+                                }
+                                cur.reset_cmd();
+                                i += 1;
+                            }
                         }
-                        cur.reset_cmd();
-                        cur.delim = Delim::CasePattern;
-                        cur.cmd_pos = false;
-                        i += 2;
                     }
-                    [b'&', b'>', b'>', ..] => {
-                        if cur.finish_word(&mut stack) {
-                            return true;
+                    [b'|', ref rest @ ..] => {
+                        let after = skip_cont(rest);
+                        match after {
+                            [b'&', ..] => {
+                                if cur.finish_word(&mut stack)
+                                    || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                                {
+                                    return true;
+                                }
+                                cur.reset_cmd();
+                                i = bs.len() - after.len() + 1;
+                            }
+                            [b'|', ..] => {
+                                if cur.finish_word(&mut stack)
+                                    || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                                {
+                                    return true;
+                                }
+                                if cur.delim != Delim::Cond {
+                                    cur.reset_cmd();
+                                }
+                                i = bs.len() - after.len() + 1;
+                            }
+                            _ => {
+                                if cur.finish_word(&mut stack)
+                                    || (cur.used_xargs && cur.wrapper != WrapperKind::None)
+                                {
+                                    return true;
+                                }
+                                if cur.delim != Delim::CasePattern {
+                                    cur.reset_cmd();
+                                }
+                                i += 1;
+                            }
                         }
-                        cur.skip_redir_word = true;
-                        i += 3;
-                    }
-                    [b'&', b'>', ..] => {
-                        if cur.finish_word(&mut stack) {
-                            return true;
-                        }
-                        cur.skip_redir_word = true;
-                        i += 2;
-                    }
-                    [b'&', b'&', ..] => {
-                        if cur.finish_word(&mut stack)
-                            || (cur.used_xargs && cur.wrapper != WrapperKind::None)
-                        {
-                            return true;
-                        }
-                        if cur.delim != Delim::Cond {
-                            cur.reset_cmd();
-                        }
-                        i += 2;
-                    }
-                    [b'&', ..] => {
-                        if cur.finish_word(&mut stack)
-                            || (cur.used_xargs && cur.wrapper != WrapperKind::None)
-                        {
-                            return true;
-                        }
-                        cur.reset_cmd();
-                        i += 1;
-                    }
-                    [b'|', b'&', ..] => {
-                        if cur.finish_word(&mut stack)
-                            || (cur.used_xargs && cur.wrapper != WrapperKind::None)
-                        {
-                            return true;
-                        }
-                        cur.reset_cmd();
-                        i += 2;
-                    }
-                    [b'|', b'|', ..] => {
-                        if cur.finish_word(&mut stack)
-                            || (cur.used_xargs && cur.wrapper != WrapperKind::None)
-                        {
-                            return true;
-                        }
-                        if cur.delim != Delim::Cond {
-                            cur.reset_cmd();
-                        }
-                        i += 2;
-                    }
-                    [b'|', ..] => {
-                        if cur.finish_word(&mut stack)
-                            || (cur.used_xargs && cur.wrapper != WrapperKind::None)
-                        {
-                            return true;
-                        }
-                        if cur.delim != Delim::CasePattern {
-                            cur.reset_cmd();
-                        }
-                        i += 1;
-                    }
-                    [b';', ..] => {
-                        if cur.finish_word(&mut stack)
-                            || (cur.used_xargs && cur.wrapper != WrapperKind::None)
-                        {
-                            return true;
-                        }
-                        cur.reset_cmd();
-                        i += 1;
                     }
                     [b'\n', ..] => {
                         if cur.finish_word(&mut stack)
@@ -1657,104 +1736,143 @@ fn is_opaque(bs: &[u8]) -> bool {
                             i += consumed;
                         }
                     }
-                    [b'<', b'<', b'<', ..] => {
-                        if cur.finish_redirect(&mut stack)
-                            || matches!(cur.delim, Delim::Cond | Delim::CasePattern)
-                        {
-                            return true;
+                    [b'<', ref rest @ ..] => {
+                        let after = skip_cont(rest);
+                        match after {
+                            [b'<', ref rest2 @ ..] => {
+                                if cur.finish_redirect(&mut stack)
+                                    || matches!(cur.delim, Delim::Cond | Delim::CasePattern)
+                                {
+                                    return true;
+                                }
+                                let after2 = skip_cont(rest2);
+                                match after2 {
+                                    [b'<', ..] => {
+                                        cur.skip_redir_word = true;
+                                        i = bs.len() - after2.len() + 1;
+                                    }
+                                    [b'-', ref rest3 @ ..] => {
+                                        let Some((delim, quoted, consumed)) =
+                                            parse_heredoc_delim(rest3)
+                                        else {
+                                            return true;
+                                        };
+                                        cur.pending_heredocs.push(Heredoc {
+                                            delim,
+                                            strip_tabs: true,
+                                            quoted,
+                                        });
+                                        i = bs.len() - rest3.len() + consumed;
+                                    }
+                                    _ => {
+                                        let Some((delim, quoted, consumed)) =
+                                            parse_heredoc_delim(after2)
+                                        else {
+                                            return true;
+                                        };
+                                        cur.pending_heredocs.push(Heredoc {
+                                            delim,
+                                            strip_tabs: false,
+                                            quoted,
+                                        });
+                                        i = bs.len() - after2.len() + consumed;
+                                    }
+                                }
+                            }
+                            [b'(', ..] => {
+                                if cur.is_assign_rhs {
+                                    stack.push(cur);
+                                    cur = Frame::fresh(Delim::CmdSub);
+                                } else {
+                                    if cur.finish_redirect(&mut stack) {
+                                        return true;
+                                    }
+                                    let parent =
+                                        std::mem::replace(&mut cur, Frame::fresh(Delim::CmdSub));
+                                    stack.push(parent);
+                                }
+                                i = bs.len() - after.len() + 1;
+                            }
+                            [b'&' | b'>', ..] => {
+                                if cur.finish_redirect(&mut stack) {
+                                    return true;
+                                }
+                                cur.skip_redir_word = true;
+                                i = bs.len() - after.len() + 1;
+                            }
+                            _ => {
+                                if cur.finish_redirect(&mut stack) {
+                                    return true;
+                                }
+                                cur.skip_redir_word = true;
+                                i += 1;
+                            }
                         }
-                        cur.skip_redir_word = true;
-                        i += 3;
                     }
-                    [b'<', b'<', b'-', ref rest @ ..] => {
-                        if cur.finish_redirect(&mut stack)
-                            || matches!(cur.delim, Delim::Cond | Delim::CasePattern)
-                        {
-                            return true;
+                    [b'>', ref rest @ ..] => {
+                        let after = skip_cont(rest);
+                        match after {
+                            [b'(', ..] => {
+                                if cur.is_assign_rhs {
+                                    stack.push(cur);
+                                    cur = Frame::fresh(Delim::CmdSub);
+                                } else {
+                                    if cur.finish_redirect(&mut stack) {
+                                        return true;
+                                    }
+                                    let parent =
+                                        std::mem::replace(&mut cur, Frame::fresh(Delim::CmdSub));
+                                    stack.push(parent);
+                                }
+                                i = bs.len() - after.len() + 1;
+                            }
+                            [b'>' | b'&' | b'|', ..] => {
+                                if cur.finish_redirect(&mut stack) {
+                                    return true;
+                                }
+                                cur.skip_redir_word = true;
+                                i = bs.len() - after.len() + 1;
+                            }
+                            _ => {
+                                if cur.finish_redirect(&mut stack) {
+                                    return true;
+                                }
+                                cur.skip_redir_word = true;
+                                i += 1;
+                            }
                         }
-                        let Some((delim, quoted, consumed)) = parse_heredoc_delim(rest) else {
-                            return true;
-                        };
-                        cur.pending_heredocs.push(Heredoc {
-                            delim,
-                            strip_tabs: true,
-                            quoted,
-                        });
-                        i += 3 + consumed;
                     }
-                    [b'<', b'<', ref rest @ ..] => {
-                        if cur.finish_redirect(&mut stack)
-                            || matches!(cur.delim, Delim::Cond | Delim::CasePattern)
-                        {
-                            return true;
-                        }
-                        let Some((delim, quoted, consumed)) = parse_heredoc_delim(rest) else {
-                            return true;
-                        };
-                        cur.pending_heredocs.push(Heredoc {
-                            delim,
-                            strip_tabs: false,
-                            quoted,
-                        });
-                        i += 2 + consumed;
-                    }
-                    [b'<', b'(', ..] | [b'>', b'(', ..] => {
-                        if cur.is_assign_rhs {
-                            stack.push(cur);
-                            cur = Frame::fresh(Delim::CmdSub);
-                        } else {
-                            if cur.finish_redirect(&mut stack) {
+                    [b'(', ref rest @ ..] => {
+                        let after = skip_cont(rest);
+                        if after.first() == Some(&b'(') {
+                            // 算術の `((` が語に直結する (`if((x))`・`time((x))`・`for((x;0;0))`) か、`for` の後ろ (cmd_pos が落ちている) に来る形は、
+                            // x の算術評価で `a[$(…)]` が走るのに語境界を追えないので opaque にする。通常の `((` は cmd_pos かつ語の外
+                            if (cur.in_word && cur.cmd_pos && !cur.is_assign_rhs)
+                                || (!cur.in_word
+                                    && !cur.cmd_pos
+                                    && matches!(
+                                        cur.delim,
+                                        Delim::Top | Delim::CmdSub | Delim::CaseBody
+                                    ))
+                            {
                                 return true;
                             }
-                            let parent = std::mem::replace(&mut cur, Frame::fresh(Delim::CmdSub));
-                            stack.push(parent);
-                        }
-                        i += 2;
-                    }
-                    [b'>', b'>', ..]
-                    | [b'>', b'&', ..]
-                    | [b'<', b'&', ..]
-                    | [b'>', b'|', ..]
-                    | [b'<', b'>', ..] => {
-                        if cur.finish_redirect(&mut stack) {
-                            return true;
-                        }
-                        cur.skip_redir_word = true;
-                        i += 2;
-                    }
-                    [b'>', ..] | [b'<', ..] => {
-                        if cur.finish_redirect(&mut stack) {
-                            return true;
-                        }
-                        cur.skip_redir_word = true;
-                        i += 1;
-                    }
-                    [b'(', b'(', ..] => {
-                        // 算術の `((` が語に直結する (`if((x))`・`time((x))`・`for((x;0;0))`) か、`for` の後ろ (cmd_pos が落ちている) に来る形は、
-                        // x の算術評価で `a[$(…)]` が走るのに語境界を追えないので opaque にする。通常の `((` は cmd_pos かつ語の外
-                        if (cur.in_word && cur.cmd_pos && !cur.is_assign_rhs)
-                            || (!cur.in_word
-                                && !cur.cmd_pos
-                                && matches!(cur.delim, Delim::Top | Delim::CmdSub | Delim::CaseBody))
-                        {
-                            return true;
-                        }
-                        if !cur.in_word && cur.cmd_pos {
-                            stack.push(cur);
-                            cur = Frame::fresh(Delim::Arith);
-                            i += 2;
+                            if !cur.in_word && cur.cmd_pos {
+                                stack.push(cur);
+                                cur = Frame::fresh(Delim::Arith);
+                                i = bs.len() - after.len() + 1;
+                            } else {
+                                if handle_open_paren(&mut cur, &mut stack) {
+                                    return true;
+                                }
+                                i += 1;
+                            }
                         } else {
                             if handle_open_paren(&mut cur, &mut stack) {
                                 return true;
                             }
                             i += 1;
                         }
-                    }
-                    [b'(', ..] => {
-                        if handle_open_paren(&mut cur, &mut stack) {
-                            return true;
-                        }
-                        i += 1;
                     }
                     [b')', ..] => {
                         if cur.finish_word(&mut stack) {
@@ -1793,7 +1911,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                     [b'{', ref rest @ ..] => {
                         if !cur.in_word
                             && cur.cmd_pos
-                            && rest.first().is_none_or(|&c| is_space_b(c) || c == b'\n')
+                            && skip_cont(rest)
+                                .first()
+                                .is_none_or(|&c| is_space_b(c) || c == b'\n')
                         {
                             cur.reset_cmd();
                         } else {
@@ -1814,12 +1934,12 @@ fn is_opaque(bs: &[u8]) -> bool {
                     [b'*', ..] | [b'?', ..] => {
                         let b = bs[i];
                         cur.add_word_byte(b, false);
-                        cur.word_has_glob |= cur.cmd_pos && !cur.is_assign_rhs;
+                        cur.word_has_glob |= (cur.cmd_pos || cur.decl_cmd) && !cur.is_assign_rhs;
                         i += 1;
                     }
                     [b'[', ..] => {
                         cur.add_word_byte(b'[', false);
-                        cur.word_has_bracket |= cur.cmd_pos && !cur.is_assign_rhs;
+                        cur.word_has_bracket |= (cur.cmd_pos || cur.decl_cmd) && !cur.is_assign_rhs;
                         i += 1;
                     }
                     [b, ..] if is_space_b(b) => {
@@ -3636,6 +3756,47 @@ mod tests {
             "builtin declare -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
             "typeset -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
             "f(){ local -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"; }; f",
+            // Round 7 (PR #131 fix round 1): nameref オプション展開・行継続トークン分割・ParamSub 裸 `{` ずれ
+            "declare $'-n' r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare $'\\x2dn' r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare $'-'n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare -$'\\x6e' r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "typeset $'-n' r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "f(){ local $'-n' r='a[$(g$()h pr merge 1)]'; echo \"$r\"; }; f",
+            "f=-n; declare $f r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "f=-n; declare \"$f\" r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "f=n; declare -\"$f\" r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare ${x:--n} r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare \"${x:--n}\" r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare -${x:-n} r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare $(printf %s -n) r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare -$(printf n) r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare -A k=([-n]=1); declare \"${!k[@]}\" r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare {-,}n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare {,-n} r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare {,}-n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "typeset {,-n} r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "f(){ local {,-n} r='a[$(g$()h pr merge 1)]'; echo \"$r\"; }; f",
+            "HOME=-n; declare ~ r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare -? r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare -[n] r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare @(-n) r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare +i -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare >/dev/null -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "x='a[$(g$()h pr merge 1)]'; echo $\\\n{!x}",
+            "x='a[$(g$()h pr merge 1)]'; echo \"$\\\n{!x}\"",
+            "x='a[$(g$()h pr merge 1)]'; echo \"${v:-$\\\n{!x}}\"",
+            "x='a[$(g$()h pr merge 1)]'; for (\\\n(x;0;)); do :; done",
+            "echo \"$\\\n(g$()h pr merge 1)\"",
+            "x='a[$(g$()h pr merge 1)]'; echo $\\\n(\\\n(x))",
+            "x='a[$(g$()h pr merge 1)]'; (\\\n(x))",
+            "x='a[$(g$()h pr merge 1)]'; if(\\\n(x)); then :; fi",
+            "x='$(g$()h pr merge 1)'; echo \"${x@\\\nP}\"",
+            "cat <\\\n<EOF\n'\nEOF\necho '; g$()h pr merge 1",
+            "echo ${v:-{}; declare -n r='a[$(g$()h pr merge 1)]'; echo \"$r\" #}",
+            "echo ${!:-{}; declare -n r='a[$(g$()h pr merge 1)]'; echo \"$r\" #}",
+            "echo ${v:-{}; x='a[$(g$()h pr merge 1)]'; for ((x;0;)); do :; done #}",
+            "echo ${v:-{}; g$()h pr merge 1 #}",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -3826,6 +3987,21 @@ mod tests {
         assert!(selected_names(">out\\\n.txt printf ok").is_empty());
         assert!(selected_names(">\"out\\\n.txt\" printf ok").is_empty());
         assert!(selected_names("2>/dev/n\\\null printf ok").is_empty());
+        // Round 7 controls
+        assert!(selected_names("f(){ local x=\"$1\"; echo \"$x\"; }; f ok").is_empty());
+        assert!(selected_names("f(){ local out=$(pwd); echo \"$out\"; }; f").is_empty());
+        assert!(selected_names("declare -a arr=(-n); echo ok").is_empty());
+        assert!(selected_names("declare x=~/dir; echo ok").is_empty());
+        assert!(selected_names("declare x={a,b}; echo ok").is_empty());
+        assert!(selected_names("declare -a a[0]=1; echo ok").is_empty());
+        assert!(selected_names("declare -a a[0]; echo ok").is_empty());
+        assert!(selected_names("declare -- -n; echo ok").is_empty());
+        assert!(selected_names("declare a=1 -n; echo ok").is_empty());
+        assert!(selected_names("declare -a foo=(-n) \"$x\"; echo ok").is_empty());
+        assert!(selected_names("echo \"${v:-{}}\"; echo ok").is_empty());
+        assert!(selected_names("echo \"${v:-{a,b}}\"; echo ok").is_empty());
+        assert!(selected_names("echo $(( (1)\\\n ))").is_empty());
+        assert!(selected_names("echo \"$\\\n(date)\"").is_empty());
     }
 
     // 素直な実装 (先頭の `[` で割る)。is_valid_assign_lhs を末尾走査にしても結果が変わらないことの基準
