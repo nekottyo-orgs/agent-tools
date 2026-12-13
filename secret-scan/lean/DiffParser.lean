@@ -5,7 +5,7 @@
 前提・範囲 (why):
   - 対象は行分割・hunk header 数値解析・quote 展開の「後」の抽象行トークン列 (`List Line`) に対する
     状態遷移 (`step` / `runParser`)。
-  - UTF-8 検証、base85 1 行長の数値検証、正規表現マッチング、entropy、policy 読み込み・exempt 照合はモデル外。
+  - 生の UTF-8 バイト検証 (非 UTF-8 8 進 quote は抽象トークン `TrackedPath.opaque` / `BinaryTarget.opaque` として表現)、base85 1 行長の数値検証、正規表現マッチング、entropy、policy 読み込み・exempt 照合はモデル外。
   - Rust 実装との対応は `Vectors.lean` が生成する `vectors.txt` を `cargo test` が読んで
     全件照合することで担保する。
   - Mathlib は使わない (core の tactic で足りる)。
@@ -13,18 +13,32 @@
 
 namespace SecretScan
 
+inductive TrackedPath where
+  | named (path : String)
+  | opaque
+deriving Repr, DecidableEq
+
+def TrackedPath.name : TrackedPath → Option String
+  | .named s => some s
+  | .opaque => none
+
+def isOpaque : Option TrackedPath → Bool
+  | some .opaque => true
+  | _ => false
+
 inductive BinaryTarget where
-  | delete (old : Option String) (ambiguous : Bool)
+  | delete (old : TrackedPath) (ambiguous : Bool)
   | addRaw (path : Option String)
   | change (path : Option String)
+  | opaque
 deriving Repr, DecidableEq
 
 /-- 抽象化された diff 行トークン (Rust の `diff_lines` 後の 1 行に対応) -/
 inductive Line where
-  | diffGit (bPath : Option String)
+  | diffGit (bPath : Option TrackedPath)
   | extDeleted
   | extNew
-  | extRenameTo (path : String)
+  | extRenameTo (path : TrackedPath)
   | extIndex (isNullNew : Bool)
   | extOther
   | minusHeader
@@ -49,7 +63,7 @@ deriving Repr, DecidableEq
 inductive Sec where
   | start
   | unifiedHeader
-  | diffHeader (bPath : Option String) (renameTo : Option String)
+  | diffHeader (bPath : Option TrackedPath) (renameTo : Option TrackedPath)
       (deleted : Bool) (newFile : Bool) (sawIndex : Bool) (nullNewIndex : Bool) (sawMinus : Bool)
   | body
   | afterBinary
@@ -148,43 +162,71 @@ def stripOldPrefix (s : String) : String :=
 def nonEmptyOpt (s : String) : Option String :=
   if s.isEmpty then none else some s
 
-def deletePathAgrees (old bPath : Option String) (ambiguous : Bool) : Bool :=
-  if ambiguous && bPath.isNone then false
-  else match old, bPath with
-    | some o, some b => o == b || stripOldPrefix o == b
-    | _, _ => true
+def deletePathAgrees (old : TrackedPath) (bPath : Option TrackedPath) (ambiguous : Bool) : Bool :=
+  if ambiguous then
+    match old, bPath with
+    | .named o, some (.named b) => o == b || stripOldPrefix o == b
+    | _, _ => false
+  else
+    match old, bPath with
+    | .named o, some (.named b) => o == b || stripOldPrefix o == b
+    | .named _, none => true
+    | .opaque, some .opaque => true
+    | .opaque, _ => false
+    | .named _, some .opaque => false
 
-def resolveBinaryPath (bPath renameTo : Option String) (target : BinaryTarget) : Option String :=
-  match target with
-  | .delete _ _ => agreeOpt [renameTo, bPath]
-  | .addRaw (some p) =>
-      let known := agreeOpt [renameTo, bPath]
-      if known.isNone && (renameTo.isSome || bPath.isSome) then
-        none
-      else
-        match known with
-        | some k =>
-            if p == k then some k
+def resolveBinaryPath (bPath renameTo : Option TrackedPath) (target : BinaryTarget) : Option String :=
+  if isOpaque bPath || isOpaque renameTo then
+    none
+  else
+    let bName := bPath.bind TrackedPath.name
+    let rName := renameTo.bind TrackedPath.name
+    match target with
+    | .opaque => none
+    | .delete old amb =>
+        match old with
+        | .opaque => none
+        | .named _ =>
+            if amb then
+              match rName with
+              | some r => agreeOpt [some r, bName]
+              | none => none
+            else if !deletePathAgrees old bPath false then
+              none
             else
-              let stripped := stripNewPrefix p
-              if stripped == k && !stripped.isEmpty then some stripped else none
-        | none => nonEmptyOpt (stripNewPrefix p)
-  | .addRaw none => none
-  | .change (some p) => agreeOpt [renameTo, some p, bPath]
-  | .change none =>
-      match renameTo with
-      | some r => agreeOpt [some r, bPath]
-      | none => none
+              agreeOpt [rName, bName]
+    | .addRaw (some p) =>
+        let known := agreeOpt [rName, bName]
+        if known.isNone && (rName.isSome || bName.isSome) then
+          none
+        else
+          match known with
+          | some k =>
+              if p == k then some k
+              else
+                let stripped := stripNewPrefix p
+                if stripped == k && !stripped.isEmpty then some stripped else none
+          | none => nonEmptyOpt (stripNewPrefix p)
+    | .addRaw none => none
+    | .change (some p) => agreeOpt [rName, some p, bName]
+    | .change none =>
+        match rName with
+        | some r => agreeOpt [some r, bName]
+        | none => none
 
 def standaloneBinaryFinding : BinaryTarget → Option BinaryFinding
   | .delete _ false => none
   | .delete _ true => some { file := none, rule := .binaryFile }
+  | .opaque => some { file := none, rule := .binaryFile }
   | .addRaw (some p) => some { file := nonEmptyOpt (stripNewPrefix p), rule := .binaryFile }
   | .addRaw none => some { file := none, rule := .binaryFile }
   | .change p => some { file := p, rule := .binaryFile }
 
-def resolvePatchPath (bPath renameTo : Option String) : Option String :=
-  agreeOpt [renameTo, bPath]
+def resolvePatchPath (bPath renameTo : Option TrackedPath) : Option String :=
+  if isOpaque bPath || isOpaque renameTo then
+    none
+  else
+    agreeOpt [renameTo.bind TrackedPath.name, bPath.bind TrackedPath.name]
 
 def enterAfterBinary (st : ParserState) (finding : Option BinaryFinding) : ParserState :=
   let bins := match finding with
@@ -555,7 +597,7 @@ theorem binary_add_or_mod_emits_finding (st st' : ParserState) (p : Option Strin
 
 /-- T6 (SS-4 バイナリ削除の許可): `diffHeader` では `deleted = true ∧ newFile = false ∧ renameTo = none ∧
     (!sawIndex ∨ nullNewIndex) ∧ deletePathAgrees old bPath amb` のときのみ `binaryDiffer (.delete old amb)` が `binaries` を増やさない。-/
-theorem binary_delete_no_finding (st st' : ParserState) (old : Option String) (amb : Bool)
+theorem binary_delete_no_finding (st st' : ParserState) (old : TrackedPath) (amb : Bool)
     (hhunk : st.remOld = 0 ∧ st.remNew = 0)
     (hnotpatch : ∀ q ped blk nd, st.sec ≠ .binaryPatch q ped blk nd)
     (hnotafter : st.sec ≠ .afterBinary)
@@ -590,7 +632,7 @@ theorem binary_delete_no_finding (st st' : ParserState) (old : Option String) (a
 /-- T6b (SS-4 `x and /dev/null` 変更・rename の fail-close): `diffHeader` で `deleted = false` のまま
     `binaryDiffer (.delete old amb)` が来ても、`binaries` が必ず 1 件増える。-/
 theorem binary_delete_without_deleted_mode_emits_finding (st st' : ParserState)
-    (old bPath renameTo : Option String) (amb newFile sawIndex nullNewIndex sawMinus : Bool)
+    (old : TrackedPath) (bPath renameTo : Option TrackedPath) (amb newFile sawIndex nullNewIndex sawMinus : Bool)
     (hsec : st.sec = .diffHeader bPath renameTo false newFile sawIndex nullNewIndex sawMinus)
     (hhunk : st.remOld = 0 ∧ st.remNew = 0)
     (hstep : step st (.binaryDiffer (.delete old amb)) = .ok st') :
@@ -700,7 +742,7 @@ theorem truncated_binary_patch_rejected (st : ParserState)
 /-- T11 (重複 `index` 矛盾の fail-close): `diffHeader` で既に `index` を読んだ後に
     逆の `isNullNew` を持つ `index` 行が来ると必ず `error` になる。-/
 theorem conflicting_index_rejected (st : ParserState)
-    (bp rt : Option String) (del nf ni sm isNullNew : Bool)
+    (bp rt : Option TrackedPath) (del nf ni sm isNullNew : Bool)
     (hsec : st.sec = .diffHeader bp rt del nf true ni sm)
     (hhunk : st.remOld = 0 ∧ st.remNew = 0)
     (hconf : isNullNew ≠ ni) :
@@ -708,6 +750,106 @@ theorem conflicting_index_rejected (st : ParserState)
   have hin : st.inHunk = false := by simp [ParserState.inHunk, hhunk.1, hhunk.2]
   unfold step stepOutOfHunk
   simp [hin, hsec, hconf]
+
+/-- T12 (曖昧またはパス不一致のバイナリ削除は `<unknown>` に倒す):
+    - `ambiguous = true` かつ `renameTo = none` なら `bPath` を採用せず `none` を返す。
+    - `ambiguous = false` で `deletePathAgrees old bPath false = false` なら `none` を返す。
+    - `diffHeader` で `renameTo = none` かつ `deletePathAgrees old bPath amb = false` のとき、
+      `step` は必ず `file = none` (`<unknown>`) の `binaryFile` finding を出す。-/
+theorem ambiguous_or_mismatched_delete_resolves_unknown :
+    (∀ (bPath : Option TrackedPath) (old : TrackedPath),
+        resolveBinaryPath bPath none (.delete old true) = none) ∧
+    (∀ (bPath renameTo : Option TrackedPath) (old : TrackedPath),
+        deletePathAgrees old bPath false = false →
+        resolveBinaryPath bPath renameTo (.delete old false) = none) ∧
+    (∀ (st st' : ParserState) (bPath : Option TrackedPath) (old : TrackedPath)
+        (amb deleted newFile sawIndex nullNewIndex sawMinus : Bool),
+        st.sec = .diffHeader bPath none deleted newFile sawIndex nullNewIndex sawMinus →
+        st.remOld = 0 ∧ st.remNew = 0 →
+        deletePathAgrees old bPath amb = false →
+        step st (.binaryDiffer (.delete old amb)) = .ok st' →
+        st'.binaries = st.binaries ++ [{ file := none, rule := .binaryFile }] ∧
+          st'.sec = .afterBinary) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro bPath old
+    unfold resolveBinaryPath
+    cases bPath with
+    | none =>
+        cases old <;> simp [isOpaque]
+    | some bp =>
+        cases bp <;> cases old <;> simp [isOpaque]
+  · intro bPath renameTo old hdis
+    unfold resolveBinaryPath
+    by_cases hop : (isOpaque bPath || isOpaque renameTo) = true
+    · simp [hop]
+    · have hop' : (isOpaque bPath || isOpaque renameTo) = false := by
+        revert hop; cases (isOpaque bPath || isOpaque renameTo) <;> simp
+      cases old <;> simp [hop', hdis]
+  · intro st st' bPath old amb deleted newFile sawIndex nullNewIndex sawMinus hsec hhunk hdis hstep
+    have hin : st.inHunk = false := by simp [ParserState.inHunk, hhunk.1, hhunk.2]
+    have hres : resolveBinaryPath bPath none (.delete old amb) = none := by
+      cases amb with
+      | true =>
+          unfold resolveBinaryPath
+          cases bPath with
+          | none => cases old <;> simp [isOpaque]
+          | some bp => cases bp <;> cases old <;> simp [isOpaque]
+      | false =>
+          unfold resolveBinaryPath
+          by_cases hop : (isOpaque bPath || isOpaque none) = true
+          · simp [hop]
+          · have hop' : (isOpaque bPath || isOpaque none) = false := by
+              revert hop; cases (isOpaque bPath || isOpaque none) <;> simp
+            cases old <;> simp [hop', hdis]
+    unfold step stepOutOfHunk at hstep
+    simp [hin, hsec, hdis, hres, enterAfterBinary] at hstep
+    cases hstep
+    exact ⟨rfl, rfl⟩
+
+/-- T13 (非 UTF-8 `bPath` / `renameTo` の `Opaque` 保持): `bPath` または `renameTo` が `some .opaque` なら、
+    `resolveBinaryPath` と `resolvePatchPath` は常に `none` (`<unknown>`) を返す。-/
+theorem opaque_header_forces_unknown :
+    (∀ (rt : Option TrackedPath) (target : BinaryTarget),
+        resolveBinaryPath (some .opaque) rt target = none) ∧
+    (∀ (bp : Option TrackedPath) (target : BinaryTarget),
+        resolveBinaryPath bp (some .opaque) target = none) ∧
+    (∀ (rt : Option TrackedPath), resolvePatchPath (some .opaque) rt = none) ∧
+    (∀ (bp : Option TrackedPath), resolvePatchPath bp (some .opaque) = none) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro rt target; unfold resolveBinaryPath; simp [isOpaque]
+  · intro bp target; unfold resolveBinaryPath; simp [isOpaque]
+  · intro rt; unfold resolvePatchPath; simp [isOpaque]
+  · intro bp; unfold resolvePatchPath; simp [isOpaque]
+
+/-- T14 (`deletePathAgrees` の非 UTF-8 / UTF-8 非対称拒否):
+    片側が `opaque` で片側が `named` の組み合わせは常に不一致 (`false`) となり、
+    `diffHeader` で `bPath = some (.named b)` に対し `old = .opaque` の削除行が来ると
+    必ず `file = none` (`<unknown>`) の `binaryFile` finding を出す。-/
+theorem delete_path_agrees_rejects_opaque_named_asymmetry :
+    (∀ (b : String) (amb : Bool), deletePathAgrees .opaque (some (.named b)) amb = false) ∧
+    (∀ (o : String) (amb : Bool), deletePathAgrees (.named o) (some .opaque) amb = false) ∧
+    (∀ (st st' : ParserState) (b : String) (renameTo : Option TrackedPath)
+        (amb deleted newFile sawIndex nullNewIndex sawMinus : Bool),
+        st.sec = .diffHeader (some (.named b)) renameTo deleted newFile sawIndex nullNewIndex sawMinus →
+        st.remOld = 0 ∧ st.remNew = 0 →
+        step st (.binaryDiffer (.delete .opaque amb)) = .ok st' →
+        st'.binaries = st.binaries ++ [{ file := none, rule := .binaryFile }] ∧
+          st'.sec = .afterBinary) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro b amb; cases amb <;> rfl
+  · intro o amb; cases amb <;> rfl
+  · intro st st' b renameTo amb deleted newFile sawIndex nullNewIndex sawMinus hsec hhunk hstep
+    have hin : st.inHunk = false := by simp [ParserState.inHunk, hhunk.1, hhunk.2]
+    have hdis : deletePathAgrees .opaque (some (.named b)) amb = false := by cases amb <;> rfl
+    have hres : resolveBinaryPath (some (.named b)) renameTo (.delete .opaque amb) = none := by
+      unfold resolveBinaryPath
+      cases renameTo with
+      | none => simp [isOpaque]
+      | some rt => cases rt <;> simp [isOpaque]
+    unfold step stepOutOfHunk at hstep
+    simp [hin, hsec, hdis, hres, enterAfterBinary] at hstep
+    cases hstep
+    exact ⟨rfl, rfl⟩
 
 #print axioms body_path_invariant
 #print axioms body_trace_preserves_path
@@ -722,5 +864,8 @@ theorem conflicting_index_rejected (st : ParserState)
 #print axioms start_plus_line_stays_and_rejects_hunk
 #print axioms truncated_binary_patch_rejected
 #print axioms conflicting_index_rejected
+#print axioms ambiguous_or_mismatched_delete_resolves_unknown
+#print axioms opaque_header_forces_unknown
+#print axioms delete_path_agrees_rejects_opaque_named_asymmetry
 
 end SecretScan

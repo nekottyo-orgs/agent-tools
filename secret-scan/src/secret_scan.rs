@@ -603,20 +603,23 @@ fn symmetric_git_match(left: &str, right: &str) -> Option<String> {
     (!lu.is_empty() && lu == ru).then_some(lu)
 }
 
-fn parse_diff_git_b_path(rest: &str) -> Option<String> {
+fn parse_diff_git_b_path(rest: &str) -> Option<TrackedPath> {
     if let Some((a_tok, after)) = take_git_token(rest) {
         if let Some(b_raw) = after.strip_prefix(' ') {
             if let Some((b_tok, "")) = take_git_token(b_raw) {
                 if let Some(p) = symmetric_git_match(a_tok, b_tok) {
-                    return Some(p);
+                    return Some(TrackedPath::Named(p));
                 }
-                let au = unquote_git_path_exact(a_tok)?;
-                let bu = unquote_git_path_exact(b_tok)?;
+                // b 側トークンが非 UTF-8 なら None に潰さず Opaque を保持し、後段で <unknown> に倒す
+                let Some(bu) = unquote_git_path_exact(b_tok) else {
+                    return Some(TrackedPath::Opaque);
+                };
+                let a_bytes = unquote_git_path_bytes(a_tok);
                 for (sp, dp) in GIT_PREFIX_PAIRS {
-                    if au.starts_with(sp) {
+                    if a_bytes.starts_with(sp.as_bytes()) {
                         if let Some(rp) = bu.strip_prefix(dp) {
                             if !rp.is_empty() {
-                                return Some(rp.to_string());
+                                return Some(TrackedPath::Named(rp.to_string()));
                             }
                         }
                     }
@@ -630,7 +633,17 @@ fn parse_diff_git_b_path(rest: &str) -> Option<String> {
         let left = &rest[..idx];
         let right = &rest[idx + 1..];
         if let Some(p) = symmetric_git_match(left, right) {
-            return Some(p);
+            return Some(TrackedPath::Named(p));
+        }
+    }
+    // a 側が空白を含む unquoted、b 側が単一の非 UTF-8 quote トークンの場合も Opaque を保持する
+    for (idx, _) in rest.match_indices(' ') {
+        let right = &rest[idx + 1..];
+        if right.starts_with('"')
+            && matches!(take_git_token(right), Some((_, "")))
+            && unquote_git_path_exact(right).is_none()
+        {
+            return Some(TrackedPath::Opaque);
         }
     }
     None
@@ -647,8 +660,9 @@ fn is_null_new_index(rest: &str) -> bool {
 }
 
 enum BinaryDiffer {
-    /// 削除。`old` は行に出ている旧 path (接頭辞付きのまま)。`ambiguous` は旧 path 内に ` and b/` 等を含む形
-    Delete { old: Option<String>, ambiguous: bool },
+    /// 削除。`old` は行に出ている旧 path (接頭辞付きのまま、非 UTF-8 なら `Opaque`)。
+    /// `ambiguous` は旧 path 内に ` and b/` 等を含む形
+    Delete { old: TrackedPath, ambiguous: bool },
     /// 追加 (`/dev/null and <new>`)。`<new>` は接頭辞付きのまま (`diff.noprefix=true` 対策で後段で照合する)
     AddRaw(Option<String>),
     /// 変更・リネーム。既に接頭辞を剥がした path (曖昧なら `None`)
@@ -687,9 +701,13 @@ fn parse_binary_differ(line: &str) -> Option<BinaryDiffer> {
         }
     }
     if let Some(old_raw) = rest.strip_suffix(" and /dev/null") {
+        let to_tracked = |raw: &str| match unquote_git_path_exact(raw) {
+            Some(p) => TrackedPath::Named(p),
+            None => TrackedPath::Opaque,
+        };
         if old_raw.starts_with('"') {
             return Some(if matches!(take_git_token(old_raw), Some((_, ""))) {
-                BinaryDiffer::Delete { old: unquote_git_path_exact(old_raw), ambiguous: false }
+                BinaryDiffer::Delete { old: to_tracked(old_raw), ambiguous: false }
             } else {
                 BinaryDiffer::Change(None)
             });
@@ -702,7 +720,7 @@ fn parse_binary_differ(line: &str) -> Option<BinaryDiffer> {
         let ambiguous = [" and b/", " and \"b/", " and i/", " and \"i/", " and w/", " and \"w/"]
             .iter()
             .any(|m| old_raw.contains(m));
-        return Some(BinaryDiffer::Delete { old: unquote_git_path_exact(old_raw), ambiguous });
+        return Some(BinaryDiffer::Delete { old: to_tracked(old_raw), ambiguous });
     }
     if let Some((a_tok, after)) = take_git_token(rest) {
         if let Some(right_rest) = after.strip_prefix(" and ") {
@@ -768,7 +786,7 @@ enum Section {
     Start,
     UnifiedHeader,
     DiffHeader {
-        b_path: Option<String>,
+        b_path: Option<TrackedPath>,
         rename_to: Option<TrackedPath>,
         deleted: bool,
         new_file: bool,
@@ -814,13 +832,34 @@ fn strip_old_prefix(s: &str) -> &str {
         .unwrap_or(s)
 }
 
-fn resolve_binary_path(b_path: Option<&str>, rename_to: Option<&str>, target: &BinaryDiffer) -> Option<String> {
+fn resolve_binary_path(
+    b_path: Option<&TrackedPath>,
+    rename_to: Option<&TrackedPath>,
+    target: &BinaryDiffer,
+) -> Option<String> {
+    if matches!(b_path, Some(TrackedPath::Opaque)) || matches!(rename_to, Some(TrackedPath::Opaque)) {
+        return None;
+    }
+    let b_name = b_path.and_then(TrackedPath::name);
+    let r_name = rename_to.and_then(TrackedPath::name);
     match target {
         BinaryDiffer::Opaque => None,
-        BinaryDiffer::Delete { .. } => agree_opt(&[rename_to, b_path]),
+        BinaryDiffer::Delete { old, ambiguous } => {
+            if matches!(old, TrackedPath::Opaque) {
+                None
+            } else if *ambiguous {
+                // 曖昧な `... and b/... and /dev/null` は旧実装の Change(None) と同様に
+                // rename_to があり b_path と矛盾しないときだけ採用し、無ければ `<unknown>` に倒す
+                r_name.and_then(|r| agree_opt(&[Some(r), b_name]))
+            } else if !delete_path_agrees(old, b_path, false) {
+                None
+            } else {
+                agree_opt(&[r_name, b_name])
+            }
+        }
         BinaryDiffer::AddRaw(Some(p)) => {
-            let known = agree_opt(&[rename_to, b_path]);
-            if known.is_none() && (rename_to.is_some() || b_path.is_some()) {
+            let known = agree_opt(&[r_name, b_name]);
+            if known.is_none() && (r_name.is_some() || b_name.is_some()) {
                 // diff --git と rename の path が食い違う。推測せず `<unknown>` に倒す
                 return None;
             }
@@ -839,25 +878,34 @@ fn resolve_binary_path(b_path: Option<&str>, rename_to: Option<&str>, target: &B
             }
         }
         BinaryDiffer::AddRaw(None) => None,
-        BinaryDiffer::Change(Some(p)) => agree_opt(&[rename_to, Some(p.as_str()), b_path]),
-        BinaryDiffer::Change(None) => rename_to.and_then(|r| agree_opt(&[Some(r), b_path])),
+        BinaryDiffer::Change(Some(p)) => agree_opt(&[r_name, Some(p.as_str()), b_name]),
+        BinaryDiffer::Change(None) => r_name.and_then(|r| agree_opt(&[Some(r), b_name])),
     }
 }
 
 /// 削除行の旧 path が diff --git 側の path と矛盾しないか。
-/// 曖昧な ` and b/` を含む場合は `diff --git` 側の一致確認を必須にする。
-fn delete_path_agrees(old: Option<&str>, b_path: Option<&str>, ambiguous: bool) -> bool {
-    if ambiguous && b_path.is_none() {
-        return false;
+/// 曖昧な ` and b/` を含む場合は `diff --git` 側との明示的な UTF-8 一致確認を必須にする。
+/// 片側だけ非 UTF-8 (`Opaque`) の組み合わせは不一致として fail-closed に倒す。
+fn delete_path_agrees(old: &TrackedPath, b_path: Option<&TrackedPath>, ambiguous: bool) -> bool {
+    if ambiguous {
+        return match (old, b_path) {
+            (TrackedPath::Named(o), Some(TrackedPath::Named(b))) => o == b || strip_old_prefix(o) == b,
+            _ => false,
+        };
     }
     match (old, b_path) {
-        (Some(o), Some(b)) => o == b || strip_old_prefix(o) == b,
-        _ => true,
+        (TrackedPath::Named(o), Some(TrackedPath::Named(b))) => o == b || strip_old_prefix(o) == b,
+        (TrackedPath::Named(_), None) => true,
+        (TrackedPath::Opaque, Some(TrackedPath::Opaque)) => true,
+        (TrackedPath::Opaque, _) | (TrackedPath::Named(_), Some(TrackedPath::Opaque)) => false,
     }
 }
 
-fn resolve_patch_path(b_path: Option<&str>, rename_to: Option<&str>) -> Option<String> {
-    agree_opt(&[rename_to, b_path])
+fn resolve_patch_path(b_path: Option<&TrackedPath>, rename_to: Option<&TrackedPath>) -> Option<String> {
+    if matches!(b_path, Some(TrackedPath::Opaque)) || matches!(rename_to, Some(TrackedPath::Opaque)) {
+        return None;
+    }
+    agree_opt(&[rename_to.and_then(TrackedPath::name), b_path.and_then(TrackedPath::name)])
 }
 
 /// unified diff から追加行とバイナリ差分を取り出す。
@@ -1096,23 +1144,20 @@ fn parse_diff(diff: &str) -> Result<ParsedDiff<'_>, DiffParseError> {
                 } else if let Some(target) = parse_binary_differ(raw) {
                     let b = b_path.take();
                     let r = rename_to.take();
-                    let r_opaque = matches!(r, Some(TrackedPath::Opaque));
-                    let r_name = r.as_ref().and_then(TrackedPath::name);
                     let allow_delete = *deleted
                         && !*new_file
                         && r.is_none()
                         && (!*saw_index || *null_new_index)
                         && match &target {
                             BinaryDiffer::Delete { old, ambiguous } => {
-                                delete_path_agrees(old.as_deref(), b.as_deref(), *ambiguous)
+                                delete_path_agrees(old, b.as_ref(), *ambiguous)
                             }
                             _ => false,
                         };
                     match target {
                         BinaryDiffer::Delete { .. } if allow_delete => {}
                         _ => {
-                            let file =
-                                if r_opaque { None } else { resolve_binary_path(b.as_deref(), r_name, &target) };
+                            let file = resolve_binary_path(b.as_ref(), r.as_ref(), &target);
                             binaries.push(BinaryFinding { file, rule: BINARY_FILE_RULE });
                         }
                     }
@@ -1123,9 +1168,7 @@ fn parse_diff(diff: &str) -> Result<ParsedDiff<'_>, DiffParseError> {
                 } else if raw == "GIT binary patch" {
                     let b = b_path.take();
                     let r = rename_to.take();
-                    let r_opaque = matches!(r, Some(TrackedPath::Opaque));
-                    let r_name = r.as_ref().and_then(TrackedPath::name);
-                    let p = if r_opaque { None } else { resolve_patch_path(b.as_deref(), r_name) };
+                    let p = resolve_patch_path(b.as_ref(), r.as_ref());
                     let del_check = *deleted && *null_new_index && !*new_file && r.is_none();
                     enter_binary_patch(p, del_check, &mut sec, &mut path, &mut rem_old, &mut rem_new, &mut binaries);
                 } else if raw.starts_with("@@") {
@@ -1951,5 +1994,76 @@ mod tests {
         // unquote_git_path_exact: 妥当な UTF-8 は復元し、不正 UTF-8 は None
         assert_eq!(unquote_git_path_exact("\"b/\\346\\227\\245.txt\""), Some("b/日.txt".to_string()));
         assert_eq!(unquote_git_path_exact("\"b/\\377.txt\""), None);
+    }
+
+    #[test]
+    fn delete_path_agrees_の境界値() {
+        let named = |s: &str| TrackedPath::Named(s.to_string());
+        let b_same = named("old.bin");
+        let b_other = named("other.bin");
+        let b_amb = named("old and b/icon.bin");
+        let op = TrackedPath::Opaque;
+
+        // ambiguous = false: 一致・不一致・None・片側 Opaque・両側 Opaque
+        assert!(delete_path_agrees(&named("a/old.bin"), Some(&b_same), false));
+        assert!(delete_path_agrees(&named("old.bin"), Some(&b_same), false));
+        assert!(!delete_path_agrees(&named("a/evil.bin"), Some(&b_same), false));
+        assert!(delete_path_agrees(&named("a/old.bin"), None, false));
+        assert!(!delete_path_agrees(&op, Some(&b_same), false));
+        assert!(!delete_path_agrees(&named("a/old.bin"), Some(&op), false));
+        assert!(!delete_path_agrees(&op, None, false));
+        assert!(delete_path_agrees(&op, Some(&op), false));
+
+        // ambiguous = true: 明示的な UTF-8 一致のみ許可、それ以外はすべて false
+        assert!(delete_path_agrees(&named("a/old and b/icon.bin"), Some(&b_amb), true));
+        assert!(!delete_path_agrees(&named("a/old.bin and b/evil.bin"), Some(&b_same), true));
+        assert!(!delete_path_agrees(&named("a/old.bin and b/evil.bin"), None, true));
+        assert!(!delete_path_agrees(&op, Some(&b_other), true));
+        assert!(!delete_path_agrees(&named("a/old.bin and b/evil.bin"), Some(&op), true));
+        assert!(!delete_path_agrees(&op, Some(&op), true));
+        assert!(!delete_path_agrees(&op, None, true));
+    }
+
+    #[test]
+    fn parse_diff_git_b_path_と_resolve_path_の非utf8と削除解決境界() {
+        let named = |s: &str| TrackedPath::Named(s.to_string());
+        let op = TrackedPath::Opaque;
+
+        // parse_diff_git_b_path: b 側が非 UTF-8 なら None に潰さず Opaque を保持する
+        assert_eq!(parse_diff_git_b_path("\"a/evil\\377.bin\" \"b/evil\\377.bin\""), Some(op.clone()));
+        assert_eq!(parse_diff_git_b_path("a/evil.bin \"b/evil\\377.bin\""), Some(op.clone()));
+        assert_eq!(parse_diff_git_b_path("a/old name.bin \"b/evil\\377.bin\""), Some(op.clone()));
+        assert_eq!(parse_diff_git_b_path("\"a/old\\377.bin\" b/secret.bin"), Some(named("secret.bin")));
+        assert_eq!(parse_diff_git_b_path("a/ok.bin b/ok.bin"), Some(named("ok.bin")));
+
+        // resolve_binary_path: Delete の ambiguous / 不一致 / Opaque
+        let amb_del = BinaryDiffer::Delete {
+            old: named("a/assets/old.png and b/evil.bin"),
+            ambiguous: true,
+        };
+        assert_eq!(resolve_binary_path(Some(&named("assets/old.png")), None, &amb_del), None);
+        assert_eq!(
+            resolve_binary_path(None, Some(&named("y and /dev/null")), &amb_del),
+            Some("y and /dev/null".to_string())
+        );
+        assert_eq!(resolve_binary_path(Some(&op), Some(&named("y and /dev/null")), &amb_del), None);
+
+        let mismatch_del = BinaryDiffer::Delete { old: named("a/evil.bin"), ambiguous: false };
+        assert_eq!(resolve_binary_path(Some(&named("assets/old.png")), None, &mismatch_del), None);
+
+        let match_del = BinaryDiffer::Delete { old: named("a/old.bin"), ambiguous: false };
+        assert_eq!(resolve_binary_path(Some(&named("old.bin")), None, &match_del), Some("old.bin".to_string()));
+
+        let opaque_del = BinaryDiffer::Delete { old: op.clone(), ambiguous: false };
+        assert_eq!(resolve_binary_path(Some(&named("real.bin")), None, &opaque_del), None);
+        assert_eq!(resolve_binary_path(None, Some(&named("assets/logo.png")), &opaque_del), None);
+
+        // resolve_binary_path / resolve_patch_path: Opaque b_path or rename_to は常に None
+        let add_asset = BinaryDiffer::AddRaw(Some("b/assets/logo.png".to_string()));
+        let chg_asset = BinaryDiffer::Change(Some("assets/logo.png".to_string()));
+        assert_eq!(resolve_binary_path(Some(&op), None, &add_asset), None);
+        assert_eq!(resolve_binary_path(Some(&op), None, &chg_asset), None);
+        assert_eq!(resolve_patch_path(Some(&op), Some(&named("assets/logo.png"))), None);
+        assert_eq!(resolve_patch_path(Some(&named("assets/logo.png")), Some(&op)), None);
     }
 }
