@@ -86,6 +86,12 @@ private def isIoNumber (bs : Bytes) : Bool :=
     let sig := bs.dropWhile (· == 48)
     sig.length < 10 || (sig.length == 10 && sig.foldl (fun acc b => acc * 10 + (b.toNat - 48)) 0 ≤ 2147483647)
 
+private def isIoVar (bs : Bytes) : Bool :=
+  match bs with
+  | 123 :: rest =>
+    !rest.isEmpty && rest.getLast? == some 125 && isValidIdent rest.dropLast
+  | _ => false
+
 -- Rust の is_valid_assign_lhs は、`=` ごとの全走査 (O(n^2)) を避けるため末尾から辿るが、結果はこの定義 (先頭の `[` で割る) と同じ
 -- (main.rs の lhs_matches_reference_impl が短い列を網羅して確かめる)
 private def isValidAssignLhs (bs : Bytes) : Bool :=
@@ -455,10 +461,11 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
                              base == asciiBytes "typeset" || base == asciiBytes "local",
                            inFind := f.inFind || base == findCmdBytes }, stack)
   else
+    let hasGlobOrBracket := f.wordHasGlob || f.wordHasBracket
     let opDecl :=
       if f.declCmd && !f.isAssignRhs then
         let globMayDash :=
-          (f.wordHasGlob || f.wordHasBracket) &&
+          hasGlobOrBracket &&
           (startsWithB f.word (asciiBytes "-") ||
             !optMatches (fun b => isIdentCharB b || b == 43) f.word.head?)
         let braceMayExpand :=
@@ -471,8 +478,10 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
     else
       let f1 :=
         if f.declCmd &&
-            (f.isAssignRhs || f.word == asciiBytes "--" || f.word.length ≤ 1 ||
-             !(startsWithB f.word (asciiBytes "-") || startsWithB f.word (asciiBytes "+"))) then
+            (f.isAssignRhs ||
+             (!hasGlobOrBracket &&
+              (f.word == asciiBytes "--" || f.word.length ≤ 1 ||
+               !(startsWithB f.word (asciiBytes "-") || startsWithB f.word (asciiBytes "+"))))) then
           { f with declCmd := false }
         else f
       if f1.inFind then
@@ -500,7 +509,7 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
         (false, f1.clearWord, stack)
 
 private def finishRedirect (f : Frame) (stack : List Frame) : Bool × Frame × List Frame :=
-  if !f.skipRedirWord && f.inWord && !f.wordHadQuotes && isIoNumber f.word then
+  if !f.skipRedirWord && f.inWord && !f.wordHadQuotes && (isIoNumber f.word || isIoVar f.word) then
     (false, f.clearWord, stack)
   else
     finishWord f stack
@@ -735,10 +744,8 @@ private def stepArith (cur : Frame) (stack : List Frame) : Bytes → StepRes
 private def stepParamArith (cur : Frame) (stack : List Frame) : Bytes → StepRes
   | [] => .inl true
   | 125 :: rest =>
-    if cur.parenDepth > 0 then .inr ({ cur with parenDepth := cur.parenDepth - 1 }, stack, rest)
-    else
-      let (next, outer) := popFrame cur stack
-      .inr (next, outer, rest)
+    let (next, outer) := popFrame cur stack
+    .inr (next, outer, rest)
   | b :: rest =>
     if b == 36 || b == 96 || b == 39 || b == 34 || b == 92 || b == 91 || b == 123 || isIdentStartB b then .inl true
     else .inr (cur, stack, rest)
@@ -768,26 +775,24 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
       | 123 :: rest2 => .inr (Frame.fresh (.paramSub inDouble), cur :: stack, rest2)
       | _ => .inr (cur, stack, rest)
   | 33 :: rest =>
-    if !cur.inWord && !cur.paramSeenOp && cur.parenDepth == 0 && !isSafeBangParam (skipCont rest) then .inl true
+    if !cur.inWord && !cur.paramSeenOp && !isSafeBangParam (skipCont rest) then .inl true
     else .inr (cur, stack, rest)
   | 96 :: _ => .inl true
   | 64 :: rest =>
     if optMatches (· == 80) (skipCont rest).head? then .inl true
     else .inr ({ cur with inWord := true }, stack, rest)
   | 125 :: rest =>
-    if cur.parenDepth > 0 then .inr ({ cur with parenDepth := cur.parenDepth - 1 }, stack, rest)
-    else
-      let (next, outer) := popFrame cur stack
-      .inr (next, outer, rest)
+    let (next, outer) := popFrame cur stack
+    .inr (next, outer, rest)
   | 91 :: rest =>
-    if !cur.paramSeenOp && cur.parenDepth == 0 then
+    if !cur.paramSeenOp then
       withSkipCont rest fun after =>
         match isSafeArraySubscript after with
         | none => .inl true
         | some consumed => .inr (cur, stack, after.drop consumed)
     else .inr (cur, stack, rest)
   | 58 :: rest =>
-    if !cur.paramSeenOp && cur.parenDepth == 0 then
+    if !cur.paramSeenOp then
       let isSubstr := match (skipCont rest).head? with
         | some 45 | some 61 | some 63 | some 43 => false
         | _ => true
@@ -803,7 +808,8 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
 
 private def stepOpenParen (cur : Frame) (stack : List Frame) (rest : Bytes) : StepRes :=
   if cur.inWord && (cur.cmdPos || cur.declCmd) && !cur.isAssignRhs &&
-      (cur.word.getLast? == some 43 || cur.word.getLast? == some 64 || cur.word.getLast? == some 33) then .inl true
+      (cur.word.getLast? == some 43 || cur.word.getLast? == some 64 || cur.word.getLast? == some 33 ||
+       cur.word.getLast? == some 42 || cur.word.getLast? == some 63) then .inl true
   else if cur.inWord && cur.isAssignRhs && cur.word.getLast? == some 61 then
     .inr (Frame.fresh .arrayAssign, { cur.clearWord with declCmd := false } :: stack, rest)
   else if cur.delim == .casePattern then

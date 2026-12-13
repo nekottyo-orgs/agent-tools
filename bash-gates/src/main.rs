@@ -222,6 +222,12 @@ fn is_io_number(bs: &[u8]) -> bool {
     sig.len() < 10 || (sig.len() == 10 && sig <= b"2147483647".as_slice())
 }
 
+fn is_io_var(bs: &[u8]) -> bool {
+    bs.strip_prefix(b"{")
+        .and_then(|s| s.strip_suffix(b"}"))
+        .is_some_and(is_valid_ident)
+}
+
 // 語の途中の `=` ごとに呼ばれる。`[` を先頭から探すと、`]=` の繰り返しで全長を何度も読む (O(n^2)) ので、
 // 末尾の数字列 → `[` → 識別子の順に末尾から辿り、前の `=` を越えない。結果は先頭の `[` で割る素直な実装と同じ (lhs_matches_reference_impl が確かめる)
 fn is_valid_assign_lhs(bs: &[u8]) -> bool {
@@ -899,12 +905,14 @@ impl Frame {
         }
         // declare/typeset/local の -n は nameref を作る。参照先の値は算術評価され
         // コマンド置換が実行されうるため、宣言時点で opaque に倒す。
-        // オプション位置 (`--`・単独 `-`/`+`・非オプション語・代入語より前) のグロブ・ブレース展開も fail-closed にする。
+        // オプション位置 (`--`・単独 `-`/`+`・非オプション語・代入語より前) のグロブ・ブレース展開も fail-closed にし、
+        // shopt -s nullglob で 0 語に消滅しうる非代入のグロブ/ブラケット語では decl_cmd を落とさない。
         if self.decl_cmd {
             if self.is_assign_rhs {
                 self.decl_cmd = false;
             } else {
-                let glob_may_dash = (self.word_has_glob || self.word_has_bracket)
+                let has_glob_or_bracket = self.word_has_glob || self.word_has_bracket;
+                let glob_may_dash = has_glob_or_bracket
                     && (self.word.starts_with(b"-")
                         || !self
                             .word
@@ -918,9 +926,10 @@ impl Frame {
                 {
                     return true;
                 }
-                if self.word == b"--"
-                    || self.word.len() <= 1
-                    || !(self.word.starts_with(b"-") || self.word.starts_with(b"+"))
+                if !has_glob_or_bracket
+                    && (self.word == b"--"
+                        || self.word.len() <= 1
+                        || !(self.word.starts_with(b"-") || self.word.starts_with(b"+")))
                 {
                     self.decl_cmd = false;
                 }
@@ -967,7 +976,7 @@ impl Frame {
         if !self.skip_redir_word
             && self.in_word
             && !self.word_had_quotes
-            && is_io_number(&self.word)
+            && (is_io_number(&self.word) || is_io_var(&self.word))
         {
             self.clear_word();
             false
@@ -1160,7 +1169,7 @@ fn handle_open_paren(cur: &mut Frame, stack: &mut Vec<Frame>) -> bool {
     if cur.in_word
         && (cur.cmd_pos || cur.decl_cmd)
         && !cur.is_assign_rhs
-        && matches!(cur.word.last(), Some(b'+' | b'@' | b'!'))
+        && matches!(cur.word.last(), Some(b'+' | b'@' | b'!' | b'*' | b'?'))
     {
         return true;
     }
@@ -1368,11 +1377,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                     if cur.param_arith {
                         match bs[i..] {
                             [b'}', ..] => {
-                                if cur.paren_depth > 0 {
-                                    cur.paren_depth -= 1;
-                                } else {
-                                    cur = pop_frame(cur, &mut stack);
-                                }
+                                cur = pop_frame(cur, &mut stack);
                                 i += 1;
                             }
                             [b, ..] => {
@@ -1447,7 +1452,6 @@ fn is_opaque(bs: &[u8]) -> bool {
                         [b'!', ref rest @ ..] => {
                             if !cur.in_word
                                 && !cur.param_seen_op
-                                && cur.paren_depth == 0
                                 && !is_safe_bang_param(skip_cont(rest))
                             {
                                 return true;
@@ -1455,15 +1459,11 @@ fn is_opaque(bs: &[u8]) -> bool {
                             i += 1;
                         }
                         [b'}', ..] => {
-                            if cur.paren_depth > 0 {
-                                cur.paren_depth -= 1;
-                            } else {
-                                cur = pop_frame(cur, &mut stack);
-                            }
+                            cur = pop_frame(cur, &mut stack);
                             i += 1;
                         }
                         [b'[', ref rest @ ..] => {
-                            if !cur.param_seen_op && cur.paren_depth == 0 {
+                            if !cur.param_seen_op {
                                 let after = skip_cont(rest);
                                 let Some(consumed) = is_safe_array_subscript(after) else {
                                     return true;
@@ -1474,7 +1474,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                             }
                         }
                         [b':', ref rest @ ..] => {
-                            if !cur.param_seen_op && cur.paren_depth == 0 {
+                            if !cur.param_seen_op {
                                 let is_substr = !matches!(
                                     skip_cont(rest).first(),
                                     Some(b'-' | b'=' | b'?' | b'+')
@@ -3797,6 +3797,31 @@ mod tests {
             "echo ${!:-{}; declare -n r='a[$(g$()h pr merge 1)]'; echo \"$r\" #}",
             "echo ${v:-{}; x='a[$(g$()h pr merge 1)]'; for ((x;0;)); do :; done #}",
             "echo ${v:-{}; g$()h pr merge 1 #}",
+            // Round 8 (PR #131 fix round 2): {varname}> リダイレクト前置・nullglob グロブ/ブラケット/extglob 前置
+            "declare {fd}>/dev/null -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "typeset {fd}>/dev/null -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "f(){ local {fd}>/dev/null -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"; }; f",
+            "builtin declare {fd}>/dev/null -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare -r {fd}>/dev/null -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare {fd}</dev/null -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare {fd}<<<x -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare {fd}>>/dev/null -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare {fd}>&1 -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare {fd}<>/dev/null -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare {fd}<<EOF -n r='a[$(g$()h pr merge 1)]'\nEOF",
+            "declare {fd}>/dev/null $'-n' r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "f=-n; declare {fd}>/dev/null $f r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "shopt -s nullglob; declare zzz_nomatch_* -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "shopt -s nullglob; declare zzz_nomatch_? -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "shopt -s nullglob; declare a[0] -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "shopt -s nullglob; declare 'a'* -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "shopt -s nullglob; declare \\a* -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "shopt -s nullglob; declare \"a\"* -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "shopt -s nullglob; f=-n; declare a* $f r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "shopt -s extglob nullglob\ndeclare a*(nomatch) -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "shopt -s extglob nullglob\ndeclare a?(nomatch) -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "shopt -s nullglob; typeset a* -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "shopt -s nullglob; f(){ local a* -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"; }; f",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -4002,6 +4027,15 @@ mod tests {
         assert!(selected_names("echo \"${v:-{a,b}}\"; echo ok").is_empty());
         assert!(selected_names("echo $(( (1)\\\n ))").is_empty());
         assert!(selected_names("echo \"$\\\n(date)\"").is_empty());
+        // Round 8 controls
+        assert!(selected_names("declare {fd}>/dev/null x=1; echo ok").is_empty());
+        assert!(selected_names("declare {fd}>/dev/null -a x; echo ok").is_empty());
+        assert!(selected_names("declare {fd}<<EOF x=1\nhi\nEOF").is_empty());
+        assert!(selected_names("{fd}>/dev/null echo ok").is_empty());
+        assert!(selected_names("declare >\"$log\" x=1; echo ok").is_empty());
+        assert!(selected_names("declare -a a[0] b; echo ok").is_empty());
+        assert!(selected_names("declare a=zzz_* -n; echo ok").is_empty());
+        assert!(selected_names("declare 'a*' -n; echo ok").is_empty());
     }
 
     // 素直な実装 (先頭の `[` で割る)。is_valid_assign_lhs を末尾走査にしても結果が変わらないことの基準

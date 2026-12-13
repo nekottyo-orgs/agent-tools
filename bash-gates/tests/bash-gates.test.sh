@@ -417,7 +417,31 @@ for c in \
   'echo ${v:-{}; declare -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r" #}' \
   'echo ${!:-{}; declare -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r" #}' \
   'echo ${v:-{}; x='\''a[$(g$()h pr merge 1)]'\''; for ((x;0;)); do :; done #}' \
-  'echo ${v:-{}; g$()h pr merge 1 #}'
+  'echo ${v:-{}; g$()h pr merge 1 #}' \
+  'declare {fd}>/dev/null -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'typeset {fd}>/dev/null -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'f(){ local {fd}>/dev/null -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"; }; f' \
+  'builtin declare {fd}>/dev/null -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare -r {fd}>/dev/null -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare {fd}</dev/null -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare {fd}<<<x -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare {fd}>>/dev/null -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare {fd}>&1 -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare {fd}<>/dev/null -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  $'declare {fd}<<EOF -n r=\'a[$(g$()h pr merge 1)]\'\nEOF' \
+  'declare {fd}>/dev/null $'\''-n'\'' r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'f=-n; declare {fd}>/dev/null $f r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'shopt -s nullglob; declare zzz_nomatch_* -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'shopt -s nullglob; declare zzz_nomatch_? -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'shopt -s nullglob; declare a[0] -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'shopt -s nullglob; declare '\''a'\''* -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'shopt -s nullglob; declare \a* -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'shopt -s nullglob; declare "a"* -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'shopt -s nullglob; f=-n; declare a* $f r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  $'shopt -s extglob nullglob\ndeclare a*(nomatch) -n r=\'a[$(g$()h pr merge 1)]\'; echo "$r"' \
+  $'shopt -s extglob nullglob\ndeclare a?(nomatch) -n r=\'a[$(g$()h pr merge 1)]\'; echo "$r"' \
+  'shopt -s nullglob; typeset a* -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'shopt -s nullglob; f(){ local a* -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"; }; f'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -522,7 +546,15 @@ for c in \
   'echo "${v:-{}}"; echo ok' \
   'echo "${v:-{a,b}}"; echo ok' \
   $'echo $(( (1)\\\n ))' \
-  $'echo "$\\\n(date)"'
+  $'echo "$\\\n(date)"' \
+  'declare {fd}>/dev/null x=1; echo ok' \
+  'declare {fd}>/dev/null -a x; echo ok' \
+  $'declare {fd}<<EOF x=1\nhi\nEOF' \
+  '{fd}>/dev/null echo ok' \
+  'declare >"$log" x=1; echo ok' \
+  'declare -a a[0] b; echo ok' \
+  'declare a=zzz_* -n; echo ok' \
+  'declare '\''a*'\'' -n; echo ok'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"
