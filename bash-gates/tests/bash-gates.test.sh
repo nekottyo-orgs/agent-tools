@@ -357,7 +357,27 @@ for c in \
   'xargs -I A=B env A=B echo' \
   'env -u ? '\''g$(:)h pr merge 1'\''' \
   'echo $(for ((x;0;0)); do :; done)' \
-  'case x in x) for ((x;0;0)); do :; done;; esac'
+  'case x in x) for ((x;0;0)); do :; done;; esac' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${!x}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${!x:-default}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; echo "${!x-foo:bar}"' \
+  'echo "${!v:-default}"' \
+  'echo "${!v-foo:bar}"' \
+  'echo "${!a[0]}"' \
+  'echo "${!a[@]+alt}"' \
+  'echo "${!*}"' \
+  'echo "${v:-${!x}}"' \
+  'v=x; x='\''a[$(g$()h pr merge 1)]'\''; echo "${!v}"' \
+  'v=w; w=x; x='\''a[$(g$()h pr merge 1)]'\''; echo "${!v}"' \
+  'x='\''a[$(g$()h pr merge 1)]'\''; for ((x;0;)); do :; done' \
+  'declare -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare -n r; r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare -n r=t; r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare -rn r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'declare "-n" r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'builtin declare -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'typeset -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'f(){ local -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"; }; f'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -406,9 +426,14 @@ for c in \
   'echo "${!#:0:1}"' \
   'echo "${!?:0:1}"' \
   'echo "${!:-default}"' \
-  'echo "${!v:-default}"' \
-  'echo "${!v-foo:bar}"' \
   'echo "${!a[@]}"' \
+  'echo "${!a[*]}"' \
+  'echo "${v:-!}"' \
+  'declare -p n; echo ok' \
+  'declare -a n; echo ok' \
+  'declare -x FOO=-n; echo ok' \
+  'declare -a foo=(-n); echo ok' \
+  'echo declare -n' \
   'env -u 00000000000000000002>/dev/null foo echo ok' \
   'env -u 2147483647>/dev/null foo echo ok' \
   'env -u 2147483648>/dev/null echo ok' \

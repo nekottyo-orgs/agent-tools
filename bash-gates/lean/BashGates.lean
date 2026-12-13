@@ -263,6 +263,7 @@ structure Frame where
   wrapperEndFlags : Bool
   usedXargs : Bool
   inFind : Bool
+  declCmd : Bool
   paramSeenOp : Bool
   paramArith : Bool
   skipRedirWord : Bool
@@ -286,7 +287,7 @@ private def Frame.fresh (d : Delim) : Frame :=
     | _ => false
   { delim := d, quote := .none, parenDepth := 0, cmdPos := isCmd,
     wrapper := .none, wrapperEndFlags := false, usedXargs := false, inFind := false,
-    paramSeenOp := false, paramArith := false, skipRedirWord := false, skipWrapperArg := false,
+    declCmd := false, paramSeenOp := false, paramArith := false, skipRedirWord := false, skipWrapperArg := false,
     repl := [], replNext := false,
     expectFuncName := false, inWord := false, word := [], wordHadQuotes := false, isAssignRhs := false,
     wordHasGlob := false, wordHasBracket := false, wordHasBrace := false, pendingHeredocs := [] }
@@ -303,11 +304,11 @@ private def Frame.resetCmd (f : Frame) : Frame :=
     | _ => false
   { c with
     cmdPos := isCmd, wrapper := .none, wrapperEndFlags := false,
-    usedXargs := false, inFind := false, skipRedirWord := false, skipWrapperArg := false,
+    usedXargs := false, inFind := false, declCmd := false, skipRedirWord := false, skipWrapperArg := false,
     repl := [], replNext := false, expectFuncName := false }
 
 private def Frame.keepWord (f : Frame) : Bool :=
-  f.cmdPos || f.inFind || f.delim == .cond ||
+  f.cmdPos || f.inFind || f.declCmd || f.delim == .cond ||
   f.delim == .caseIn || f.delim == .casePattern || f.delim == .caseBody
 
 private def Frame.addWordByte (f : Frame) (b : UInt8) (quoted : Bool) : Frame :=
@@ -435,7 +436,11 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
                            usedXargs := f.usedXargs || wk == .xargs }, stack)
         else
           (false, { c with cmdPos := false, wrapper := .none, wrapperEndFlags := false,
+                           declCmd := base == asciiBytes "declare" ||
+                             base == asciiBytes "typeset" || base == asciiBytes "local",
                            inFind := f.inFind || base == findCmdBytes }, stack)
+  else if f.declCmd && startsWithB f.word (asciiBytes "-") && (f.word.drop 1).contains 110 then
+    (true, f, stack)
   else if f.inFind then
     let isTildeStack :=
       (startsWithB f.word (asciiBytes "~+") || startsWithB f.word (asciiBytes "~-")) &&
@@ -576,6 +581,18 @@ private def isSafeArraySubscript : Bytes → Option Nat
   | d :: rest => if isDigitB d then skipDigitsBracket 1 rest else none
   | [] => none
 
+private def isSafeBangParam : Bytes → Bool
+  | 125 :: _ | 58 :: _ | 45 :: _ | 61 :: _ | 43 :: _ => true
+  | 35 :: 58 :: _ | 35 :: 125 :: _ | 63 :: 58 :: _ | 63 :: 125 :: _ => true
+  | first :: tail =>
+    if isIdentStartB first then
+      match tail.dropWhile isIdentCharB with
+      | 91 :: 64 :: 93 :: 125 :: _ => true
+      | 91 :: 42 :: 93 :: 125 :: _ => true
+      | _ => false
+    else false
+  | [] => false
+
 private abbrev StepRes := Sum Bool (Frame × List Frame × Bytes)
 
 private def stepComment (cur : Frame) (stack : List Frame) : Bytes → StepRes
@@ -682,6 +699,9 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
   | 36 :: 40 :: 40 :: rest => .inr (Frame.fresh .arith, cur :: stack, rest)
   | 36 :: 40 :: rest => .inr (Frame.fresh .cmdSub, cur :: stack, rest)
   | 36 :: 123 :: rest => .inr (Frame.fresh (.paramSub inDouble), cur :: stack, rest)
+  | 33 :: rest =>
+    if !cur.inWord && !cur.paramSeenOp && cur.parenDepth == 0 && !isSafeBangParam rest then .inl true
+    else .inr (cur, stack, rest)
   | 96 :: _ => .inl true
   | 64 :: 80 :: _ => .inl true
   | 123 :: rest => .inr ({ cur with parenDepth := cur.parenDepth + 1 }, stack, rest)

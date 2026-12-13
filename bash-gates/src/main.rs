@@ -578,6 +578,8 @@ struct Frame {
     wrapper_end_flags: bool,
     used_xargs: bool,
     in_find: bool,
+    // declare/typeset/local の引数を読んでいる間だけ true。-n (nameref) を見たら opaque にする
+    decl_cmd: bool,
     param_seen_op: bool,
     param_arith: bool,
     skip_redir_word: bool,
@@ -609,6 +611,7 @@ impl Frame {
             wrapper_end_flags: false,
             used_xargs: false,
             in_find: false,
+            decl_cmd: false,
             param_seen_op: false,
             param_arith: false,
             skip_redir_word: false,
@@ -644,6 +647,7 @@ impl Frame {
         self.wrapper_end_flags = false;
         self.used_xargs = false;
         self.in_find = false;
+        self.decl_cmd = false;
         self.skip_redir_word = false;
         self.skip_wrapper_arg = false;
         self.repl.clear();
@@ -654,6 +658,7 @@ impl Frame {
     fn keep_word(&self) -> bool {
         self.cmd_pos
             || self.in_find
+            || self.decl_cmd
             || matches!(
                 self.delim,
                 Delim::Cond | Delim::CaseIn | Delim::CasePattern | Delim::CaseBody
@@ -879,12 +884,19 @@ impl Frame {
                 return false;
             }
             let is_find = base == b"find";
+            let is_decl = matches!(base, b"declare" | b"typeset" | b"local");
             self.clear_word();
             self.cmd_pos = false;
+            self.decl_cmd = is_decl;
             self.wrapper = WrapperKind::None;
             self.wrapper_end_flags = false;
             self.in_find |= is_find;
             return false;
+        }
+        // declare/typeset/local の -n は nameref を作る。参照先の値は算術評価され
+        // コマンド置換が実行されうるため、宣言時点で opaque に倒す。
+        if self.decl_cmd && self.word.starts_with(b"-") && self.word[1..].contains(&b'n') {
+            return true;
         }
         if self.in_find {
             let is_tilde_stack = (self.word.starts_with(b"~+") || self.word.starts_with(b"~-"))
@@ -1084,6 +1096,25 @@ fn is_safe_array_subscript(bs: &[u8]) -> Option<usize> {
             (rest[digits] == b']').then_some(1 + digits + 1)
         }
         _ => None,
+    }
+}
+
+/// `${!...}` の `!` 直後に続くバイト列が間接展開ではなく安全な特殊展開
+/// (`$!`・`${!#}`・`${!?}`・配列添字一覧 `${!arr[@]}` / `${!arr[*]}`) かどうかを判定する。
+fn is_safe_bang_param(rest: &[u8]) -> bool {
+    match rest {
+        // ${!}, ${!:0:1}, ${!:-default}, ${!-default}, ${!=val}, ${!+alt} ($! の展開)
+        [b'}' | b':' | b'-' | b'=' | b'+', ..] => true,
+        // ${!#}, ${!#:0:1}, ${!?}, ${!?:0:1} ($# / $? が指す位置引数の文字列展開で配列添字評価は起きない)
+        [b'#' | b'?', b':' | b'}', ..] => true,
+        // ${!arr[@]} / ${!arr[*]} (配列のキー列挙。修飾子を伴う ${!arr[@]+x} 等は間接展開になるため `}` 直後のみ許可)
+        [first, tail @ ..] if is_ident_start_b(*first) => {
+            let Some(idx) = tail.iter().position(|&b| !is_ident_char_b(b)) else {
+                return false;
+            };
+            matches!(&tail[idx..], [b'[', b'@' | b'*', b']', b'}', ..])
+        }
+        _ => false,
     }
 }
 
@@ -1343,6 +1374,18 @@ fn is_opaque(bs: &[u8]) -> bool {
                             i += 2;
                         }
                         [b'`', ..] | [b'@', b'P', ..] => return true,
+                        // ${!name} 等は name の値をパラメータ名として再評価し、a[$(...)] の添字で
+                        // コマンド置換が実行されうる。演算子右辺 (${v:-!}) や安全な特殊形式は通す。
+                        [b'!', ref rest @ ..] => {
+                            if !cur.in_word
+                                && !cur.param_seen_op
+                                && cur.paren_depth == 0
+                                && !is_safe_bang_param(rest)
+                            {
+                                return true;
+                            }
+                            i += 1;
+                        }
                         [b'{', ..] => {
                             cur.paren_depth += 1;
                             i += 1;
@@ -3572,6 +3615,27 @@ mod tests {
             "env -u ? 'g$(:)h pr merge 1'",
             "echo $(for ((x;0;0)); do :; done)",
             "case x in x) for ((x;0;0)); do :; done;; esac",
+            // Round 6: 間接展開・C 形式 for・nameref の間接評価
+            "x='a[$(g$()h pr merge 1)]'; echo \"${!x}\"",
+            "x='a[$(g$()h pr merge 1)]'; echo \"${!x:-default}\"",
+            "x='a[$(g$()h pr merge 1)]'; echo \"${!x-foo:bar}\"",
+            "echo \"${!v:-default}\"",
+            "echo \"${!v-foo:bar}\"",
+            "echo \"${!a[0]}\"",
+            "echo \"${!a[@]+alt}\"",
+            "echo \"${!*}\"",
+            "echo \"${v:-${!x}}\"",
+            "v=x; x='a[$(g$()h pr merge 1)]'; echo \"${!v}\"",
+            "v=w; w=x; x='a[$(g$()h pr merge 1)]'; echo \"${!v}\"",
+            "x='a[$(g$()h pr merge 1)]'; for ((x;0;)); do :; done",
+            "declare -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare -n r; r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare -n r=t; r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare -rn r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "declare \"-n\" r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "builtin declare -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "typeset -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
+            "f(){ local -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"; }; f",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -3730,13 +3794,21 @@ mod tests {
         assert!(selected_names("find \"${DIR:-.}\" -type f").is_empty());
         assert!(selected_names("find . >$'out' -type f").is_empty());
         // Round 5 controls (R3-M1 / R3-M2 / R3-M3 / R3-S1 / R3-N1)
+        // `${!v:-default}` と `${!v-foo:bar}` は実際に間接展開として v の中身を評価するため Round 6 で bypass_cases へ移動した。
+        // `$!` の部分展開・`${!#}`/`${!?}`・配列キー列挙 `${!a[@]}` は引き続き透明のまま保つ
         assert!(selected_names("echo \"${!:0:1}\"").is_empty());
         assert!(selected_names("echo \"${!#:0:1}\"").is_empty());
         assert!(selected_names("echo \"${!?:0:1}\"").is_empty());
         assert!(selected_names("echo \"${!:-default}\"").is_empty());
-        assert!(selected_names("echo \"${!v:-default}\"").is_empty());
-        assert!(selected_names("echo \"${!v-foo:bar}\"").is_empty());
         assert!(selected_names("echo \"${!a[@]}\"").is_empty());
+        // Round 6 controls
+        assert!(selected_names("echo \"${!a[*]}\"").is_empty());
+        assert!(selected_names("echo \"${v:-!}\"").is_empty());
+        assert!(selected_names("declare -p n; echo ok").is_empty());
+        assert!(selected_names("declare -a n; echo ok").is_empty());
+        assert!(selected_names("declare -x FOO=-n; echo ok").is_empty());
+        assert!(selected_names("declare -a foo=(-n); echo ok").is_empty());
+        assert!(selected_names("echo declare -n").is_empty());
         assert!(selected_names("env -u 00000000000000000002>/dev/null foo echo ok").is_empty());
         assert!(selected_names("env -u 2147483647>/dev/null foo echo ok").is_empty());
         assert!(selected_names("env -u 2147483648>/dev/null echo ok").is_empty());
