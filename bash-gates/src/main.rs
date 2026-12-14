@@ -693,6 +693,8 @@ enum ArgMode {
     Test,
     TestVar,
     TestMaybeOp,
+    WaitOpt,
+    WaitVar,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1176,6 +1178,7 @@ impl Frame {
                 b"read" => ArgMode::ReadOpt,
                 b"unset" => ArgMode::UnsetOpt,
                 b"test" | b"[" => ArgMode::Test,
+                b"wait" => ArgMode::WaitOpt,
                 _ => ArgMode::None,
             };
             self.clear_word();
@@ -1356,10 +1359,50 @@ impl Frame {
                 self.arg_mode = ArgMode::Test;
             }
             ArgMode::TestMaybeOp => {
-                if !is_test_binop(&self.word) && self.var_arg_is_opaque() {
+                if self.word == b"-v" {
+                    self.arg_mode = ArgMode::TestVar;
+                } else {
+                    if !is_test_binop(&self.word) && self.var_arg_is_opaque() {
+                        return true;
+                    }
+                    self.arg_mode = ArgMode::Test;
+                }
+            }
+            ArgMode::WaitOpt => {
+                if self.word == b"--" {
+                    self.arg_mode = ArgMode::None;
+                } else if self.word == b"-p" {
+                    self.arg_mode = ArgMode::WaitVar;
+                } else if self.word.starts_with(b"-") && self.word.len() > 1 {
+                    if self.word_had_expansion || self.word_has_glob || self.brace_may_expand() {
+                        return true;
+                    }
+                    let flags = &self.word[1..];
+                    if flags.iter().all(|&b| matches!(b, b'n' | b'f')) {
+                        // -n / -f だけの連結は変数名を取らない
+                    } else if flags.len() > 1
+                        && flags[..flags.len() - 1]
+                            .iter()
+                            .all(|&b| matches!(b, b'n' | b'f'))
+                        && flags[flags.len() - 1] == b'p'
+                    {
+                        // -np のように末尾の p が次の語を変数名として取る
+                        self.arg_mode = ArgMode::WaitVar;
+                    } else if let Some(name) = self.word.strip_prefix(b"-p") {
+                        // 連結形 -p<name>: 名前側に添字があれば算術評価される
+                        if name.contains(&b'[') {
+                            return true;
+                        }
+                    } else {
+                        return true;
+                    }
+                }
+            }
+            ArgMode::WaitVar => {
+                if self.var_arg_is_opaque() {
                     return true;
                 }
-                self.arg_mode = ArgMode::Test;
+                self.arg_mode = ArgMode::WaitOpt;
             }
         }
         if self.in_find {
@@ -4443,6 +4486,12 @@ mod tests {
             "op=-v; test $op 'a[x]'",
             "[ -v 'a[$(g$()h pr merge 1)]' ]",
             "[ -v a[x] ]",
+            // fix round: TestMaybeOp が -v を消費する形と wait -p の変数名
+            "test $op -v 'a[$(g$()h pr merge 1)]'",
+            "[ $op -v 'a[$(g$()h pr merge 1)]' ]",
+            "wait -p 'v[$(g$()h pr merge 1)]'",
+            "wait -p'v[$(g$()h pr merge 1)]'",
+            "wait -np 'v[$(g$()h pr merge 1)]'",
             // #1358: xargs の置換文字列が find の式位置・2番目以降のパス語・未知主キー直後に来る形
             "xargs -I X find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;",
             "xargs -I {} find . {} -name x",
@@ -4716,6 +4765,13 @@ mod tests {
         assert!(selected_names("[ \"$a\" = \"$b\" ]").is_empty());
         assert!(selected_names("[ \"$a\" = -v ]").is_empty());
         assert!(selected_names("[ -d ~/foo ]").is_empty());
+        assert!(selected_names("test $op -v var").is_empty());
+        assert!(selected_names("[ $op -v var ]").is_empty());
+        assert!(selected_names("wait -p var").is_empty());
+        assert!(selected_names("wait -p var $!").is_empty());
+        assert!(selected_names("wait -n").is_empty());
+        assert!(selected_names("wait $!").is_empty());
+        assert!(selected_names("wait -n $!").is_empty());
         // #1358 controls: find 最初のパス語と既知の値を取る主キーの値位置は透明のまま
         assert!(selected_names("xargs -I {} find {}/sub -name x").is_empty());
         assert!(selected_names("xargs -J X find X -name x").is_empty());

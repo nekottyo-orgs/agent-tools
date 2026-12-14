@@ -311,7 +311,7 @@ deriving Repr, DecidableEq
 
 inductive ArgMode where
   | none | printfOpt | printfVar | readOpt | readSkipArg | readVars
-  | unsetOpt | unsetVars | test | testVar | testMaybeOp
+  | unsetOpt | unsetVars | test | testVar | testMaybeOp | waitOpt | waitVar
 deriving Repr, DecidableEq
 
 inductive ArrSub where
@@ -591,6 +591,7 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
             else if base == asciiBytes "read" then .readOpt
             else if base == asciiBytes "unset" then .unsetOpt
             else if base == asciiBytes "test" || base == asciiBytes "[" then .test
+            else if base == asciiBytes "wait" then .waitOpt
             else .none
           (false, { c with cmdPos := false, wrapper := .none, wrapperEndFlags := false,
                            declCmd := isDecl, declArgs := isDecl, declInt := false,
@@ -697,8 +698,29 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
               if f1.varArgIsOpaque then (true, f1)
               else (false, { f1 with argMode := .test })
             | .testMaybeOp =>
-              if !isTestBinop f1.word && f1.varArgIsOpaque then (true, f1)
+              if f1.word == asciiBytes "-v" then (false, { f1 with argMode := .testVar })
+              else if !isTestBinop f1.word && f1.varArgIsOpaque then (true, f1)
               else (false, { f1 with argMode := .test })
+            | .waitOpt =>
+              if f1.word == asciiBytes "--" then (false, { f1 with argMode := .none })
+              else if f1.word == asciiBytes "-p" then (false, { f1 with argMode := .waitVar })
+              else if startsWithB f1.word (asciiBytes "-") && f1.word.length > 1 then
+                if f1.wordHadExpansion || f1.wordHasGlob || f1.braceMayExpand then (true, f1)
+                else
+                  let flags := f1.word.drop 1
+                  if flags.all (fun b => b == 110 || b == 102) then (false, f1)
+                  else if flags.length > 1 &&
+                      (flags.take (flags.length - 1)).all (fun b => b == 110 || b == 102) &&
+                      flags.getLast? == some 112 then
+                    (false, { f1 with argMode := .waitVar })
+                  else if startsWithB f1.word (asciiBytes "-p") then
+                    if (f1.word.drop 2).contains 91 then (true, f1)
+                    else (false, f1)
+                  else (true, f1)
+              else (false, f1)
+            | .waitVar =>
+              if f1.varArgIsOpaque then (true, f1)
+              else (false, { f1 with argMode := .waitOpt })
           if opArg then
             (true, f, stack)
           else if f2.inFind then

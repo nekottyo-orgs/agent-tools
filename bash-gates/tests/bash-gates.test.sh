@@ -520,6 +520,11 @@ for c in \
   'op=-v; test $op '\''a[x]'\''' \
   '[ -v '\''a[$(g$()h pr merge 1)]'\'' ]' \
   '[ -v a[x] ]' \
+  'test $op -v '\''a[$(g$()h pr merge 1)]'\''' \
+  '[ $op -v '\''a[$(g$()h pr merge 1)]'\'' ]' \
+  'wait -p '\''v[$(g$()h pr merge 1)]'\''' \
+  'wait -p'\''v[$(g$()h pr merge 1)]'\''' \
+  'wait -np '\''v[$(g$()h pr merge 1)]'\''' \
   'xargs -I X find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
   'xargs -I {} find . {} -name x' \
   'xargs -I {} find {} {} -name x' \
@@ -704,6 +709,13 @@ for c in \
   '[ "$a" = "$b" ]' \
   '[ "$a" = -v ]' \
   '[ -d ~/foo ]' \
+  'test $op -v var' \
+  '[ $op -v var ]' \
+  'wait -p var' \
+  'wait -p var $!' \
+  'wait -n' \
+  'wait $!' \
+  'wait -n $!' \
   'xargs -I {} find {}/sub -name x' \
   'xargs -J X find X -name x' \
   'xargs --replace find {} -name x' \
