@@ -442,6 +442,95 @@ for c in \
   $'shopt -s extglob nullglob\ndeclare a?(nomatch) -n r=\'a[$(g$()h pr merge 1)]\'; echo "$r"' \
   'shopt -s nullglob; typeset a* -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
   'shopt -s nullglob; f(){ local a* -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"; }; f' \
+  'echo "${v%'\''}" #'\''}" ; x='\''a[$(g$()h pr merge 1)]'\''; echo "${!x}"' \
+  'echo "${v%'\''}" #'\''}" ; x='\''a[$(g$()h pr merge 1)]'\''; for ((x;0;)); do :; done' \
+  'echo "${v%'\''}" #'\''}" ; declare -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
+  'echo "${v%'\''}" #'\''}" ; g$()h pr merge 1' \
+  'echo "${v##'\''}" #'\''}" ; g$()h pr merge 1' \
+  'echo "${v/'\''}" #'\''}" ; g$()h pr merge 1' \
+  'echo "${v%'\''a"b'\''}" ; g$()h pr merge 1' \
+  'echo "${v%'\'''\''}" ; g$()h pr merge 1' \
+  'echo "${v%'\''unclosed}"' \
+  'echo "${v:-'\''$(g$()h pr merge 1)'\''}"' \
+  'echo "${v:-$'\''$(g$()h pr merge 1)'\''}"' \
+  'echo "${v:-'\''foo'\''}"' \
+  'declare -i x; x='\''a[$(g$()h pr merge 1)]'\''' \
+  'local -i x; x='\''a[$(g$()h pr merge 1)]'\''' \
+  'f(){ local -i x; x='\''a[$(g$()h pr merge 1)]'\''; }; f' \
+  'typeset -i x; x='\''a[$(g$()h pr merge 1)]'\''' \
+  'declare -i x=y' \
+  'local -i x=y' \
+  'f(){ local -i x=y; }; f' \
+  'typeset -i x=y' \
+  'declare -ri x=y' \
+  'declare -i x='\''a[$(g$()h pr merge 1)]'\''' \
+  'declare -i x="$y"' \
+  'declare -i x=1${y}' \
+  'declare -i x=0 y=z' \
+  'declare -i x=0 y' \
+  'declare -i a=(y)' \
+  'declare '\''a[$(g$()h pr merge 1)]'\''=1' \
+  'declare "a[$(g$()h pr merge 1)]"=1' \
+  'declare a[x]=1' \
+  'declare -- '\''a[$(g$()h pr merge 1)]'\''=1' \
+  'declare x=1 '\''a[$(g$()h pr merge 1)]'\''=1' \
+  'local '\''a[$(g$()h pr merge 1)]'\''=1' \
+  'typeset '\''a[$(g$()h pr merge 1)]'\''=1' \
+  'printf -v '\''a[$(g$()h pr merge 1)]'\'' 1' \
+  'printf -v a[x] 1' \
+  'printf -v '\''a[0]'\'' 1' \
+  'printf -v "$v" '\''%s'\'' x' \
+  'printf -v'\''a[$(g$()h pr merge 1)]'\'' 1' \
+  'builtin printf -v '\''a[$(g$()h pr merge 1)]'\'' 1' \
+  'printf '\''%s'\'' x; printf -v '\''a[$(g$()h pr merge 1)]'\'' 1' \
+  'read '\''a[$(g$()h pr merge 1)]'\'' <<< 1' \
+  'read -r '\''a[$(g$()h pr merge 1)]'\'' <<< 1' \
+  'read -r -p '\''p:'\'' '\''a[$(g$()h pr merge 1)]'\'' <<< 1' \
+  'read -rn1 x '\''a[$(g$()h pr merge 1)]'\'' <<< '\''1 2'\''' \
+  'read -r "$v" <<< 1' \
+  'read -r -- '\''a[$(g$()h pr merge 1)]'\'' <<< 1' \
+  'unset '\''a[x]'\''' \
+  'unset -v '\''a[x]'\''' \
+  'unset -- '\''a[x]'\''' \
+  'unset v '\''a[x]'\''' \
+  'unset "$v"' \
+  'unset *' \
+  'a=([x]=1)' \
+  'a+=([x]=1)' \
+  'declare -a a=([x]=1)' \
+  'a=([0]=1 [x]=2)' \
+  'a=(['\''x'\'']=1)' \
+  'a=(['\''0'\'']=1)' \
+  'a=([$x]=1)' \
+  'a=([$(echo 0)]=1)' \
+  'a=([ x ]=1)' \
+  'a=([0|x]=1)' \
+  'a=([a[0]]=1)' \
+  'a=([(0+x)]=1)' \
+  'a=([x]+=1)' \
+  '[[ -v a[x] ]]' \
+  '[[ -v '\''a[$(g$()h pr merge 1)]'\'' ]]' \
+  '[[ -n "$a" && -v a[x] ]]' \
+  '[[ ! -v a[x] ]]' \
+  '[[ -v "$x" ]]' \
+  'test -v '\''a[$(g$()h pr merge 1)]'\''' \
+  'test "-v" '\''a[$(g$()h pr merge 1)]'\''' \
+  'test -n a -a -v '\''a[x]'\''' \
+  'test -v "$x"' \
+  'op=-v; test $op '\''a[x]'\''' \
+  '[ -v '\''a[$(g$()h pr merge 1)]'\'' ]' \
+  '[ -v a[x] ]' \
+  'test $op -v '\''a[$(g$()h pr merge 1)]'\''' \
+  '[ $op -v '\''a[$(g$()h pr merge 1)]'\'' ]' \
+  'wait -p '\''v[$(g$()h pr merge 1)]'\''' \
+  'wait -p'\''v[$(g$()h pr merge 1)]'\''' \
+  'wait -np '\''v[$(g$()h pr merge 1)]'\''' \
+  'wait $f '\''v[$(g$()h pr merge 1)]'\''' \
+  'wait -n $f '\''v[$(g$()h pr merge 1)]'\''' \
+  'wait "$f" '\''v[$(g$()h pr merge 1)]'\''' \
+  'wait $f -np '\''v[$(g$()h pr merge 1)]'\''' \
+  'wait $f -fp '\''v[$(g$()h pr merge 1)]'\''' \
+  'wait $f -x '\''v[$(g$()h pr merge 1)]'\''' \
   'xargs -I X find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
   'xargs -I {} find . {} -name x' \
   'xargs -I {} find {} {} -name x' \
@@ -583,6 +672,60 @@ for c in \
   'declare -a a[0] b; echo ok' \
   'declare a=zzz_* -n; echo ok' \
   'declare '\''a*'\'' -n; echo ok' \
+  'echo "${v%'\''}" #'\''}"' \
+  'echo "${v%'\''}'\''}"' \
+  'echo "${v#'\''a'\''}"' \
+  'echo "${v/'\''a'\''/'\''b'\''}"' \
+  'echo "${v%'\''a"b'\''}"' \
+  'echo "${v%'\'''\''}"' \
+  'echo "${v%$'\''\x27'\''}"' \
+  'echo "${v:-"'\''"}"' \
+  'declare -i x=0; echo ok' \
+  'declare -i x=-1; echo ok' \
+  'f(){ local -i i=0; echo "$i"; }; f' \
+  'typeset -i count=42; echo ok' \
+  'declare -i a[0]=1; echo ok' \
+  'declare +i x=y; echo ok' \
+  'declare x='\''a[0]'\''; echo ok' \
+  'printf -v var '\''%s'\'' x' \
+  'printf -vvar '\''%s'\'' x' \
+  'printf -v var '\''%s'\'' '\''a[0]'\''' \
+  'printf '\''%s'\'' -v '\''a[0]'\''' \
+  'printf -- -v '\''a[0]'\''' \
+  'read x' \
+  'read -r x y' \
+  'read -r -p "[prompt]" x' \
+  'read -rp "[prompt]" x' \
+  'read -r -a arr <<< "1 2"' \
+  'read -p "$prompt" x' \
+  'unset v w' \
+  'unset -v v w' \
+  'unset -f fn' \
+  'a=(1 2 3)' \
+  'a=([0]=1 [1]=2)' \
+  'a=("[x]=1")' \
+  'a=('\''[x]=1'\'')' \
+  'a=([a-z]*)' \
+  'a=([0]+=1)' \
+  '[[ -v var ]]' \
+  '[[ "$a" == -v && "$b" == "foo[0]" ]]' \
+  '[[ "$a" == -v ]]' \
+  'test -v var' \
+  '[ -v var ]' \
+  '[ "$a" = "$b" ]' \
+  '[ "$a" = -v ]' \
+  '[ -d ~/foo ]' \
+  'test $op -v var' \
+  '[ $op -v var ]' \
+  'wait -p var' \
+  'wait -p var $!' \
+  'wait -n' \
+  'wait $!' \
+  'wait -n $!' \
+  'wait $pid' \
+  'wait $f var' \
+  'wait $f -np var' \
+  'wait $f -- -p '\''v[$(g$()h pr merge 1)]'\''' \
   'xargs -I {} find {}/sub -name x' \
   'xargs -J X find X -name x' \
   'xargs --replace find {} -name x' \
@@ -614,6 +757,8 @@ reset; run 'function f { git status; }; f' >/dev/null
 assert_eq "a b c" "$(ran)" "4c. function 定義内 git status は git のみ起動"
 reset; run 'time function f { git status; }; f' >/dev/null
 assert_eq "a b c" "$(ran)" "4c. time function 定義内 git status は git のみ起動"
+reset; run 'echo "${v%'\''}" #'\''}" ; git status' >/dev/null
+assert_eq "a b c" "$(ran)" "4c. ダブルクォート内 ParamSub のパターン引用後の git status は git のみ起動"
 
 # 5. manifest が読めなければ deny、exit 0
 reset
