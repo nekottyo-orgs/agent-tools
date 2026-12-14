@@ -241,6 +241,25 @@ private def isFindExecFlag (w : Bytes) : Bool :=
   w == asciiBytes "-exec" || w == asciiBytes "-execdir" ||
   w == asciiBytes "-ok" || w == asciiBytes "-okdir"
 
+private def isNewerXyChar (b : UInt8) : Bool :=
+  b == 97 || b == 66 || b == 99 || b == 109 || b == 116
+
+private def findValueArg1s : List Bytes :=
+  ["-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename",
+   "-regex", "-iregex", "-lname", "-ilname", "-user", "-group", "-uid", "-gid",
+   "-type", "-xtype", "-perm", "-size", "-inum", "-links", "-used",
+   "-atime", "-amin", "-ctime", "-cmin", "-mtime", "-mmin", "-Btime", "-Bmin",
+   "-newer", "-anewer", "-cnewer", "-mnewer", "-Bnewer",
+   "-samefile", "-fstype", "-printf", "-fprint", "-fprint0", "-fls",
+   "-context", "-maxdepth", "-mindepth", "-regextype", "-files0-from", "-D"].map asciiBytes
+
+private def findValueArgs (w : Bytes) : Nat :=
+  if w == asciiBytes "-fprintf" then 2
+  else if findValueArg1s.contains w ||
+      (w.length == 8 && startsWithB w (asciiBytes "-newer") &&
+       isNewerXyChar (w.getD 6 0) && isNewerXyChar (w.getD 7 0)) then 1
+  else 0
+
 private def isCondArithOp (w : Bytes) : Bool :=
   w == asciiBytes "-eq" || w == asciiBytes "-ne" || w == asciiBytes "-lt" ||
   w == asciiBytes "-le" || w == asciiBytes "-gt" || w == asciiBytes "-ge"
@@ -309,6 +328,8 @@ structure Frame where
   wrapperEndFlags : Bool
   usedXargs : Bool
   inFind : Bool
+  findInExpr : Bool
+  findSkipArgs : Nat
   declCmd : Bool
   declArgs : Bool
   declInt : Bool
@@ -339,6 +360,7 @@ private def Frame.fresh (d : Delim) : Frame :=
     | _ => false
   { delim := d, quote := .none, parenDepth := 0, cmdPos := isCmd,
     wrapper := .none, wrapperEndFlags := false, usedXargs := false, inFind := false,
+    findInExpr := false, findSkipArgs := 0,
     declCmd := false, declArgs := false, declInt := false, argMode := .none, arrSub := .none,
     paramSeenOp := false, paramArith := false, paramPattern := false,
     skipRedirWord := false, skipWrapperArg := false,
@@ -359,7 +381,8 @@ private def Frame.resetCmd (f : Frame) : Frame :=
     | _ => false
   { c with
     cmdPos := isCmd, wrapper := .none, wrapperEndFlags := false,
-    usedXargs := false, inFind := false, declCmd := false, declArgs := false, declInt := false,
+    usedXargs := false, inFind := false, findInExpr := false, findSkipArgs := 0,
+    declCmd := false, declArgs := false, declInt := false,
     argMode := .none, skipRedirWord := false, skipWrapperArg := false,
     repl := [], replNext := false, expectFuncName := false }
 
@@ -689,7 +712,7 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
               containsB f2.word (asciiBytes "{~") || containsB f2.word (asciiBytes ",~") ||
               containsB f2.word (asciiBytes "}~") || containsB f2.word (asciiBytes "~{")
             if isFindExecFlag f2.word then
-              (false, { f2.clearWord with cmdPos := true }, stack)
+              (false, { f2.clearWord with cmdPos := true, findInExpr := true, findSkipArgs := 0 }, stack)
             else if !f2.wordHadQuotes &&
                 (f2.word == asciiBytes "~" || f2.word == asciiBytes "~-" || f2.word == asciiBytes "~+" || isTildeStack) then
               (true, f2, stack)
@@ -697,8 +720,16 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
                 (startsWithB f2.word (asciiBytes "-") || containsB f2.word (asciiBytes "{-") ||
                  containsB f2.word (asciiBytes ",-") || hasEmptyBraceHyphen || hasBraceTilde) then
               (true, f2, stack)
+            else if f2.findSkipArgs > 0 then
+              (false, { f2.clearWord with findSkipArgs := f2.findSkipArgs - 1 }, stack)
             else
-              (false, f2.clearWord, stack)
+              let isExprStart :=
+                startsWithB f2.word (asciiBytes "-") ||
+                f2.word == asciiBytes "!" || f2.word == asciiBytes "(" || f2.word == asciiBytes ")"
+              if (f2.findInExpr || isExprStart) && !f2.repl.isEmpty && containsB f2.word f2.repl then
+                (true, f2, stack)
+              else
+                (false, { f2.clearWord with findInExpr := true, findSkipArgs := findValueArgs f2.word }, stack)
           else
             (false, f2.clearWord, stack)
 
@@ -1357,6 +1388,21 @@ theorem isOpaque_trailing_bs : isOpaque [92] = true := by decide
 /-- S-eval: eval は不透明 (true) -/
 theorem isOpaque_eval : isOpaque [101, 118, 97, 108] = true := by decide
 
+/-- S-find-repl: xargs の置換文字列が find の式位置に来る場合は不透明 (true) -/
+theorem isOpaque_xargs_find_expr_repl :
+    isOpaque (asciiBytes "xargs -I X find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;") = true := by
+  decide
+
+/-- S-find-first-path: find の最初のパス語に出る置換文字列は透明 (false) -/
+theorem isOpaque_xargs_find_first_path_repl :
+    isOpaque (asciiBytes "xargs -I {} find {} -name x") = false := by
+  decide
+
+/-- S-find-value: find の値位置に出る置換文字列は透明 (false) -/
+theorem isOpaque_xargs_find_name_value_repl :
+    isOpaque (asciiBytes "xargs -I {} find . -name {}") = false := by
+  decide
+
 private theorem stepSingle_len (cur : Frame) (stack : List Frame) (bs : Bytes)
     {cur' stack' rest'} (h : stepSingle cur stack bs = .inr (cur', stack', rest')) :
     rest'.length < bs.length := by
@@ -1773,6 +1819,9 @@ end BashGates
 #print axioms BashGates.isOpaque_empty
 #print axioms BashGates.isOpaque_trailing_bs
 #print axioms BashGates.isOpaque_eval
+#print axioms BashGates.isOpaque_xargs_find_expr_repl
+#print axioms BashGates.isOpaque_xargs_find_first_path_repl
+#print axioms BashGates.isOpaque_xargs_find_name_value_repl
 #print axioms BashGates.isOpaque_unclosed_single
 #print axioms BashGates.isOpaque_comment_line
 #print axioms BashGates.hasWord_spec
