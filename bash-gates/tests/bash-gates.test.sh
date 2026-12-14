@@ -525,6 +525,9 @@ for c in \
   'wait -p '\''v[$(g$()h pr merge 1)]'\''' \
   'wait -p'\''v[$(g$()h pr merge 1)]'\''' \
   'wait -np '\''v[$(g$()h pr merge 1)]'\''' \
+  'wait $f '\''v[$(g$()h pr merge 1)]'\''' \
+  'wait -n $f '\''v[$(g$()h pr merge 1)]'\''' \
+  'wait "$f" '\''v[$(g$()h pr merge 1)]'\''' \
   'xargs -I X find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
   'xargs -I {} find . {} -name x' \
   'xargs -I {} find {} {} -name x' \
@@ -716,6 +719,8 @@ for c in \
   'wait -n' \
   'wait $!' \
   'wait -n $!' \
+  'wait $pid' \
+  'wait $f var' \
   'xargs -I {} find {}/sub -name x' \
   'xargs -J X find X -name x' \
   'xargs --replace find {} -name x' \

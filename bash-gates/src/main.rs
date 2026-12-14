@@ -695,6 +695,7 @@ enum ArgMode {
     TestMaybeOp,
     WaitOpt,
     WaitVar,
+    WaitMaybe,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1396,6 +1397,9 @@ impl Frame {
                     } else {
                         return true;
                     }
+                } else if self.word_had_expansion || self.word_has_glob || self.brace_may_expand() {
+                    // 展開・グロブで -p に化けうる語の直後は、次語が変数名として読まれうる
+                    self.arg_mode = ArgMode::WaitMaybe;
                 }
             }
             ArgMode::WaitVar => {
@@ -1403,6 +1407,16 @@ impl Frame {
                     return true;
                 }
                 self.arg_mode = ArgMode::WaitOpt;
+            }
+            ArgMode::WaitMaybe => {
+                if self.word == b"-p" {
+                    self.arg_mode = ArgMode::WaitVar;
+                } else {
+                    if self.var_arg_is_opaque() {
+                        return true;
+                    }
+                    self.arg_mode = ArgMode::WaitOpt;
+                }
             }
         }
         if self.in_find {
@@ -4492,6 +4506,9 @@ mod tests {
             "wait -p 'v[$(g$()h pr merge 1)]'",
             "wait -p'v[$(g$()h pr merge 1)]'",
             "wait -np 'v[$(g$()h pr merge 1)]'",
+            "wait $f 'v[$(g$()h pr merge 1)]'",
+            "wait -n $f 'v[$(g$()h pr merge 1)]'",
+            "wait \"$f\" 'v[$(g$()h pr merge 1)]'",
             // #1358: xargs の置換文字列が find の式位置・2番目以降のパス語・未知主キー直後に来る形
             "xargs -I X find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;",
             "xargs -I {} find . {} -name x",
@@ -4772,6 +4789,8 @@ mod tests {
         assert!(selected_names("wait -n").is_empty());
         assert!(selected_names("wait $!").is_empty());
         assert!(selected_names("wait -n $!").is_empty());
+        assert!(selected_names("wait $pid").is_empty());
+        assert!(selected_names("wait $f var").is_empty());
         // #1358 controls: find 最初のパス語と既知の値を取る主キーの値位置は透明のまま
         assert!(selected_names("xargs -I {} find {}/sub -name x").is_empty());
         assert!(selected_names("xargs -J X find X -name x").is_empty());

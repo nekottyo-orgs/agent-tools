@@ -311,7 +311,7 @@ deriving Repr, DecidableEq
 
 inductive ArgMode where
   | none | printfOpt | printfVar | readOpt | readSkipArg | readVars
-  | unsetOpt | unsetVars | test | testVar | testMaybeOp | waitOpt | waitVar
+  | unsetOpt | unsetVars | test | testVar | testMaybeOp | waitOpt | waitVar | waitMaybe
 deriving Repr, DecidableEq
 
 inductive ArrSub where
@@ -717,9 +717,15 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
                     if (f1.word.drop 2).contains 91 then (true, f1)
                     else (false, f1)
                   else (true, f1)
+              else if f1.wordHadExpansion || f1.wordHasGlob || f1.braceMayExpand then
+                (false, { f1 with argMode := .waitMaybe })
               else (false, f1)
             | .waitVar =>
               if f1.varArgIsOpaque then (true, f1)
+              else (false, { f1 with argMode := .waitOpt })
+            | .waitMaybe =>
+              if f1.word == asciiBytes "-p" then (false, { f1 with argMode := .waitVar })
+              else if f1.varArgIsOpaque then (true, f1)
               else (false, { f1 with argMode := .waitOpt })
           if opArg then
             (true, f, stack)
