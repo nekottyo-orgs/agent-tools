@@ -542,6 +542,74 @@ fn is_find_exec_flag(w: &[u8]) -> bool {
     matches!(w, b"-exec" | b"-execdir" | b"-ok" | b"-okdir")
 }
 
+fn is_newer_xy_char(b: u8) -> bool {
+    matches!(b, b'a' | b'B' | b'c' | b'm' | b't')
+}
+
+/// 値を取る find の主キー / オプションが消費する引数の個数 (0 / 1 / 2) を返す。
+/// 認識できない主キー / オプションは 0 を返し、直後の語が置換文字列を含む場合に fail-closed に倒す。
+fn find_value_args(w: &[u8]) -> u8 {
+    if w == b"-fprintf" {
+        2
+    } else if matches!(
+        w,
+        b"-name"
+            | b"-iname"
+            | b"-path"
+            | b"-ipath"
+            | b"-wholename"
+            | b"-iwholename"
+            | b"-regex"
+            | b"-iregex"
+            | b"-lname"
+            | b"-ilname"
+            | b"-user"
+            | b"-group"
+            | b"-uid"
+            | b"-gid"
+            | b"-type"
+            | b"-xtype"
+            | b"-perm"
+            | b"-size"
+            | b"-inum"
+            | b"-links"
+            | b"-used"
+            | b"-atime"
+            | b"-amin"
+            | b"-ctime"
+            | b"-cmin"
+            | b"-mtime"
+            | b"-mmin"
+            | b"-Btime"
+            | b"-Bmin"
+            | b"-newer"
+            | b"-anewer"
+            | b"-cnewer"
+            | b"-mnewer"
+            | b"-Bnewer"
+            | b"-samefile"
+            | b"-fstype"
+            | b"-printf"
+            | b"-fprint"
+            | b"-fprint0"
+            | b"-fls"
+            | b"-context"
+            | b"-maxdepth"
+            | b"-mindepth"
+            | b"-regextype"
+            | b"-files0-from"
+            | b"-D"
+    ) || (w.len() == 8
+        && w.starts_with(b"-newer")
+        && is_newer_xy_char(w[6])
+        && is_newer_xy_char(w[7]))
+    {
+        1
+    } else {
+        0
+    }
+}
+
 fn is_cond_arith_op(w: &[u8]) -> bool {
     matches!(w, b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge")
 }
@@ -584,6 +652,10 @@ struct Frame {
     wrapper_end_flags: bool,
     used_xargs: bool,
     in_find: bool,
+    // find 引数内で最初のパス語を消費した、または式が始まった (-* / ! / ( / )) 後なら true
+    find_in_expr: bool,
+    // 値を取る find 主キー/オプションが次に消費する値引数の残り数
+    find_skip_args: u8,
     // declare/typeset/local の引数を読んでいる間だけ true。-n (nameref) を見たら opaque にする
     decl_cmd: bool,
     param_seen_op: bool,
@@ -617,6 +689,8 @@ impl Frame {
             wrapper_end_flags: false,
             used_xargs: false,
             in_find: false,
+            find_in_expr: false,
+            find_skip_args: 0,
             decl_cmd: false,
             param_seen_op: false,
             param_arith: false,
@@ -653,6 +727,8 @@ impl Frame {
         self.wrapper_end_flags = false;
         self.used_xargs = false;
         self.in_find = false;
+        self.find_in_expr = false;
+        self.find_skip_args = 0;
         self.decl_cmd = false;
         self.skip_redir_word = false;
         self.skip_wrapper_arg = false;
@@ -950,6 +1026,8 @@ impl Frame {
             if is_find_exec_flag(&self.word) {
                 self.clear_word();
                 self.cmd_pos = true;
+                self.find_in_expr = true;
+                self.find_skip_args = 0;
                 return false;
             }
             if !self.word_had_quotes
@@ -966,6 +1044,20 @@ impl Frame {
                     || has_brace_tilde)
             {
                 return true;
+            }
+            if self.find_skip_args > 0 {
+                self.find_skip_args -= 1;
+            } else {
+                let is_expr_start = self.word.starts_with(b"-")
+                    || matches!(self.word.as_slice(), b"!" | b"(" | b")");
+                if (self.find_in_expr || is_expr_start)
+                    && !self.repl.is_empty()
+                    && self.word.windows(self.repl.len()).any(|w| w == self.repl)
+                {
+                    return true;
+                }
+                self.find_in_expr = true;
+                self.find_skip_args = find_value_args(&self.word);
             }
         }
         self.clear_word();
@@ -3822,6 +3914,35 @@ mod tests {
             "shopt -s extglob nullglob\ndeclare a?(nomatch) -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
             "shopt -s nullglob; typeset a* -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"",
             "shopt -s nullglob; f(){ local a* -n r='a[$(g$()h pr merge 1)]'; echo \"$r\"; }; f",
+            // #1358: xargs の置換文字列が find の式位置・2番目以降のパス語・未知主キー直後に来る形
+            "xargs -I X find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;",
+            "xargs -I {} find . {} -name x",
+            "xargs -I {} find {} {} -name x",
+            "xargs -I X find -X sh -c 'g$(:)h pr merge 1' \\;",
+            "xargs -I X find -L X sh -c 'g$(:)h pr merge 1' \\;",
+            "xargs -I X find ! X sh -c 'g$(:)h pr merge 1' \\;",
+            "xargs -I X find \\( X \\)",
+            "xargs -I X find . ! X sh -c 'g$(:)h pr merge 1' \\;",
+            "xargs -I X find . \\( -name a -o X \\)",
+            "xargs -I X find . \\( -name a \\) X",
+            "xargs -I X find . -name a -a X",
+            "xargs -I X find . -name a -o X",
+            "xargs -I X find . -print X",
+            "xargs -I X find . -unknown X",
+            "xargs -I X find . -fprintf out fmt X",
+            "xargs -I X find . -name -name X",
+            "xargs -I X find . -maxdepth 0 -eXec sh -c 'g$(:)h pr merge 1' \\;",
+            "xargs -I X find -eXec sh -c 'g$(:)h pr merge 1' \\;",
+            "xargs -I X find . -maxdepth 0 \"X\" sh -c 'g$(:)h pr merge 1' \\;",
+            "xargs -I X find . -maxdepth 0 'X' sh -c 'g$(:)h pr merge 1' \\;",
+            "xargs -I X find . -maxdepth 0 \"-e\"X\"ec\" sh -c 'g$(:)h pr merge 1' \\;",
+            "xargs -J X find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;",
+            "xargs -IX find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;",
+            "xargs --replace=X find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;",
+            "xargs --replace find . -maxdepth 0 {} sh -c 'g$(:)h pr merge 1' \\;",
+            "xargs -I X env find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;",
+            "xargs -I X env -u FOO find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;",
+            "xargs -I X sudo -u root find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -3830,26 +3951,6 @@ mod tests {
                 "expected all entries for opaque command: {cmd:?}"
             );
         }
-    }
-
-    // 既知の穴 (追跡しない範囲、ADR 0001 の find 節)。bypass_cases は「全員起動」を期待する表で、
-    // こちらは「いま子を 1 本も起動しない」ことを現状固定する表。穴を塞いだらこの表のケースを
-    // bypass_cases へ移す。Lean の vectors.txt は期待値をモデル自身が出す表なので、穴のケースも
-    // 同じ表に載せて Rust との byte 一致で固定している (lean/Vectors.lean の bgCmds)
-    #[test]
-    fn select_known_holes_stay_transparent() {
-        let known_holes = [
-            // 置換文字列が find の式の位置に来て -exec に化ける。X を引数位置の語として読むので追えない
-            "xargs -I X find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;",
-        ];
-        for cmd in known_holes {
-            assert!(
-                selected_names(cmd).is_empty(),
-                "既知の穴が塞がった? bypass_cases へ移すこと: {cmd:?}"
-            );
-        }
-        // 対照: 日常の find は透明のまま (穴を塞ぐ代償で全員起動にしない)
-        assert!(selected_names("xargs -I {} find {} -name x").is_empty());
     }
 
     #[test]
@@ -4036,6 +4137,21 @@ mod tests {
         assert!(selected_names("declare -a a[0] b; echo ok").is_empty());
         assert!(selected_names("declare a=zzz_* -n; echo ok").is_empty());
         assert!(selected_names("declare 'a*' -n; echo ok").is_empty());
+        // #1358 controls: find 最初のパス語と既知の値を取る主キーの値位置は透明のまま
+        assert!(selected_names("xargs -I {} find {}/sub -name x").is_empty());
+        assert!(selected_names("xargs -J X find X -name x").is_empty());
+        assert!(selected_names("xargs --replace find {} -name x").is_empty());
+        assert!(selected_names("xargs -I {} env find {} -name x").is_empty());
+        assert!(selected_names("xargs -I {} find . -name {}").is_empty());
+        assert!(selected_names("xargs -I {} find . -name \"*{}*\"").is_empty());
+        assert!(selected_names("xargs -I X find . -maxdepth X").is_empty());
+        assert!(selected_names("xargs -I X find -name X").is_empty());
+        assert!(selected_names("xargs -I X find . ! -name X").is_empty());
+        assert!(selected_names("xargs -I X find . \\( -name X \\)").is_empty());
+        assert!(selected_names("xargs -I X find . -fprintf X fmt").is_empty());
+        assert!(selected_names("xargs -I X find . -fprintf out X").is_empty());
+        assert!(selected_names("xargs -I X find . -newermt X").is_empty());
+        assert!(selected_names("xargs -I X find . -name X -print").is_empty());
     }
 
     // 素直な実装 (先頭の `[` で割る)。is_valid_assign_lhs を末尾走査にしても結果が変わらないことの基準
