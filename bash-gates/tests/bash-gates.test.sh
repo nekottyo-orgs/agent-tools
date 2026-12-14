@@ -441,7 +441,35 @@ for c in \
   $'shopt -s extglob nullglob\ndeclare a*(nomatch) -n r=\'a[$(g$()h pr merge 1)]\'; echo "$r"' \
   $'shopt -s extglob nullglob\ndeclare a?(nomatch) -n r=\'a[$(g$()h pr merge 1)]\'; echo "$r"' \
   'shopt -s nullglob; typeset a* -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"' \
-  'shopt -s nullglob; f(){ local a* -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"; }; f'
+  'shopt -s nullglob; f(){ local a* -n r='\''a[$(g$()h pr merge 1)]'\''; echo "$r"; }; f' \
+  'xargs -I X find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs -I {} find . {} -name x' \
+  'xargs -I {} find {} {} -name x' \
+  'xargs -I X find -X sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs -I X find -L X sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs -I X find ! X sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs -I X find \( X \)' \
+  'xargs -I X find . ! X sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs -I X find . \( -name a -o X \)' \
+  'xargs -I X find . \( -name a \) X' \
+  'xargs -I X find . -name a -a X' \
+  'xargs -I X find . -name a -o X' \
+  'xargs -I X find . -print X' \
+  'xargs -I X find . -unknown X' \
+  'xargs -I X find . -fprintf out fmt X' \
+  'xargs -I X find . -name -name X' \
+  'xargs -I X find . -maxdepth 0 -eXec sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs -I X find -eXec sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs -I X find . -maxdepth 0 "X" sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs -I X find . -maxdepth 0 '\''X'\'' sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs -I X find . -maxdepth 0 "-e"X"ec" sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs -J X find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs -IX find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs --replace=X find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs --replace find . -maxdepth 0 {} sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs -I X env find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs -I X env -u FOO find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'xargs -I X sudo -u root find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -554,20 +582,25 @@ for c in \
   'declare >"$log" x=1; echo ok' \
   'declare -a a[0] b; echo ok' \
   'declare a=zzz_* -n; echo ok' \
-  'declare '\''a*'\'' -n; echo ok'
+  'declare '\''a*'\'' -n; echo ok' \
+  'xargs -I {} find {}/sub -name x' \
+  'xargs -J X find X -name x' \
+  'xargs --replace find {} -name x' \
+  'xargs -I {} env find {} -name x' \
+  'xargs -I {} find . -name {}' \
+  'xargs -I {} find . -name "*{}*"' \
+  'xargs -I X find . -maxdepth X' \
+  'xargs -I X find -name X' \
+  'xargs -I X find . ! -name X' \
+  'xargs -I X find . \( -name X \)' \
+  'xargs -I X find . -fprintf X fmt' \
+  'xargs -I X find . -fprintf out X' \
+  'xargs -I X find . -newermt X' \
+  'xargs -I X find . -name X -print'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"
   assert_eq "" "$(ran)" "4c. [$label] は子を起動しない"
-done
-# 4d. 既知の穴 (追跡しない範囲、ADR 0001 の find 節): 子を起動しないことを現状固定する。
-#     塞いだら 4b の全員起動の表へ移す。対照の find は日常コマンドなので透明のまま
-for c in \
-  'xargs -I X find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
-  'xargs -I {} find {} -name x'
-do
-  reset; run "$c" >/dev/null
-  assert_eq "" "$(ran)" "4d. [既知の穴 / 対照] [$c] は子を起動しない"
 done
 reset; run $'git commit -m "$(cat <<\'EOF\'\nfix: don\'t break\nEOF\n)"' >/dev/null
 assert_eq "a b c" "$(ran)" "4c. heredoc 付き git commit は git のみ起動"
