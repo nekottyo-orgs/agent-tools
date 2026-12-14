@@ -319,6 +319,21 @@ inductive ArrSub where
   | closedOther | closedOtherPlus | done | bad
 deriving Repr, DecidableEq
 
+private def waitFlag (word : Bytes) (hadExpansion hasGlob braceMayExpand : Bool) :
+    Option (Bool × ArgMode) :=
+  if word == asciiBytes "--" then some (false, .none)
+  else if word == asciiBytes "-p" then some (false, .waitVar)
+  else if !startsWithB word (asciiBytes "-") || word.length ≤ 1 then none
+  else if hadExpansion || hasGlob || braceMayExpand then some (true, .waitOpt)
+  else
+    let flags := word.drop 1
+    if flags.all (fun b => b == 110 || b == 102) then some (false, .waitOpt)
+    else if flags.length > 1 &&
+        (flags.take (flags.length - 1)).all (fun b => b == 110 || b == 102) &&
+        flags.getLast? == some 112 then some (false, .waitVar)
+    else if startsWithB word (asciiBytes "-p") then some ((word.drop 2).contains 91, .waitOpt)
+    else some (true, .waitOpt)
+
 structure Frame where
   delim : Delim
   quote : Quote
@@ -702,31 +717,23 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
               else if !isTestBinop f1.word && f1.varArgIsOpaque then (true, f1)
               else (false, { f1 with argMode := .test })
             | .waitOpt =>
-              if f1.word == asciiBytes "--" then (false, { f1 with argMode := .none })
-              else if f1.word == asciiBytes "-p" then (false, { f1 with argMode := .waitVar })
-              else if startsWithB f1.word (asciiBytes "-") && f1.word.length > 1 then
-                if f1.wordHadExpansion || f1.wordHasGlob || f1.braceMayExpand then (true, f1)
-                else
-                  let flags := f1.word.drop 1
-                  if flags.all (fun b => b == 110 || b == 102) then (false, f1)
-                  else if flags.length > 1 &&
-                      (flags.take (flags.length - 1)).all (fun b => b == 110 || b == 102) &&
-                      flags.getLast? == some 112 then
-                    (false, { f1 with argMode := .waitVar })
-                  else if startsWithB f1.word (asciiBytes "-p") then
-                    if (f1.word.drop 2).contains 91 then (true, f1)
-                    else (false, f1)
-                  else (true, f1)
-              else if f1.wordHadExpansion || f1.wordHasGlob || f1.braceMayExpand then
-                (false, { f1 with argMode := .waitMaybe })
-              else (false, f1)
+              match waitFlag f1.word f1.wordHadExpansion f1.wordHasGlob f1.braceMayExpand with
+              | some (true, _) => (true, f1)
+              | some (false, next) => (false, { f1 with argMode := next })
+              | none =>
+                if f1.wordHadExpansion || f1.wordHasGlob || f1.braceMayExpand then
+                  (false, { f1 with argMode := .waitMaybe })
+                else (false, f1)
             | .waitVar =>
               if f1.varArgIsOpaque then (true, f1)
               else (false, { f1 with argMode := .waitOpt })
             | .waitMaybe =>
-              if f1.word == asciiBytes "-p" then (false, { f1 with argMode := .waitVar })
-              else if f1.varArgIsOpaque then (true, f1)
-              else (false, { f1 with argMode := .waitOpt })
+              match waitFlag f1.word f1.wordHadExpansion f1.wordHasGlob f1.braceMayExpand with
+              | some (true, _) => (true, f1)
+              | some (false, next) => (false, { f1 with argMode := next })
+              | none =>
+                if f1.varArgIsOpaque then (true, f1)
+                else (false, { f1 with argMode := .waitOpt })
           if opArg then
             (true, f, stack)
           else if f2.inFind then

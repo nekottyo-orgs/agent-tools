@@ -636,6 +636,46 @@ fn check_read_flag(flag: &[u8]) -> Option<bool> {
     Some(false)
 }
 
+// wait のフラグ語の解釈 (WaitOpt / WaitMaybe 共用)。フラグ語でなければ None、
+// フラグ語なら (opaque か, 次のモード) を返す。-p の変数名は添字が算術評価されるため追跡する
+fn wait_flag(
+    word: &[u8],
+    had_expansion: bool,
+    has_glob: bool,
+    brace_may_expand: bool,
+) -> Option<(bool, ArgMode)> {
+    if word == b"--" {
+        return Some((false, ArgMode::None));
+    }
+    if word == b"-p" {
+        return Some((false, ArgMode::WaitVar));
+    }
+    if !word.starts_with(b"-") || word.len() <= 1 {
+        return None;
+    }
+    if had_expansion || has_glob || brace_may_expand {
+        return Some((true, ArgMode::WaitOpt));
+    }
+    let flags = &word[1..];
+    if flags.iter().all(|&b| matches!(b, b'n' | b'f')) {
+        // -n / -f だけの連結は変数名を取らない
+        Some((false, ArgMode::WaitOpt))
+    } else if flags.len() > 1
+        && flags[..flags.len() - 1]
+            .iter()
+            .all(|&b| matches!(b, b'n' | b'f'))
+        && flags[flags.len() - 1] == b'p'
+    {
+        // -np のように末尾の p が次の語を変数名として取る
+        Some((false, ArgMode::WaitVar))
+    } else if let Some(name) = word.strip_prefix(b"-p") {
+        // 連結形 -p<name>: 名前側に添字があれば算術評価される
+        Some((name.contains(&b'['), ArgMode::WaitOpt))
+    } else {
+        Some((true, ArgMode::WaitOpt))
+    }
+}
+
 fn is_safe_int_rhs(bs: &[u8], had_quotes: bool, had_expansion: bool) -> bool {
     if had_quotes || had_expansion {
         return false;
@@ -1370,33 +1410,16 @@ impl Frame {
                 }
             }
             ArgMode::WaitOpt => {
-                if self.word == b"--" {
-                    self.arg_mode = ArgMode::None;
-                } else if self.word == b"-p" {
-                    self.arg_mode = ArgMode::WaitVar;
-                } else if self.word.starts_with(b"-") && self.word.len() > 1 {
-                    if self.word_had_expansion || self.word_has_glob || self.brace_may_expand() {
+                if let Some((opaque, next)) = wait_flag(
+                    &self.word,
+                    self.word_had_expansion,
+                    self.word_has_glob,
+                    self.brace_may_expand(),
+                ) {
+                    if opaque {
                         return true;
                     }
-                    let flags = &self.word[1..];
-                    if flags.iter().all(|&b| matches!(b, b'n' | b'f')) {
-                        // -n / -f だけの連結は変数名を取らない
-                    } else if flags.len() > 1
-                        && flags[..flags.len() - 1]
-                            .iter()
-                            .all(|&b| matches!(b, b'n' | b'f'))
-                        && flags[flags.len() - 1] == b'p'
-                    {
-                        // -np のように末尾の p が次の語を変数名として取る
-                        self.arg_mode = ArgMode::WaitVar;
-                    } else if let Some(name) = self.word.strip_prefix(b"-p") {
-                        // 連結形 -p<name>: 名前側に添字があれば算術評価される
-                        if name.contains(&b'[') {
-                            return true;
-                        }
-                    } else {
-                        return true;
-                    }
+                    self.arg_mode = next;
                 } else if self.word_had_expansion || self.word_has_glob || self.brace_may_expand() {
                     // 展開・グロブで -p に化けうる語の直後は、次語が変数名として読まれうる
                     self.arg_mode = ArgMode::WaitMaybe;
@@ -1409,8 +1432,16 @@ impl Frame {
                 self.arg_mode = ArgMode::WaitOpt;
             }
             ArgMode::WaitMaybe => {
-                if self.word == b"-p" {
-                    self.arg_mode = ArgMode::WaitVar;
+                if let Some((opaque, next)) = wait_flag(
+                    &self.word,
+                    self.word_had_expansion,
+                    self.word_has_glob,
+                    self.brace_may_expand(),
+                ) {
+                    if opaque {
+                        return true;
+                    }
+                    self.arg_mode = next;
                 } else {
                     if self.var_arg_is_opaque() {
                         return true;
@@ -4509,6 +4540,9 @@ mod tests {
             "wait $f 'v[$(g$()h pr merge 1)]'",
             "wait -n $f 'v[$(g$()h pr merge 1)]'",
             "wait \"$f\" 'v[$(g$()h pr merge 1)]'",
+            "wait $f -np 'v[$(g$()h pr merge 1)]'",
+            "wait $f -fp 'v[$(g$()h pr merge 1)]'",
+            "wait $f -x 'v[$(g$()h pr merge 1)]'",
             // #1358: xargs の置換文字列が find の式位置・2番目以降のパス語・未知主キー直後に来る形
             "xargs -I X find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;",
             "xargs -I {} find . {} -name x",
@@ -4791,6 +4825,8 @@ mod tests {
         assert!(selected_names("wait -n $!").is_empty());
         assert!(selected_names("wait $pid").is_empty());
         assert!(selected_names("wait $f var").is_empty());
+        assert!(selected_names("wait $f -np var").is_empty());
+        assert!(selected_names("wait $f -- -p 'v[$(g$()h pr merge 1)]'").is_empty());
         // #1358 controls: find 最初のパス語と既知の値を取る主キーの値位置は透明のまま
         assert!(selected_names("xargs -I {} find {}/sub -name x").is_empty());
         assert!(selected_names("xargs -J X find X -name x").is_empty());
