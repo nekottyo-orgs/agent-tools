@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.2.6](https://github.com/nekottyo-orgs/agent-tools/compare/bash-gates/v0.2.5...bash-gates/v0.2.6) - 2026-12-14
+
+### Changes
+- fix(bash-gates): 間接展開・nameref・C 形式 for の間接評価経路を fail-closed 化 by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/131
+- fix(bash-gates): xargs 置換文字列が find の式位置に来る gate 回避を塞ぐ by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/133
+- fix(bash-gates): ParamSub 内引用・declare -i・添字算術評価の fail-open 3 件を fail-closed 化 by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/134
+
 ## [v0.2.5](https://github.com/nekottyo-orgs/agent-tools/compare/bash-gates/v0.2.4...bash-gates/v0.2.5) - 2026-12-11
 
 ### Changes
