@@ -599,7 +599,9 @@ impl<'a> Gate<'a> {
                 let author = jq_empty(pr.get("author").and_then(|a| a.get("login")));
                 if me.is_empty() || author.is_empty() {
                     if pinned.is_some() {
-                        let detail = if me.is_empty() {
+                        let detail = if me.is_empty() && author.is_empty() {
+                            "固定 SHA を指定した PR の作者を照合できない (認証ユーザーの照会に失敗し、作者情報も取得できない)。"
+                        } else if me.is_empty() {
                             "固定 SHA を指定した PR の作者を照合できない (認証ユーザーの照会に失敗)。"
                         } else {
                             "固定 SHA を指定した PR の作者情報を取得できない。"
@@ -3153,6 +3155,137 @@ mod tests {
         let got = run(&t.env, &gh, &input("Bash", json!({"command": cmd}))).unwrap();
         assert!(got.contains("作者を照合できない"), "{got}");
         assert!(got.contains("認証ユーザーの照会に失敗"), "{got}");
+        assert_eq!(
+            run_logged(&t.env, &gh, &input("Bash", json!({"command": cmd}))),
+            events("deny", "self_review_pinned_unavailable")
+        );
+    }
+
+    #[test]
+    fn unpinned_merge_viewer_author_gates_despite_api_user_failure() {
+        // unpinned でも viewerDidAuthor=true なら作者本人として gate が効く
+        // (従来は REST 照会失敗時に fail-open していた経路)。
+        let t = test_env();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let gh = FnGh(move |args: &[String]| {
+            if args.first().map(String::as_str) == Some("pr") {
+                Some(
+                    json!({
+                        "url": "https://github.com/o/r/pull/1",
+                        "author": {"login": "me"},
+                        "headRefOid": sha,
+                        "body": "",
+                        "viewerDidAuthor": true
+                    })
+                    .to_string(),
+                )
+            } else {
+                None
+            }
+        });
+        let cmd = "gh pr merge 1 -R o/r --squash";
+        assert_eq!(
+            run_logged(&t.env, &gh, &input("Bash", json!({"command": cmd}))),
+            events("deny", "self_review_missing")
+        );
+
+        write_review_note(&t, "r", "1", sha);
+        assert_eq!(
+            run(&t.env, &gh, &input("Bash", json!({"command": cmd}))),
+            None
+        );
+        assert_eq!(
+            run_logged(&t.env, &gh, &input("Bash", json!({"command": cmd}))),
+            events("allow", "self_review_ok")
+        );
+    }
+
+    #[test]
+    fn unpinned_merge_viewer_not_author_skips_gate() {
+        let t = test_env();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let gh = FnGh(move |args: &[String]| {
+            if args.first().map(String::as_str) == Some("pr") {
+                Some(
+                    json!({
+                        "url": "https://github.com/o/r/pull/1",
+                        "author": {"login": "someone"},
+                        "headRefOid": sha,
+                        "body": "",
+                        "viewerDidAuthor": false
+                    })
+                    .to_string(),
+                )
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            run(
+                &t.env,
+                &gh,
+                &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"})),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn pinned_merge_viewer_author_without_author_login_allows() {
+        // viewerDidAuthor=true 自体が GitHub 判定の作者情報なので、author.login
+        // が欠けていても後段の照合へ進める。
+        let t = test_env();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        write_review_note(&t, "r", "1", sha);
+        let gh = FnGh(move |args: &[String]| {
+            if args.first().map(String::as_str) == Some("pr") {
+                Some(
+                    json!({
+                        "url": "https://github.com/o/r/pull/1",
+                        "headRefOid": sha,
+                        "body": "",
+                        "viewerDidAuthor": true
+                    })
+                    .to_string(),
+                )
+            } else {
+                None
+            }
+        });
+        let cmd = format!("gh pr merge 1 -R o/r --squash --match-head-commit {sha}");
+        assert_eq!(
+            run(&t.env, &gh, &input("Bash", json!({"command": cmd}))),
+            None
+        );
+        assert_eq!(
+            run_logged(&t.env, &gh, &input("Bash", json!({"command": cmd}))),
+            events("allow", "self_review_ok")
+        );
+    }
+
+    #[test]
+    fn pinned_merge_both_author_sources_missing_reports_both_failures() {
+        // 認証ユーザー照会の失敗と作者情報の欠落が重なった場合は両方を示す。
+        let t = test_env();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let gh = FnGh(move |args: &[String]| {
+            if args.first().map(String::as_str) == Some("pr") {
+                Some(
+                    json!({
+                        "url": "https://github.com/o/r/pull/1",
+                        "headRefOid": sha,
+                        "body": ""
+                    })
+                    .to_string(),
+                )
+            } else {
+                None
+            }
+        });
+        let cmd = format!("gh pr merge 1 -R o/r --squash --match-head-commit {sha}");
+        let got = run(&t.env, &gh, &input("Bash", json!({"command": cmd}))).unwrap();
+        assert!(got.contains("認証ユーザーの照会に失敗"), "{got}");
+        assert!(got.contains("作者情報も取得できない"), "{got}");
         assert_eq!(
             run_logged(&t.env, &gh, &input("Bash", json!({"command": cmd}))),
             events("deny", "self_review_pinned_unavailable")
