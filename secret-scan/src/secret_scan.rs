@@ -534,7 +534,13 @@ struct ParsedDiff<'a> {
 }
 
 fn strip_ab_prefix(s: &str) -> &str {
-    s.strip_prefix("a/").or_else(|| s.strip_prefix("b/")).or_else(|| s.strip_prefix("i/")).unwrap_or(s)
+    // a/ b/ に加え mnemonicPrefix の i/ (index) と w/ (working tree) も剥がす。
+    // parse_binary_differ 側 (strip_new_prefix / strip_old_prefix) の対象と揃える
+    s.strip_prefix("a/")
+        .or_else(|| s.strip_prefix("b/"))
+        .or_else(|| s.strip_prefix("i/"))
+        .or_else(|| s.strip_prefix("w/"))
+        .unwrap_or(s)
 }
 
 fn parse_plus_header_target(rest: &str) -> Option<TrackedPath> {
@@ -547,7 +553,7 @@ fn parse_plus_header_target(rest: &str) -> Option<TrackedPath> {
     // (除外の照合で、末尾に空白のある別 file が除外 path と同じ扱いにならないように)
     let raw = rest.split('\t').next().unwrap_or(rest);
     match unquote_git_path_exact(raw) {
-        // `+++ b/path` / `+++ a/path` / `+++ i/path` (diff.mnemonicPrefix=true) の接頭辞を剥がす。
+        // `+++ b/path` / `+++ a/path` / `+++ i/path` / `+++ w/path` (diff.mnemonicPrefix=true) の接頭辞を剥がす。
         Some(target) => Some(TrackedPath::Named(strip_ab_prefix(&target).to_string())),
         None => Some(TrackedPath::Opaque),
     }
