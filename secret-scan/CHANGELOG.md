@@ -1,5 +1,14 @@
 # Changelog
 
+## [v0.1.6](https://github.com/nekottyo-orgs/agent-tools/compare/secret-scan/v0.1.5...secret-scan/v0.1.6) - 2026-12-15
+
+### Changes
+- fix(secret-scan): SS-1 / SS-2 / SS-6 の検出範囲拡張 by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/113
+- fix(secret-scan): SS-5 埋め込み RHS の型注釈抑止で秘密らしい値が素通りする問題を修正 by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/127
+- fix(secret-scan): バイナリ diff 判定の誤報告・堅牢性 8 件を修正 by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/130
+- chore(deps): bump fancy-regex from 0.20.2 to 0.21.0 by @dependabot[bot] in https://github.com/nekottyo-orgs/agent-tools/pull/128
+- fix(secret-scan): email 文脈判定の境界を修正する (URL userinfo / authority 断片 / a-b 接頭辞) by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/137
+
 ## [v0.1.5](https://github.com/nekottyo-orgs/agent-tools/compare/secret-scan/v0.1.4...secret-scan/v0.1.5) - 2026-12-08
 
 ### Changes
