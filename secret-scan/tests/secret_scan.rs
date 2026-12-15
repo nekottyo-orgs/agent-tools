@@ -1462,6 +1462,13 @@ fn email_url_boundary_1222() {
         // 対照: クォート列の通常 email と、パスワード内の ) は従来どおり
         ("対照: クォート列の通常 email", "'https://a.example-corp.io:8080','alice@corp.example-prod.io'".into(), vec![("email", "alice@corp.example-prod.io")]),
         ("対照: パスワード内の )", "https://alice:My)Pass@corp.example-prod.io:8080/org/repo.git".into(), vec![("email", "…@corp.example-prod.io")]),
+        // cross-check fix round: ドットのないホストでも完結 URL の後の除外・値不変が効く
+        ("fixround: localhost 後の git@github.com", "https://localhost:8080,git@github.com".into(), vec![]),
+        ("fixround: localhost 後の通常 email", "https://localhost:8080,alice@corp.example-prod.io".into(), vec![("email", "alice@corp.example-prod.io")]),
+        ("fixround: localhost 後の CIDR", "https://localhost:8080,a@8.8.8.0/24".into(), vec![]),
+        // cross-check fix round: 記号の後ろの `'` でもパスワードがマスクされる / 長い hex トークンもマスクされる
+        ("fixround: 記号後の apostrophe", "git clone \"https://alice:p!'Str0ngPass@corp.example-prod.io:8080/org/repo.git\"".into(), vec![("email", "Str0ng…@corp.example-prod.io")]),
+        ("fixround: 長い hex トークン", "git clone https://0123456789abcdef0123456789abcdef@github.com/org/repo.git".into(), vec![("email", "012345…@github.com")]),
     ];
     let mut ng = Vec::new();
     for (desc, line, want) in &cases {
