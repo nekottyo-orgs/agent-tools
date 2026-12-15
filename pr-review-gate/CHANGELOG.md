@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.1.2](https://github.com/nekottyo-orgs/agent-tools/compare/pr-review-gate/v0.1.1...pr-review-gate/v0.1.2) - 2026-12-15
+
+### Changes
+- fix(pr-review-gate): 固定 SHA マージの作者照合を viewerDidAuthor で行う by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/135
+
 ## [v0.1.1](https://github.com/nekottyo-orgs/agent-tools/compare/pr-review-gate/v0.1.0...pr-review-gate/v0.1.1) - 2026-12-11
 
 ### Changes
