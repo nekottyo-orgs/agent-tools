@@ -302,7 +302,10 @@ fn authority_fragment_valid(after: &str) -> bool {
     }
     // ポートらしい (数字で始まる英数字) 直後の `,` / `;` は、先行 URL が完結して
     // 列挙や次のキー (`{url:…,email:…}` 等) が続く形なので authority 外。
-    // ドットのないホスト (localhost や単一ラベルの社内ホスト) も対象にする
+    // ドットのないホスト (localhost や単一ラベルの社内ホスト) も対象にする。
+    // 割り切り: `user:123,…` のように数字+区切りで始まるパスワードとは断片だけでは
+    // 区別できないため、その形のパスワード末尾はマスクされずに報告されうる。
+    // 列挙形 (設定・ドキュメント内の URL 羅列) の方が頻度が高いと判断し、そちらを優先する
     if let Some(post) = post {
         let bytes = post.as_bytes();
         let run = post.bytes().take_while(|b| b.is_ascii_alphanumeric()).count();
@@ -1465,6 +1468,8 @@ mod tests {
         assert!(!check_email("git", "github.com", "https://localhost:8080,", ""));
         assert!(!is_url_host("https://localhost:8080,a@"));
         assert!(!is_url_userinfo_password("https://a.example-corp.io:8080','"));
+        // 割り切り (authority_fragment_valid のコメント参照): 数字+区切りで始まるパスワード末尾は列挙形を優先して authority 外とみなす
+        assert!(!is_url_userinfo_password("https://alice:123,"));
         // cross-check fix round: 記号の後ろや先頭の `'` でもパスワード文脈を切らない
         assert!(is_url_userinfo_password("https://alice:p!'"));
         assert!(is_url_userinfo_password("https://user:'"));
