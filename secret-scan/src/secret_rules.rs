@@ -220,12 +220,37 @@ fn check_aws_account(account: &str) -> bool {
 }
 
 fn before_token(before: &str) -> &str {
-    before.rsplit(|c: char| c.is_whitespace() || "\"'<>([{|".contains(c)).next().unwrap_or("")
+    // トークンの区切りは空白と、userinfo (RFC 3986 §3.2.1) に現れない文字だけにする。
+    // `'` や `(` は sub-delims として userinfo 内に未エンコードで現れるため、ここで切ると
+    // `scheme://user:pw` が分断され、パスワードが平文で出たり検出自体が漏れたりする。
+    // `'` は直前が英数字なら apostrophe (o'brien 等) として区切らず、それ以外は
+    // クォートの区切りとして切る。開き括弧類は authority 断片の検証側で扱う。
+    let mut start = 0;
+    for (i, c) in before.char_indices() {
+        if c.is_whitespace() || "\"<>|`".contains(c) {
+            start = i + c.len_utf8();
+        }
+    }
+    let span = &before[start..];
+    // span 内に `://` がある場合、それより後ろの `'` は userinfo の一部 (パスワード内) として切らない。
+    // クォートの開始は scheme より前にしか現れないため、これで引用とパスワード内包を両立できる
+    let scheme_pos = span.rfind("://");
+    let mut start = 0;
+    let mut prev: Option<char> = None;
+    for (i, c) in span.char_indices() {
+        if c == '\''
+            && !prev.is_some_and(|p| p.is_alphanumeric())
+            && scheme_pos.map_or(true, |pos| i < pos)
+        {
+            start = i + c.len_utf8();
+        }
+        prev = Some(c);
+    }
+    &span[start..]
 }
 
-/// `before` の直前トークンが `<scheme>://<after>` を含めば `(scheme, after)` を返す (RFC 3986 §3.1)。
-fn split_url_scheme_before(before: &str) -> Option<(&str, &str)> {
-    let tok = before_token(before);
+/// トークン `<tok>` が `<scheme>://<after>` を含めば `(scheme, after)` を返す (RFC 3986 §3.1)。
+fn split_url_scheme_in(tok: &str) -> Option<(&str, &str)> {
     let (prefix, after) = tok.rsplit_once("://")?;
     let scheme_len = prefix
         .bytes()
@@ -236,9 +261,92 @@ fn split_url_scheme_before(before: &str) -> Option<(&str, &str)> {
     scheme.as_bytes().first().is_some_and(u8::is_ascii_alphabetic).then_some((scheme, after))
 }
 
-/// `before` が URL authority 内 (`scheme://` の直後で `/`・`?`・`#` を越えていない) なら `(scheme, after)` を返す。
+/// `after` (`scheme://` の直後から match 開始まで) が URL authority の内側の断片と言えるか。
+/// match の local は authority 内では userinfo の末尾区間にあたるため、断片は
+/// 「userinfo の途中まで」でなければならない。先行する完結した URL に区切り文字が
+/// 続く形 (列挙・markdown リンク・オブジェクトリテラル等) を authority と誤認しない。
+fn authority_fragment_valid(after: &str) -> bool {
+    // authority は `/`・`?`・`#` を越えない
+    if after.contains(['/', '?', '#']) {
+        return false;
+    }
+    let (pre, post) = match after.split_once(':') {
+        Some((p, q)) => (p, Some(q)),
+        None => (after, None),
+    };
+    // 最初のコロンより前 (ユーザ名 / ホストの領域) は authority に現れる文字だけにする
+    // (`]`・`}`・`^` 等を含む断片は markdown やオブジェクトリテラル等の authority 外)。
+    // コロンより後ろ (パスワード領域) は %-encode されていない生の文字も許す
+    if !pre.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+=%@".contains(&b)) {
+        return false;
+    }
+    // 最初のコロンより前はユーザ名の領域。ここに不釣り合いな `)` があるのは、
+    // URL より前に開いた括弧 (markdown リンク等) の閉じ側なので authority 外。
+    // コロンより後ろ (パスワード領域) の `)` は sub-delims としてそのまま許す
+    let mut depth = 0i32;
+    for c in pre.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    // ユーザ名の領域の `,` / `;` は列挙の区切りとみなす (パスワード領域では許す)
+    if pre.contains([',', ';']) {
+        return false;
+    }
+    // ポートらしい (数字で始まる英数字) 直後の `,` / `;` は、先行 URL が完結して
+    // 列挙や次のキー (`{url:…,email:…}` 等) が続く形なので authority 外。
+    // ドットのないホスト (localhost や単一ラベルの社内ホスト) も対象にする。
+    // 割り切り: `user:123,…` のように数字+区切りで始まるパスワードとは断片だけでは
+    // 区別できないため、その形のパスワード末尾はマスクされずに報告されうる。
+    // 列挙形 (設定・ドキュメント内の URL 羅列) の方が頻度が高いと判断し、そちらを優先する
+    if let Some(post) = post {
+        let bytes = post.as_bytes();
+        let run = post.bytes().take_while(|b| b.is_ascii_alphanumeric()).count();
+        // ポートの直後に引用符が 1 つ挟まる形 (`:8080','` のようなクォート列) も完結とみなす
+        let mut idx = run;
+        if bytes.get(idx) == Some(&b'\'') {
+            idx += 1;
+        }
+        if run > 0
+            && bytes.first().is_some_and(u8::is_ascii_digit)
+            && bytes.get(idx).is_some_and(|b| *b == b',' || *b == b';')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// `before` が URL authority 内を指しているなら `(scheme, after)` を返す。
 fn url_authority_after(before: &str) -> Option<(&str, &str)> {
-    split_url_scheme_before(before).filter(|(_, after)| !after.contains(['/', '?', '#']))
+    url_authority_after_depth(before, 0)
+}
+
+fn url_authority_after_depth(before: &str, depth: u32) -> Option<(&str, &str)> {
+    let tok = before_token(before);
+    let (scheme, after) = split_url_scheme_in(tok)?;
+    if !after.is_empty() {
+        return authority_fragment_valid(after).then_some((scheme, after));
+    }
+    // 断片が空でトークンが `scheme://` で終わる場合、パスワード内に `://` を含む
+    // 非標準形 (`https://alice:foo://<pw>@…`) では外側の userinfo が隠れる。
+    // 末尾の `scheme://` を除いた側で断片に `:` を含む妥当な authority が取れる場合だけそちらを使う
+    let scheme_start = tok.len() - scheme.len() - "://".len();
+    if scheme_start > 0 && depth < 8 {
+        if let Some((outer_scheme, outer_after)) = url_authority_after_depth(&tok[..scheme_start], depth + 1) {
+            if outer_after.contains(':') {
+                return Some((outer_scheme, outer_after));
+            }
+        }
+    }
+    Some((scheme, after))
 }
 
 /// `before` が URL authority 末尾 (`scheme://` または `scheme://userinfo@`) を指しているか。
@@ -250,6 +358,30 @@ fn is_url_host(before: &str) -> bool {
 /// `before` が URL authority 内の userinfo パスワード部 (`scheme://[user]:<pw>@...`) を指しているか。
 fn is_url_userinfo_password(before: &str) -> bool {
     url_authority_after(before).is_some_and(|(_, after)| after.contains(':'))
+}
+
+/// 単一トークン userinfo (`scheme://<token>@host`) の token が credential らしい形か。
+/// ユーザ名だけの URL (`https://alice@…`) は値不変の契約を守り、PAT のような形
+/// (ある程度の長さがあり数字・大文字・小文字が混ざる) だけをマスク対象にする。
+fn is_credential_shaped(s: &str) -> bool {
+    // 長い hex 文字列 (API キー等) は混在条件を満たさなくても credential とみなす
+    if s.len() >= 20 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    s.len() >= 12
+        && s.bytes().any(|b| b.is_ascii_digit())
+        && s.bytes().any(|b| b.is_ascii_uppercase())
+        && s.bytes().any(|b| b.is_ascii_lowercase())
+}
+
+/// `before` が authority 先頭の単一トークン userinfo を指し、その全体が
+/// credential らしい形なら true (`is_url_userinfo_password` のコロン無し版)。
+/// 混在条件を満たす長いユーザ名 (サービスアカウント名等) もマスクされうるが、
+/// それは報告値だけの話で検出・ブロックには影響しない。平文で出す側に倒すより
+/// fail-closed 側を取る、という割り切り。
+fn is_url_userinfo_token(before: &str, local: &str) -> bool {
+    let Some((_, after)) = url_authority_after(before) else { return false };
+    !after.contains(':') && is_credential_shaped(&format!("{after}{local}"))
 }
 
 fn scp_rest_token(after: &str) -> &str {
@@ -954,8 +1086,18 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
     let email_check: Check = Box::new(|c, line| {
         let (local, domain) = (group(c, 1), group(c, 2));
         let before = before_of(c, line);
-        check_email(local, domain, before, rest_of(c, line)).then(|| {
+        let rest = rest_of(c, line);
+        check_email(local, domain, before, rest).then(|| {
             if is_url_userinfo_password(before) {
+                // パスワード内に `@` を含む非標準形では、最初に一致した domain が
+                // パスワードの一部で実ホストは rest 側の `@` の後ろにあるため、そちらを値の domain にする
+                let host = rest
+                    .strip_prefix('@')
+                    .and_then(|r| r.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '.' || ch == '-')).next())
+                    .filter(|h| h.contains('.'))
+                    .unwrap_or(domain);
+                format!("{}@{host}", mask_prefix(local))
+            } else if is_url_userinfo_token(before, local) {
                 format!("{}@{domain}", mask_prefix(local))
             } else {
                 format!("{local}@{domain}")
@@ -1290,6 +1432,53 @@ mod tests {
         assert!(check_ipv6("::ffff:0808:0808") && check_ipv6("::FFFF:0808:0808"));
         assert!(!check_ipv6("::ffff:0a00:0001") && !check_ipv6("::ffff:7f00:0001"));
         assert!(!check_ipv6("::ffff:a9fe:0001") && !check_ipv6("::ffff:c0a8:0101"));
+    }
+
+
+    #[test]
+    fn email_の_url_境界_1222() {
+        // should 2: userinfo 内の sub-delims (`'` / `(`) で文脈が分断されず、パスワード部と判定される
+        assert!(is_url_userinfo_password("https://o'brien:"));
+        assert!(is_url_userinfo_password("https://alice:My("));
+        assert!(is_url_userinfo_password("https://alice:My'"));
+        // should 2: 認証付き URL の git@github.com は VCS 除外されず検出対象になる
+        assert!(check_email("git", "github.com", "https://o'brien:", ":443/org/repo.git"));
+        assert!(check_email("Str0ngPass", "corp.example-prod.io", "https://alice:My(", ":/org/repo.git"));
+        // should 4: 先行 URL + 区切り後の通常 email は userinfo パスワードとみなさない
+        assert!(!is_url_userinfo_password("[docs](https://docs.corp.io):"));
+        assert!(!is_url_userinfo_password("https://docs.corp.io:8080,"));
+        assert!(!is_url_userinfo_password("{url:https://docs.corp.io:443,email:"));
+        // should 4: 先行 URL の直後の git@github.com は VCS 除外が効く
+        assert!(!check_email("git", "github.com", "https://docs.corp.io,", ""));
+        assert!(!check_email("git", "github.com", "[docs](https://docs.corp.io),", ""));
+        // should 4: 先行 URL の直後の CIDR は URL ホストと誤認しない
+        assert!(!is_url_host("https://docs.corp.io,a@"));
+        // パスワード内の `)` (コロンより後ろ) は従来どおりパスワード部
+        assert!(is_url_userinfo_password("https://alice:My)"));
+        // should 3: 単一トークン userinfo は credential 形だけがマスク対象
+        assert!(is_url_userinfo_token("https://", "glpat-AbCdEf1234567890"));
+        assert!(is_url_userinfo_token("https://", "xSecretToken987654"));
+        assert!(!is_url_userinfo_token("https://", "alice"));
+        assert!(!is_url_userinfo_token("https://", "deploy-user-01"));
+        assert!(!is_url_userinfo_token("https://alice:", "Str0ngPass"));
+        // nit 3: パスワード内の `://` (非標準形) でも外側の userinfo で判定する
+        assert!(is_url_userinfo_password("https://alice:foo://"));
+        // cross-check fix round: ドットのないホストでも完結 URL + 区切りを authority と認めない
+        assert!(!is_url_userinfo_password("https://localhost:8080,"));
+        assert!(!check_email("git", "github.com", "https://localhost:8080,", ""));
+        assert!(!is_url_host("https://localhost:8080,a@"));
+        assert!(!is_url_userinfo_password("https://a.example-corp.io:8080','"));
+        // 割り切り (authority_fragment_valid のコメント参照): 数字+区切りで始まるパスワード末尾は列挙形を優先して authority 外とみなす
+        assert!(!is_url_userinfo_password("https://alice:123,"));
+        // cross-check fix round: 記号の後ろや先頭の `'` でもパスワード文脈を切らない
+        assert!(is_url_userinfo_password("https://alice:p!'"));
+        assert!(is_url_userinfo_password("https://user:'"));
+        // cross-check fix round: パスワード領域の `]` は authority を無効化しない
+        assert!(is_url_userinfo_password("https://alice:p]ss"));
+        // cross-check fix round: 長い hex の単一トークンも credential 形
+        assert!(is_url_userinfo_token("https://", "0123456789abcdef0123456789abcdef"));
+        // 割り切り: 混在条件を満たす長いユーザ名もマスク側に倒す (報告値のみに影響)
+        assert!(is_url_userinfo_token("https://", "DeployUser2024x"));
     }
 
     #[test]

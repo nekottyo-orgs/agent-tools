@@ -1426,6 +1426,85 @@ fn url_userinfo_password_email_value_is_masked() {
     assert!(ng.is_empty(), "{} 件失敗\n{}", ng.len(), ng.join("\n"));
 }
 
+#[test]
+fn email_url_boundary_1222() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let p = t.file("policy.json", &policy_json().to_string());
+    // (説明, 追加行, 期待する (rule, value) の列。空 = 検出なし)
+    let cases: Vec<(&str, String, Vec<(&str, &str)>)> = vec![
+        // should 2: userinfo 内の sub-delims で文脈が分断されず、パスワードがマスクされる
+        ("should2: ユーザ名の apostrophe", "git clone \"https://o'brien:Str0ngPass@corp.example-prod.io:8080/org/repo.git\"".into(), vec![("email", "Str0ng…@corp.example-prod.io")]),
+        ("should2: パスワード内の (", "git clone \"https://alice:My(Str0ngPass@corp.example-prod.io:8080/org/repo.git\"".into(), vec![("email", "Str0ng…@corp.example-prod.io")]),
+        ("should2: パスワード内の '", "git clone \"https://alice:My'Str0ngPass@corp.example-prod.io:8080/org/repo.git\"".into(), vec![("email", "Str0ng…@corp.example-prod.io")]),
+        ("should2: 認証付き URL の git@github.com は検出される", "git clone \"https://o'brien:git@github.com:443/org/repo.git\"".into(), vec![("email", "…@github.com")]),
+        ("should2: 空ポート形でも検出される", "git clone \"https://alice:My(Str0ngPass@corp.example-prod.io:/org/repo.git\"".into(), vec![("email", "Str0ng…@corp.example-prod.io")]),
+        // should 3: 単一トークン userinfo は credential 形だけマスクされる
+        ("should3: GitLab PAT 形", "git clone https://glpat-AbCdEf1234567890@gitlab.com/org/repo.git".into(), vec![("email", "glpat-…@gitlab.com")]),
+        ("should3: 汎用トークン形", "git clone https://xSecretToken987654@github.com/org/repo.git".into(), vec![("email", "xSecre…@github.com")]),
+        // should 4: 先行 URL + 区切りの後の通常 email は値不変
+        ("should4: markdown リンク直後", "[docs](https://docs.corp.io):alice@corp.example-prod.io".into(), vec![("email", "alice@corp.example-prod.io")]),
+        ("should4: バッククォート直後", "`https://docs.corp.io`:alice@corp.example-prod.io".into(), vec![("email", "alice@corp.example-prod.io")]),
+        ("should4: ポート + カンマ", "https://docs.corp.io:8080,alice@corp.example-prod.io".into(), vec![("email", "alice@corp.example-prod.io")]),
+        ("should4: ポート + セミコロン", "https://docs.corp.io:8080;alice@corp.example-prod.io".into(), vec![("email", "alice@corp.example-prod.io")]),
+        ("should4: カンマ + mailto", "https://docs.corp.io,mailto:alice@corp.example-prod.io".into(), vec![("email", "alice@corp.example-prod.io")]),
+        ("should4: オブジェクトリテラル内", "{url:https://docs.corp.io:443,email:alice@corp.example-prod.io}".into(), vec![("email", "alice@corp.example-prod.io")]),
+        // should 4: 先行 URL の直後の git@github.com / CIDR は誤検出しない
+        ("should4: カンマ後の git@github.com", "https://docs.corp.io,git@github.com".into(), vec![]),
+        ("should4: markdown 後の git@github.com", "[docs](https://docs.corp.io),git@github.com".into(), vec![]),
+        ("should4: バッククォート後の git@github.com", "`https://docs.corp.io`,git@github.com".into(), vec![]),
+        ("should4: カンマ後の CIDR", "https://docs.corp.io,a@8.8.8.0/24".into(), vec![]),
+        // nit 3: パスワード内の @ では実ホストを値の domain にし、:// 内包でもマスクする
+        ("nit3: パスワード内の @", "https://alice:MyP4ss@w0rd.io@corp.example-prod.io:8080/org/repo.git".into(), vec![("email", "…@corp.example-prod.io")]),
+        ("nit3: パスワード内の ://", "https://alice:foo://Str0ngPass@corp.example-prod.io:8080/org/repo.git".into(), vec![("email", "Str0ng…@corp.example-prod.io")]),
+        // 対照: クォート列の通常 email と、パスワード内の ) は従来どおり
+        ("対照: クォート列の通常 email", "'https://a.example-corp.io:8080','alice@corp.example-prod.io'".into(), vec![("email", "alice@corp.example-prod.io")]),
+        ("対照: パスワード内の )", "https://alice:My)Pass@corp.example-prod.io:8080/org/repo.git".into(), vec![("email", "…@corp.example-prod.io")]),
+        // cross-check fix round: ドットのないホストでも完結 URL の後の除外・値不変が効く
+        ("fixround: localhost 後の git@github.com", "https://localhost:8080,git@github.com".into(), vec![]),
+        ("fixround: localhost 後の通常 email", "https://localhost:8080,alice@corp.example-prod.io".into(), vec![("email", "alice@corp.example-prod.io")]),
+        ("fixround: localhost 後の CIDR", "https://localhost:8080,a@8.8.8.0/24".into(), vec![]),
+        // cross-check fix round: 記号の後ろの `'` でもパスワードがマスクされる / 長い hex トークンもマスクされる
+        ("fixround: 記号後の apostrophe", "git clone \"https://alice:p!'Str0ngPass@corp.example-prod.io:8080/org/repo.git\"".into(), vec![("email", "Str0ng…@corp.example-prod.io")]),
+        ("fixround: 長い hex トークン", "git clone https://0123456789abcdef0123456789abcdef@github.com/org/repo.git".into(), vec![("email", "012345…@github.com")]),
+    ];
+    let mut ng = Vec::new();
+    for (desc, line, want) in &cases {
+        let out = scan(&p, "example/repo", &format!("+++ b/f.md\n@@ -0,0 +1 @@\n+{line}\n"));
+        let got: Vec<(String, String)> = match findings(&out) {
+            Some(f) => f.iter().map(|x| (x["rule"].as_str().unwrap_or("?").to_string(), x["value"].as_str().unwrap_or("?").to_string())).collect(),
+            None => vec![("ERR".into(), out.stderr.trim().to_string())],
+        };
+        let want: Vec<(String, String)> = want.iter().map(|(r, v)| (r.to_string(), v.to_string())).collect();
+        if got != want {
+            ng.push(format!("  NG {desc}: 期待 {want:?} / 実際 {got:?}"));
+        }
+    }
+    assert!(ng.is_empty(), "{} 件失敗\n{}", ng.len(), ng.join("\n"));
+}
+
+#[test]
+fn mnemonic_prefix_w_plus_header_1222() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    let p = t.file("policy.json", &policy_json().to_string());
+    // w/ (working tree) の +++ でも解決先は docs/sample.md で、docs/** の exempt が効く
+    let diff = "diff --git i/docs/sample.md w/docs/sample.md\n--- i/docs/sample.md\n+++ w/docs/sample.md\n@@ -0,0 +1 @@\n+resolver=8.8.8.8\n";
+    let out = scan(&p, "example/docs", diff);
+    assert_eq!(findings(&out), Some(vec![]), "w/ 付き docs は exempt されるはず: {}", out.stdout);
+    // 対照: exempt 外の path では w/ を剥がした file 名で報告される
+    let diff = "diff --git i/src/sample.md w/src/sample.md\n--- i/src/sample.md\n+++ w/src/sample.md\n@@ -0,0 +1 @@\n+resolver=8.8.8.8\n";
+    let out = scan(&p, "example/docs", diff);
+    let f = findings(&out).expect("検出されるはず");
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0]["file"], "src/sample.md");
+    assert_eq!(f[0]["rule"], "ipv4");
+}
+
 // ---------------------------------------------------------------------------
 // CLI の契約 (scanned=false / 引数不正 / policy 不正)
 // ---------------------------------------------------------------------------
