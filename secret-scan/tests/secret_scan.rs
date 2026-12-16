@@ -3585,7 +3585,7 @@ fn embedded_aws_names_flag_at_cloud_credential_even_under_generic_exemption() {
     for line in must_pass {
         for (repo, path) in [("example/repo", "f.md"), ("example/docs", "extra/a.md")] {
             let out = scan(&p, repo, format!("+++ b/{path}\n@@ -0,0 +1 @@\n+{line}\n"));
-            assert_eq!(rules_of(&out), "none", "bounded AWS example on {repo}/{path}: {line}");
+            assert_eq!(rules_of(&out), "none", "bounded AWS example on {repo}/{path}");
         }
     }
 }
