@@ -433,6 +433,12 @@ private def Frame.markIoVarNonSubBad (f : Frame) : Frame :=
 private def Frame.inArrSubBracket (f : Frame) : Bool :=
   f.delim == .arrayAssign && (f.arrSub == .start || f.arrSub == .digits || f.arrSub == .other)
 
+private def Frame.inArrOrIoSub (f : Frame) : Bool :=
+  f.inArrSubBracket || match f.ioVarSub with | .inSub _ => true | _ => false
+
+private def Frame.pushCarryHeredocs (parent : Frame) (d : Delim) : Frame × Frame :=
+  ({ Frame.fresh d with pendingHeredocs := parent.pendingHeredocs }, { parent with pendingHeredocs := [] })
+
 private def skipCont : Bytes → Bytes
   | 92 :: 13 :: 10 :: rest => skipCont rest
   | 92 :: 10 :: rest => skipCont rest
@@ -583,10 +589,12 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
       (true, f, stack)
     else if !f.wordHadQuotes && f.word == asciiBytes "[[" then
       let parent := { f.clearWord with cmdPos := false, wrapper := .none, wrapperEndFlags := false }
-      (false, Frame.fresh .cond, parent :: stack)
+      let (child, parent') := parent.pushCarryHeredocs .cond
+      (false, child, parent' :: stack)
     else if !f.wordHadQuotes && f.word == asciiBytes "case" then
       let parent := { f.clearWord with cmdPos := false, wrapper := .none, wrapperEndFlags := false }
-      (false, Frame.fresh .caseWord, parent :: stack)
+      let (child, parent') := parent.pushCarryHeredocs .caseWord
+      (false, child, parent' :: stack)
     else if !f.wordHadQuotes && (f.wrapper == .none || f.wrapper == .time) && f.word == asciiBytes "function" then
       (false, { f.clearWord with cmdPos := true, wrapper := .none, wrapperEndFlags := false, expectFuncName := true }, stack)
     else if !f.wordHadQuotes && cmdKeywords.contains f.word then
@@ -663,8 +671,10 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
       else
         let nextDeclInt :=
           if f.declCmd && !f.isAssignRhs && !hasGlobOrBracket then
-            if startsWithB f.word (asciiBytes "-") && ((f.word.drop 1).contains 105 || (f.word.drop 1).contains 73) then true
-            else if startsWithB f.word (asciiBytes "+") && (f.word.drop 1).contains 105 then false
+            if startsWithB f.word (asciiBytes "+") && (f.word.drop 1).contains 105 then false
+            else if (startsWithB f.word (asciiBytes "-") && (f.word.drop 1).contains 105) ||
+                ((startsWithB f.word (asciiBytes "-") || startsWithB f.word (asciiBytes "+")) &&
+                  (f.word.drop 1).contains 73) then true
             else f.declInt
           else f.declInt
         let clearDeclCmd :=
@@ -693,11 +703,11 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
             | .printfOpt =>
               if f1.word == asciiBytes "--" then (false, { f1 with argMode := .none })
               else if startsWithB f1.word (asciiBytes "-") && f1.word.length > 1 then
-                if f1.wordHadExpansion then (true, f1)
+                if f1.wordHadExpansion || f1.wordHasGlob || f1.wordHasBracket || f1.braceMayExpand then
+                  (true, f1)
                 else if f1.word == asciiBytes "-v" then (false, { f1 with argMode := .printfVar })
                 else if startsWithB f1.word (asciiBytes "-v") then
-                  if (f1.word.drop 2).contains 91 || f1.wordHadExpansion || f1.wordHasGlob || f1.braceMayExpand then
-                    (true, f1)
+                  if (f1.word.drop 2).contains 91 then (true, f1)
                   else (false, { f1 with argMode := .printfOpt })
                 else (false, { f1 with argMode := .none })
               else (false, { f1 with argMode := .none })
@@ -1105,14 +1115,16 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
     .inr ({ cur with paramSeenOp := seenOp, paramPattern := patOp, inWord := inW }, stack, rest)
 
 private def stepOpenParen (cur : Frame) (stack : List Frame) (rest : Bytes) : StepRes :=
-  if cur.inArrSubBracket then
+  if cur.inArrOrIoSub then
     .inr ({ cur.addWordByte 40 false with parenDepth := cur.parenDepth + 1 }, stack, rest)
   else if cur.inWord && (cur.cmdPos || cur.declCmd) && !cur.isAssignRhs &&
       (cur.word.getLast? == some 43 || cur.word.getLast? == some 64 || cur.word.getLast? == some 33 ||
        cur.word.getLast? == some 42 || cur.word.getLast? == some 63) then .inl true
   else if cur.inWord && cur.isAssignRhs && cur.word.getLast? == some 61 then
     if cur.declInt then .inl true
-    else .inr (Frame.fresh .arrayAssign, { cur.clearWord with declCmd := false } :: stack, rest)
+    else
+      let (child, parent') := { cur.clearWord with declCmd := false }.pushCarryHeredocs .arrayAssign
+      .inr (child, parent' :: stack, rest)
   else if cur.delim == .casePattern then
     if !cur.inWord && cur.parenDepth == 0 then .inr (cur, stack, rest)
     else .inr ({ cur.clearWord with parenDepth := cur.parenDepth + 1 }, stack, rest)
@@ -1295,7 +1307,7 @@ private def stepNone (cur : Frame) (stack : List Frame) : Bytes → StepRes
         let (op, cur', stack') := finishRedirect cur stack
         if op then .inl true else .inr ({ cur' with skipRedirWord := true }, stack', rest)
   | 40 :: rest =>
-    if cur.inArrSubBracket then .inr ({ cur.addWordByte 40 false with parenDepth := cur.parenDepth + 1 }, stack, rest)
+    if cur.inArrOrIoSub then .inr ({ cur.addWordByte 40 false with parenDepth := cur.parenDepth + 1 }, stack, rest)
     else withSkipCont rest fun after =>
       match after with
       | 40 :: rest2 =>
@@ -1307,7 +1319,7 @@ private def stepNone (cur : Frame) (stack : List Frame) : Bytes → StepRes
           stepOpenParen cur stack rest
       | _ => stepOpenParen cur stack rest
   | 41 :: rest =>
-    if cur.inArrSubBracket && cur.parenDepth > 0 then
+    if cur.inArrOrIoSub && cur.parenDepth > 0 then
       .inr ({ cur.addWordByte 41 false with parenDepth := cur.parenDepth - 1 }, stack, rest)
     else
       let (op, cur', stack') := finishWord cur stack

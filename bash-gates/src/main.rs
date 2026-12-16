@@ -1050,6 +1050,17 @@ impl Frame {
             && matches!(self.arr_sub, ArrSub::Start | ArrSub::Digits | ArrSub::Other)
     }
 
+    fn in_arr_or_io_sub(&self) -> bool {
+        self.in_arr_sub_bracket() || matches!(self.io_var_sub, IoVarSub::InSub { .. })
+    }
+
+    fn push_frame_carry_heredocs(&mut self, stack: &mut Vec<Frame>, delim: Delim) {
+        let mut next = Frame::fresh(delim);
+        std::mem::swap(&mut next.pending_heredocs, &mut self.pending_heredocs);
+        let parent = std::mem::replace(self, next);
+        stack.push(parent);
+    }
+
     fn add_word_byte(&mut self, b: u8, quoted: bool) {
         let is_eq = !quoted
             && b == b'='
@@ -1199,8 +1210,7 @@ impl Frame {
                 self.cmd_pos = false;
                 self.wrapper = WrapperKind::None;
                 self.wrapper_end_flags = false;
-                let parent = std::mem::replace(self, Frame::fresh(Delim::Cond));
-                stack.push(parent);
+                self.push_frame_carry_heredocs(stack, Delim::Cond);
                 return false;
             }
             if !self.word_had_quotes && self.word == b"case" {
@@ -1208,8 +1218,7 @@ impl Frame {
                 self.cmd_pos = false;
                 self.wrapper = WrapperKind::None;
                 self.wrapper_end_flags = false;
-                let parent = std::mem::replace(self, Frame::fresh(Delim::CaseWord));
-                stack.push(parent);
+                self.push_frame_carry_heredocs(stack, Delim::CaseWord);
                 return false;
             }
             if !self.word_had_quotes
@@ -1338,12 +1347,13 @@ impl Frame {
                     return true;
                 }
                 if !has_glob_or_bracket {
-                    if self.word.starts_with(b"-")
-                        && (self.word[1..].contains(&b'i') || self.word[1..].contains(&b'I'))
+                    if self.word.starts_with(b"+") && self.word[1..].contains(&b'i') {
+                        self.decl_int = false;
+                    } else if (self.word.starts_with(b"-") && self.word[1..].contains(&b'i'))
+                        || ((self.word.starts_with(b"-") || self.word.starts_with(b"+"))
+                            && self.word[1..].contains(&b'I'))
                     {
                         self.decl_int = true;
-                    } else if self.word.starts_with(b"+") && self.word[1..].contains(&b'i') {
-                        self.decl_int = false;
                     }
                 }
                 if !has_glob_or_bracket
@@ -1376,16 +1386,16 @@ impl Frame {
                 if self.word == b"--" {
                     self.arg_mode = ArgMode::None;
                 } else if self.word.starts_with(b"-") && self.word.len() > 1 {
-                    if self.word_had_expansion {
+                    if self.word_had_expansion
+                        || self.word_has_glob
+                        || self.word_has_bracket
+                        || self.brace_may_expand()
+                    {
                         return true;
                     } else if self.word == b"-v" {
                         self.arg_mode = ArgMode::PrintfVar;
                     } else if self.word.starts_with(b"-v") {
-                        if self.word[2..].contains(&b'[')
-                            || self.word_had_expansion
-                            || self.word_has_glob
-                            || self.brace_may_expand()
-                        {
+                        if self.word[2..].contains(&b'[') {
                             return true;
                         }
                         self.arg_mode = ArgMode::PrintfOpt;
@@ -1781,7 +1791,7 @@ fn skip_cont(mut bs: &[u8]) -> &[u8] {
 }
 
 fn handle_open_paren(cur: &mut Frame, stack: &mut Vec<Frame>) -> bool {
-    if cur.in_arr_sub_bracket() {
+    if cur.in_arr_or_io_sub() {
         cur.add_word_byte(b'(', false);
         cur.paren_depth += 1;
         return false;
@@ -1799,8 +1809,7 @@ fn handle_open_paren(cur: &mut Frame, stack: &mut Vec<Frame>) -> bool {
         }
         cur.clear_word();
         cur.decl_cmd = false;
-        let parent = std::mem::replace(cur, Frame::fresh(Delim::ArrayAssign));
-        stack.push(parent);
+        cur.push_frame_carry_heredocs(stack, Delim::ArrayAssign);
         return false;
     }
     if cur.delim == Delim::CasePattern {
@@ -2526,7 +2535,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                         }
                     }
                     [b'(', ref rest @ ..] => {
-                        if cur.in_arr_sub_bracket() {
+                        if cur.in_arr_or_io_sub() {
                             cur.add_word_byte(b'(', false);
                             cur.paren_depth += 1;
                             i += 1;
@@ -2564,7 +2573,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                         }
                     }
                     [b')', ..] => {
-                        if cur.in_arr_sub_bracket() && cur.paren_depth > 0 {
+                        if cur.in_arr_or_io_sub() && cur.paren_depth > 0 {
                             cur.add_word_byte(b')', false);
                             cur.paren_depth -= 1;
                             i += 1;
@@ -4660,13 +4669,18 @@ mod tests {
             "xargs -I X env -u FOO find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;",
             "xargs -I X sudo -u root find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;",
             // Audit round-2 proven fail-opens (root causes 1-5)
-            // RC1: case ... esac drops pending_heredocs
+            // RC1: case ... esac drops pending_heredocs / frame push heredoc carry-over
             "case a in a) <<X; esac\n'$(e$()cho GATE_AUDIT_MARKER)'\nX",
             "case a in a) <<-X; esac\n'$(e$()cho GATE_AUDIT_MARKER)'\n\tX",
             "case a in a) : ;& a) <<X; esac\n'$(e$()cho GATE_AUDIT_MARKER)'\nX",
             "case a in a) : ;;& a) <<X; esac\n'$(e$()cho GATE_AUDIT_MARKER)'\nX",
             "case a in a) cat <<X;; esac\n'$(e$()cho GATE_AUDIT_MARKER)'\nX",
-            // RC2: declare / local / typeset -I attribute inheritance
+            "case a in a) cat <<X;& a) :;; esac\n'$(e$()cho GATE_AUDIT_MARKER)'\nX",
+            "case a in a) cat <<X;;& a) :;; esac\n'$(e$()cho GATE_AUDIT_MARKER)'\nX",
+            "cat <<:; case x in\n'\n:\nx) g$()h pr view # ')\n;;\nesac\n:\n",
+            "cat <<:; [[\n'\n:\n-v a[$(g$()h)] # ' ]]\n:\n",
+            "cat <<:; a=(\n'\n:\n[$(g$()h)]=1 # '\n)\n:\n",
+            // RC2: declare / local / typeset -I / +I attribute inheritance
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; declare -i y=0; declare -I y=x",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; declare -i y=0; f(){ local -I y=x; }; f",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; declare -i y=0; f(){ typeset -I y=x; }; f",
@@ -4675,16 +4689,27 @@ mod tests {
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; declare -i y=0; f(){ local -I y; y=x; }; f",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; declare -i y=0; declare -I y=([0]=x)",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; declare -i y=0; declare -I y=$x",
-            // RC3: printf multiple -v options
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; f(){ local +I SECONDS=x; }; f",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; declare -i y=0; f(){ local +I y=x; }; f",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; declare -i y=0; f(){ typeset +I y=x; }; f",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; f(){ local +aI SECONDS=x; }; f",
+            "declare +I y=x; echo ok",
+            // RC3: printf multiple -v options & brace/glob flags
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; printf -v d -v 'a[x]' 1",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; printf -vd -v 'a[x]' 1",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; printf -v d -v'a[x]' 1",
+            "printf -{v,v}a[0] '%s' 1",
+            "printf -v a -{v,v}b[0] '%s' 1",
+            "printf -? 'a[0]' '%s' 1",
+            "printf -[v] 'a[0]' '%s' 1",
             // RC4: redirection {var}> fd variable with array subscript at non-command position
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : {a[x]}>/dev/null",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : {a[x]}</dev/null",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : {a[\"x\"]}>/dev/null",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : {a[b[0]]}>/dev/null",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : {a[${x}]}>/dev/null",
+            "echo ok {a[(x)]}>/dev/null",
+            "echo ok {a[((x))]}>/dev/null",
             // RC5: legacy $[...] arithmetic expansion
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : $[x]",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; printf '%s\\n' \"$[x]\"",
@@ -4692,6 +4717,8 @@ mod tests {
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; cat <<X\n$[x]\nX",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : <<< $[x]",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : > $[x]",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : ${v:-$[x]}",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : \"${v:-$[x]}\"",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -4965,11 +4992,17 @@ mod tests {
         // Audit round-2 controls
         assert!(selected_names("case a in a) cat <<X; esac\nhello\nX").is_empty());
         assert!(selected_names("case a in a) cat <<'X'; esac\n$(e$()cho GATE_AUDIT_MARKER)\nX").is_empty());
+        assert!(selected_names("cat <<X; case a in a) ;; esac\nhello\nX").is_empty());
+        assert!(selected_names("cat <<X; a=(1 2)\nhello\nX").is_empty());
         assert!(selected_names("declare -I y=0; echo ok").is_empty());
+        assert!(selected_names("declare +I y=0; echo ok").is_empty());
         assert!(selected_names("declare -I a[0]=1; echo ok").is_empty());
         assert!(selected_names("declare -I +i y=x; echo ok").is_empty());
+        assert!(selected_names("declare +iI y=x; echo ok").is_empty());
+        assert!(selected_names("declare +I +i y=x; echo ok").is_empty());
         assert!(selected_names("printf -v d '%s' x").is_empty());
         assert!(selected_names("printf -v d -- -v 'a[0]'").is_empty());
+        assert!(selected_names("printf -v a '%s' -{v,v}b[0]").is_empty());
         assert!(selected_names(": {fd}>/dev/null").is_empty());
         assert!(selected_names(": {a,b}>/dev/null").is_empty());
         assert!(selected_names(": {a[x]} >/dev/null").is_empty());
