@@ -319,6 +319,10 @@ inductive ArrSub where
   | closedOther | closedOtherPlus | done | bad
 deriving Repr, DecidableEq
 
+inductive IoVarSub where
+  | none | openBrace | ident | inSub (depth : Nat) | closedBracket | closedBrace | bad
+deriving Repr, DecidableEq
+
 private def waitFlag (word : Bytes) (hadExpansion hasGlob braceMayExpand : Bool) :
     Option (Bool × ArgMode) :=
   if word == asciiBytes "--" then some (false, .none)
@@ -350,6 +354,7 @@ structure Frame where
   declInt : Bool
   argMode : ArgMode
   arrSub : ArrSub
+  ioVarSub : IoVarSub
   paramSeenOp : Bool
   paramArith : Bool
   paramPattern : Bool
@@ -377,6 +382,7 @@ private def Frame.fresh (d : Delim) : Frame :=
     wrapper := .none, wrapperEndFlags := false, usedXargs := false, inFind := false,
     findInExpr := false, findSkipArgs := 0,
     declCmd := false, declArgs := false, declInt := false, argMode := .none, arrSub := .none,
+    ioVarSub := .none,
     paramSeenOp := false, paramArith := false, paramPattern := false,
     skipRedirWord := false, skipWrapperArg := false,
     repl := [], replNext := false,
@@ -386,7 +392,7 @@ private def Frame.fresh (d : Delim) : Frame :=
 
 private def Frame.clearWord (f : Frame) : Frame :=
   { f with
-    arrSub := .none, inWord := false, word := [], wordHadQuotes := false, wordHadExpansion := false,
+    arrSub := .none, ioVarSub := .none, inWord := false, word := [], wordHadQuotes := false, wordHadExpansion := false,
     isAssignRhs := false, wordHasGlob := false, wordHasBracket := false, wordHasBrace := false }
 
 private def Frame.resetCmd (f : Frame) : Frame :=
@@ -418,6 +424,11 @@ private def Frame.markArrSubOther (f : Frame) : Frame :=
   if f.delim == .arrayAssign && (f.arrSub == .start || f.arrSub == .digits) then
     { f with arrSub := .other }
   else f
+
+private def Frame.markIoVarNonSubBad (f : Frame) : Frame :=
+  match f.ioVarSub with
+  | .inSub _ => f
+  | _ => { f with ioVarSub := .bad }
 
 private def Frame.inArrSubBracket (f : Frame) : Bool :=
   f.delim == .arrayAssign && (f.arrSub == .start || f.arrSub == .digits || f.arrSub == .other)
@@ -462,11 +473,28 @@ private def nextArrSub (inWord : Bool) (b : UInt8) (quoted : Bool) : ArrSub → 
   | .done => .done
   | .bad => .bad
 
+private def nextIoVarSub (inWord : Bool) (b : UInt8) (quoted : Bool) : IoVarSub → IoVarSub
+  | .none => if !inWord && !quoted && b == 123 then .openBrace else .bad
+  | .openBrace => if !quoted && isIdentStartB b then .ident else .bad
+  | .ident =>
+    if !quoted && isIdentCharB b then .ident
+    else if !quoted && b == 91 then .inSub 1
+    else .bad
+  | .inSub depth =>
+    if !quoted && b == 91 then .inSub (depth + 1)
+    else if !quoted && b == 93 then
+      if depth ≤ 1 then .closedBracket else .inSub (depth - 1)
+    else .inSub depth
+  | .closedBracket => if !quoted && b == 125 then .closedBrace else .bad
+  | .closedBrace | .bad => .bad
+
 private def Frame.addWordByte (f : Frame) (b : UInt8) (quoted : Bool) : Frame :=
   let isEq := !quoted && b == 61 && !f.isAssignRhs && !f.wordHadQuotes && !f.skipWrapperArg && isValidAssignLhs f.word
   let nextSub := if f.delim == .arrayAssign then nextArrSub f.inWord b quoted f.arrSub else f.arrSub
+  let nextIo := nextIoVarSub f.inWord b quoted f.ioVarSub
   { f with
     arrSub := nextSub
+    ioVarSub := nextIo
     inWord := true
     word := if f.keepWord then f.word ++ [b] else f.word
     wordHadQuotes := f.wordHadQuotes || quoted
@@ -480,8 +508,9 @@ private def popFrame (cur : Frame) (stack : List Frame) : Frame × List Frame :=
       | _ => false
     let p1 := { parent with
       inWord := parent.inWord || isExp
-      wordHadExpansion := parent.wordHadExpansion || isExp }
-    (if isExp then p1.markArrSubOther else p1, outer)
+      wordHadExpansion := parent.wordHadExpansion || isExp
+      pendingHeredocs := parent.pendingHeredocs ++ cur.pendingHeredocs }
+    (if isExp then p1.markArrSubOther.markIoVarNonSubBad else p1, outer)
   | [] => (cur, [])
 
 /-- Rust の skip_word_may_expand。wrapper のオプション引数が展開で複数語や別の語になりうるか (引用符は区別しない) -/
@@ -634,7 +663,7 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
       else
         let nextDeclInt :=
           if f.declCmd && !f.isAssignRhs && !hasGlobOrBracket then
-            if startsWithB f.word (asciiBytes "-") && (f.word.drop 1).contains 105 then true
+            if startsWithB f.word (asciiBytes "-") && ((f.word.drop 1).contains 105 || (f.word.drop 1).contains 73) then true
             else if startsWithB f.word (asciiBytes "+") && (f.word.drop 1).contains 105 then false
             else f.declInt
           else f.declInt
@@ -669,12 +698,12 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
                 else if startsWithB f1.word (asciiBytes "-v") then
                   if (f1.word.drop 2).contains 91 || f1.wordHadExpansion || f1.wordHasGlob || f1.braceMayExpand then
                     (true, f1)
-                  else (false, { f1 with argMode := .none })
+                  else (false, { f1 with argMode := .printfOpt })
                 else (false, { f1 with argMode := .none })
               else (false, { f1 with argMode := .none })
             | .printfVar =>
               if f1.varArgIsOpaque then (true, f1)
-              else (false, { f1 with argMode := .none })
+              else (false, { f1 with argMode := .printfOpt })
             | .readOpt =>
               if f1.word == asciiBytes "--" then (false, { f1 with argMode := .readVars })
               else if startsWithB f1.word (asciiBytes "-") && f1.word.length > 1 then
@@ -769,7 +798,9 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
             (false, f2.clearWord, stack)
 
 private def finishRedirect (f : Frame) (stack : List Frame) : Bool × Frame × List Frame :=
-  if !f.skipRedirWord && f.inWord && !f.wordHadQuotes && (isIoNumber f.word || isIoVar f.word) then
+  if !f.skipRedirWord && f.ioVarSub == .closedBrace then
+    (true, f, stack)
+  else if !f.skipRedirWord && f.inWord && !f.wordHadQuotes && (isIoNumber f.word || isIoVar f.word) then
     (false, f.clearWord, stack)
   else
     finishWord f stack
@@ -844,6 +875,7 @@ private def unquotedBodyHasOpaque : Bytes → Bool
   | 92 :: _ :: rest => unquotedBodyHasOpaque rest
   | 36 :: 40 :: _ => true
   | 36 :: 123 :: _ => true
+  | 36 :: 91 :: _ => true
   | 96 :: _ => true
   | _ :: rest => unquotedBodyHasOpaque rest
 
@@ -967,6 +999,7 @@ private def stepDouble (cur : Frame) (stack : List Frame) : Bytes → StepRes
       | 123 :: rest2 =>
         if cur.expandsHead then .inl true
         else .inr (Frame.fresh (.paramSub true), cur :: stack, rest2)
+      | 91 :: _ => .inl true
       | after' =>
         if optMatches isDollarVarChar after'.head? then
           if cur.expandsHead then .inl true
@@ -1035,6 +1068,7 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
           | 40 :: rest3 => .inr (Frame.fresh .arith, cur :: stack, rest3)
           | _ => .inr (Frame.fresh .cmdSub, cur :: stack, rest2)
       | 123 :: rest2 => .inr (Frame.fresh (.paramSub inDouble), cur :: stack, rest2)
+      | 91 :: _ => .inl true
       | _ => .inr (cur, stack, rest)
   | 33 :: rest =>
     if !cur.inWord && !cur.paramSeenOp && !isSafeBangParam (skipCont rest) then .inl true
@@ -1102,9 +1136,9 @@ private def stepNone (cur : Frame) (stack : List Frame) : Bytes → StepRes
   | 92 :: b :: rest => .inr (cur.addWordByte b true, stack, rest)
   | 92 :: [] => .inl true
   | 39 :: rest =>
-    .inr ({ cur.markArrSubOther with quote := .single, inWord := true, wordHadQuotes := true }, stack, rest)
+    .inr ({ cur.markArrSubOther.markIoVarNonSubBad with quote := .single, inWord := true, wordHadQuotes := true }, stack, rest)
   | 34 :: rest =>
-    .inr ({ cur.markArrSubOther with quote := .double, inWord := true, wordHadQuotes := true }, stack, rest)
+    .inr ({ cur.markArrSubOther.markIoVarNonSubBad with quote := .double, inWord := true, wordHadQuotes := true }, stack, rest)
   | 36 :: rest =>
     let headOrFind := cur.expandsHead || (cur.inFind && !cur.skipRedirWord)
     withSkipCont rest fun after =>
@@ -1119,16 +1153,17 @@ private def stepNone (cur : Frame) (stack : List Frame) : Bytes → StepRes
       | 123 :: rest2 =>
         if headOrFind then .inl true
         else .inr (Frame.fresh (.paramSub false), cur :: stack, rest2)
+      | 91 :: _ => .inl true
       | 39 :: rest2 =>
         if headOrFind then .inl true
-        else .inr ({ cur.markArrSubOther with quote := .ansiC, inWord := true, wordHadQuotes := true, wordHadExpansion := true }, stack, rest2)
+        else .inr ({ cur.markArrSubOther.markIoVarNonSubBad with quote := .ansiC, inWord := true, wordHadQuotes := true, wordHadExpansion := true }, stack, rest2)
       | 34 :: rest2 =>
         if headOrFind then .inl true
-        else .inr ({ cur.markArrSubOther with quote := .double, inWord := true, wordHadQuotes := true, wordHadExpansion := true }, stack, rest2)
+        else .inr ({ cur.markArrSubOther.markIoVarNonSubBad with quote := .double, inWord := true, wordHadQuotes := true, wordHadExpansion := true }, stack, rest2)
       | after' =>
         if optMatches isDollarVarChar after'.head? then
           if headOrFind then .inl true
-          else .inr ({ (cur.addWordByte 36 false) with wordHadExpansion := true }.markArrSubOther, stack, rest)
+          else .inr ({ (cur.addWordByte 36 false) with wordHadExpansion := true }.markArrSubOther.markIoVarNonSubBad, stack, rest)
         else .inr (cur.addWordByte 36 false, stack, rest)
   | 96 :: _ => .inl true
   | 126 :: rest =>
@@ -1572,7 +1607,7 @@ private theorem isOpaqueGo_unclosed_single (fuel : Nat) :
 theorem isOpaque_unclosed_single (bs : Bytes) (h : 39 ∉ bs) : isOpaque (39 :: bs) = true := by
   unfold isOpaque
   have hstep : stepOpaque (Frame.fresh .top) [] (39 :: bs) =
-      .inr ({ Frame.fresh .top with quote := .single, inWord := true, wordHadQuotes := true }, [], bs) := by
+      .inr ({ Frame.fresh .top with ioVarSub := .bad, quote := .single, inWord := true, wordHadQuotes := true }, [], bs) := by
     rfl
   simp only [List.length_cons, isOpaqueGo, hstep]
   exact isOpaqueGo_unclosed_single (bs.length + 1) _ [] bs rfl h

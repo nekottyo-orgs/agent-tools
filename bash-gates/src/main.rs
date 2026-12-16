@@ -831,6 +831,68 @@ fn next_arr_sub(in_word: bool, b: u8, quoted: bool, state: ArrSub) -> ArrSub {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IoVarSub {
+    None,
+    OpenBrace,
+    Ident,
+    InSub { depth: usize },
+    ClosedBracket,
+    ClosedBrace,
+    Bad,
+}
+
+fn next_io_var_sub(in_word: bool, b: u8, quoted: bool, state: IoVarSub) -> IoVarSub {
+    match state {
+        IoVarSub::None => {
+            if !in_word && !quoted && b == b'{' {
+                IoVarSub::OpenBrace
+            } else {
+                IoVarSub::Bad
+            }
+        }
+        IoVarSub::OpenBrace => {
+            if !quoted && is_ident_start_b(b) {
+                IoVarSub::Ident
+            } else {
+                IoVarSub::Bad
+            }
+        }
+        IoVarSub::Ident => {
+            if !quoted && is_ident_char_b(b) {
+                IoVarSub::Ident
+            } else if !quoted && b == b'[' {
+                IoVarSub::InSub { depth: 1 }
+            } else {
+                IoVarSub::Bad
+            }
+        }
+        IoVarSub::InSub { depth } => {
+            if !quoted && b == b'[' {
+                IoVarSub::InSub {
+                    depth: depth.saturating_add(1),
+                }
+            } else if !quoted && b == b']' {
+                if depth <= 1 {
+                    IoVarSub::ClosedBracket
+                } else {
+                    IoVarSub::InSub { depth: depth - 1 }
+                }
+            } else {
+                IoVarSub::InSub { depth }
+            }
+        }
+        IoVarSub::ClosedBracket => {
+            if !quoted && b == b'}' {
+                IoVarSub::ClosedBrace
+            } else {
+                IoVarSub::Bad
+            }
+        }
+        IoVarSub::ClosedBrace | IoVarSub::Bad => IoVarSub::Bad,
+    }
+}
+
 struct Frame {
     delim: Delim,
     quote: Quote,
@@ -851,6 +913,7 @@ struct Frame {
     decl_int: bool,
     arg_mode: ArgMode,
     arr_sub: ArrSub,
+    io_var_sub: IoVarSub,
     param_seen_op: bool,
     param_arith: bool,
     param_pattern: bool,
@@ -891,6 +954,7 @@ impl Frame {
             decl_int: false,
             arg_mode: ArgMode::None,
             arr_sub: ArrSub::None,
+            io_var_sub: IoVarSub::None,
             param_seen_op: false,
             param_arith: false,
             param_pattern: false,
@@ -913,6 +977,7 @@ impl Frame {
 
     fn clear_word(&mut self) {
         self.arr_sub = ArrSub::None;
+        self.io_var_sub = IoVarSub::None;
         self.in_word = false;
         self.word.clear();
         self.word_had_quotes = false;
@@ -974,6 +1039,12 @@ impl Frame {
         }
     }
 
+    fn mark_io_var_non_sub_bad(&mut self) {
+        if !matches!(self.io_var_sub, IoVarSub::InSub { .. }) {
+            self.io_var_sub = IoVarSub::Bad;
+        }
+    }
+
     fn in_arr_sub_bracket(&self) -> bool {
         self.delim == Delim::ArrayAssign
             && matches!(self.arr_sub, ArrSub::Start | ArrSub::Digits | ArrSub::Other)
@@ -990,6 +1061,7 @@ impl Frame {
         if self.delim == Delim::ArrayAssign {
             self.arr_sub = next_arr_sub(self.in_word, b, quoted, self.arr_sub);
         }
+        self.io_var_sub = next_io_var_sub(self.in_word, b, quoted, self.io_var_sub);
         let keep_word = self.keep_word();
         self.in_word = true;
         if keep_word {
@@ -1266,7 +1338,9 @@ impl Frame {
                     return true;
                 }
                 if !has_glob_or_bracket {
-                    if self.word.starts_with(b"-") && self.word[1..].contains(&b'i') {
+                    if self.word.starts_with(b"-")
+                        && (self.word[1..].contains(&b'i') || self.word[1..].contains(&b'I'))
+                    {
                         self.decl_int = true;
                     } else if self.word.starts_with(b"+") && self.word[1..].contains(&b'i') {
                         self.decl_int = false;
@@ -1314,7 +1388,7 @@ impl Frame {
                         {
                             return true;
                         }
-                        self.arg_mode = ArgMode::None;
+                        self.arg_mode = ArgMode::PrintfOpt;
                     } else {
                         self.arg_mode = ArgMode::None;
                     }
@@ -1326,7 +1400,7 @@ impl Frame {
                 if self.var_arg_is_opaque() {
                     return true;
                 }
-                self.arg_mode = ArgMode::None;
+                self.arg_mode = ArgMode::PrintfOpt;
             }
             ArgMode::ReadOpt => {
                 if self.word == b"--" {
@@ -1504,6 +1578,9 @@ impl Frame {
     }
 
     fn finish_redirect(&mut self, stack: &mut Vec<Frame>) -> bool {
+        if !self.skip_redir_word && self.io_var_sub == IoVarSub::ClosedBrace {
+            return true;
+        }
         if !self.skip_redir_word
             && self.in_word
             && !self.word_had_quotes
@@ -1528,7 +1605,9 @@ fn pop_frame(cur: Frame, stack: &mut Vec<Frame>) -> Frame {
             parent.word_had_expansion |= is_exp;
             if is_exp {
                 parent.mark_arr_sub_other();
+                parent.mark_io_var_non_sub_bad();
             }
+            parent.pending_heredocs.extend(cur.pending_heredocs);
             parent
         }
         None => cur,
@@ -1627,7 +1706,7 @@ fn unquoted_body_has_opaque(bs: &[u8]) -> bool {
             [b'\\', b'\\', ..] => i += 2,
             [b'\\'] | [b'\\', b'\r'] => return true,
             [b'\\', _, ..] => i += 2,
-            [b'$', b'(', ..] | [b'$', b'{', ..] | [b'`', ..] => return true,
+            [b'$', b'(', ..] | [b'$', b'{', ..] | [b'$', b'[', ..] | [b'`', ..] => return true,
             [_, ..] => i += 1,
             [] => break,
         }
@@ -1851,6 +1930,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                             cur = Frame::fresh(Delim::ParamSub { in_double: true });
                             i = bs.len() - after.len() + 1;
                         }
+                        [b'[', ..] => return true,
                         _ => {
                             if after.first().is_some_and(|&c| is_dollar_var_char(c)) {
                                 if cur.expands_head() {
@@ -1987,6 +2067,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                                     cur = Frame::fresh(Delim::ParamSub { in_double });
                                     i = bs.len() - after.len() + 1;
                                 }
+                                [b'[', ..] => return true,
                                 _ => i += 1,
                             }
                         }
@@ -2069,6 +2150,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                     [b'\\'] => return true,
                     [b'\'', ..] => {
                         cur.mark_arr_sub_other();
+                        cur.mark_io_var_non_sub_bad();
                         cur.quote = Quote::Single;
                         cur.in_word = true;
                         cur.word_had_quotes = true;
@@ -2076,6 +2158,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                     }
                     [b'"', ..] => {
                         cur.mark_arr_sub_other();
+                        cur.mark_io_var_non_sub_bad();
                         cur.quote = Quote::Double;
                         cur.in_word = true;
                         cur.word_had_quotes = true;
@@ -2109,11 +2192,13 @@ fn is_opaque(bs: &[u8]) -> bool {
                                 cur = Frame::fresh(Delim::ParamSub { in_double: false });
                                 i = bs.len() - after.len() + 1;
                             }
+                            [b'[', ..] => return true,
                             [b'\'', ..] => {
                                 if head_or_find {
                                     return true;
                                 }
                                 cur.mark_arr_sub_other();
+                                cur.mark_io_var_non_sub_bad();
                                 cur.quote = Quote::AnsiC;
                                 cur.in_word = true;
                                 cur.word_had_quotes = true;
@@ -2125,6 +2210,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                                     return true;
                                 }
                                 cur.mark_arr_sub_other();
+                                cur.mark_io_var_non_sub_bad();
                                 cur.quote = Quote::Double;
                                 cur.in_word = true;
                                 cur.word_had_quotes = true;
@@ -2138,6 +2224,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                                     }
                                     cur.word_had_expansion = true;
                                     cur.mark_arr_sub_other();
+                                    cur.mark_io_var_non_sub_bad();
                                 }
                                 cur.add_word_byte(b'$', false);
                                 i += 1;
@@ -4572,6 +4659,39 @@ mod tests {
             "xargs -I X env find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;",
             "xargs -I X env -u FOO find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;",
             "xargs -I X sudo -u root find . -maxdepth 0 X sh -c 'g$(:)h pr merge 1' \\;",
+            // Audit round-2 proven fail-opens (root causes 1-5)
+            // RC1: case ... esac drops pending_heredocs
+            "case a in a) <<X; esac\n'$(e$()cho GATE_AUDIT_MARKER)'\nX",
+            "case a in a) <<-X; esac\n'$(e$()cho GATE_AUDIT_MARKER)'\n\tX",
+            "case a in a) : ;& a) <<X; esac\n'$(e$()cho GATE_AUDIT_MARKER)'\nX",
+            "case a in a) : ;;& a) <<X; esac\n'$(e$()cho GATE_AUDIT_MARKER)'\nX",
+            "case a in a) cat <<X;; esac\n'$(e$()cho GATE_AUDIT_MARKER)'\nX",
+            // RC2: declare / local / typeset -I attribute inheritance
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; declare -i y=0; declare -I y=x",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; declare -i y=0; f(){ local -I y=x; }; f",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; declare -i y=0; f(){ typeset -I y=x; }; f",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; declare -iu y=0; f(){ local -I y=x; }; f",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; declare -i y=0; f(){ local -I y=(x); }; f",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; declare -i y=0; f(){ local -I y; y=x; }; f",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; declare -i y=0; declare -I y=([0]=x)",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; declare -i y=0; declare -I y=$x",
+            // RC3: printf multiple -v options
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; printf -v d -v 'a[x]' 1",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; printf -vd -v 'a[x]' 1",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; printf -v d -v'a[x]' 1",
+            // RC4: redirection {var}> fd variable with array subscript at non-command position
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : {a[x]}>/dev/null",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : {a[x]}</dev/null",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : {a[\"x\"]}>/dev/null",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : {a[b[0]]}>/dev/null",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : {a[${x}]}>/dev/null",
+            // RC5: legacy $[...] arithmetic expansion
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : $[x]",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; printf '%s\\n' \"$[x]\"",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; select s in $[x]; do :; done",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; cat <<X\n$[x]\nX",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : <<< $[x]",
+            "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : > $[x]",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -4842,6 +4962,19 @@ mod tests {
         assert!(selected_names("xargs -I X find . -fprintf out X").is_empty());
         assert!(selected_names("xargs -I X find . -newermt X").is_empty());
         assert!(selected_names("xargs -I X find . -name X -print").is_empty());
+        // Audit round-2 controls
+        assert!(selected_names("case a in a) cat <<X; esac\nhello\nX").is_empty());
+        assert!(selected_names("case a in a) cat <<'X'; esac\n$(e$()cho GATE_AUDIT_MARKER)\nX").is_empty());
+        assert!(selected_names("declare -I y=0; echo ok").is_empty());
+        assert!(selected_names("declare -I a[0]=1; echo ok").is_empty());
+        assert!(selected_names("declare -I +i y=x; echo ok").is_empty());
+        assert!(selected_names("printf -v d '%s' x").is_empty());
+        assert!(selected_names("printf -v d -- -v 'a[0]'").is_empty());
+        assert!(selected_names(": {fd}>/dev/null").is_empty());
+        assert!(selected_names(": {a,b}>/dev/null").is_empty());
+        assert!(selected_names(": {a[x]} >/dev/null").is_empty());
+        assert!(selected_names(": \"{a[x]}\">/dev/null").is_empty());
+        assert!(selected_names("printf '%s\\n' '$[x]'").is_empty());
     }
 
     // 素直な実装 (先頭の `[` で割る)。is_valid_assign_lhs を末尾走査にしても結果が変わらないことの基準

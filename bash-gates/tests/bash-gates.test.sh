@@ -558,7 +558,30 @@ for c in \
   'xargs --replace find . -maxdepth 0 {} sh -c '\''g$(:)h pr merge 1'\'' \;' \
   'xargs -I X env find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
   'xargs -I X env -u FOO find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
-  'xargs -I X sudo -u root find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;'
+  'xargs -I X sudo -u root find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'case a in a) <<X; esac'$'\n'\''$(e$()cho GATE_AUDIT_MARKER)'\'''$'\n''X' \
+  'case a in a) <<-X; esac'$'\n'\''$(e$()cho GATE_AUDIT_MARKER)'\'''$'\n\t''X' \
+  'case a in a) : ;& a) <<X; esac'$'\n'\''$(e$()cho GATE_AUDIT_MARKER)'\'''$'\n''X' \
+  'case a in a) : ;;& a) <<X; esac'$'\n'\''$(e$()cho GATE_AUDIT_MARKER)'\'''$'\n''X' \
+  'case a in a) cat <<X;; esac'$'\n'\''$(e$()cho GATE_AUDIT_MARKER)'\'''$'\n''X' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; declare -i y=0; declare -I y=x' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; declare -i y=0; f(){ local -I y=x; }; f' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; declare -i y=0; f(){ typeset -I y=x; }; f' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; declare -iu y=0; f(){ local -I y=x; }; f' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; declare -i y=0; f(){ local -I y=(x); }; f' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; declare -i y=0; f(){ local -I y; y=x; }; f' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; printf -v d -v '\''a[x]'\'' 1' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; printf -vd -v '\''a[x]'\'' 1' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; printf -v d -v'\''a[x]'\'' 1' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : {a[x]}>/dev/null' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : {a["x"]}>/dev/null' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : {a[b[0]]}>/dev/null' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : $[x]' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; printf '\''%s\n'\'' "$[x]"' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; select s in $[x]; do :; done' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; cat <<X'$'\n''$[x]'$'\n''X' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : <<< $[x]' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : > $[x]'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -739,7 +762,19 @@ for c in \
   'xargs -I X find . -fprintf X fmt' \
   'xargs -I X find . -fprintf out X' \
   'xargs -I X find . -newermt X' \
-  'xargs -I X find . -name X -print'
+  'xargs -I X find . -name X -print' \
+  'case a in a) cat <<X; esac'$'\n''hello'$'\n''X' \
+  'case a in a) cat <<'\''X'\''; esac'$'\n''$(e$()cho GATE_AUDIT_MARKER)'$'\n''X' \
+  'declare -I y=0; echo ok' \
+  'declare -I a[0]=1; echo ok' \
+  'declare -I +i y=x; echo ok' \
+  'printf -v d '\''%s'\'' x' \
+  'printf -v d -- -v '\''a[0]'\''' \
+  ': {fd}>/dev/null' \
+  ': {a,b}>/dev/null' \
+  ': {a[x]} >/dev/null' \
+  ': "{a[x]}">/dev/null' \
+  'printf '\''%s\n'\'' '\''$[x]'\'''
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"
