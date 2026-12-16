@@ -39,7 +39,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           # 古い glibc の image で build すると、新しい image でも動く
-          targets='[{"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu"},{"runner":"macos-latest","target":"aarch64-apple-darwin"}]'
+          targets='[{"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu"},{"runner":"macos-15","target":"aarch64-apple-darwin"}]'
           if [ "$EVENT" = push ]; then
             # tag の push は 1 tool 分。`<tool>/v<version>` の <tool> だけを build する
             tool="${REF_NAME%%/*}"
