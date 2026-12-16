@@ -262,6 +262,12 @@ if [ "$sub1" = "api" ] && [ "$sub2" = "user" ]; then
 fi
 
 if [ "$sub1" = "api" ] && [ "$sub2" = "graphql" ]; then
+  for a in "$@"; do
+    if [ "$a" = "query={viewer{login}}" ]; then
+      printf '%s\n' "${STUB_API_USER:-me}"
+      exit 0
+    fi
+  done
   printf '%s\n' "${STUB_GRAPHQL_OUT:-0}"
   exit 0
 fi
@@ -299,7 +305,18 @@ if [ "$sub1" = "pr" ] && [ "$sub2" = "view" ]; then
           repo="${a#-R}"
         fi
         ;;
-      --json|--jq|-q|--template|-t)
+      --json)
+        # 実 gh と同じく、pr view に無い field は照会全体を失敗させる
+        i=$((i + 1))
+        eval "f=\${$i:-}"
+        for f in ${f//,/ }; do
+          case " additions assignees author autoMergeRequest baseRefName baseRefOid body changedFiles closed closedAt closingIssuesReferences comments commits createdAt deletions files fullDatabaseId headRefName headRefOid headRepository headRepositoryOwner id isCrossRepository isDraft labels latestReviews maintainerCanModify mergeCommit mergeStateStatus mergeable mergedAt mergedBy milestone number potentialMergeCommit projectCards projectItems reactionGroups reviewDecision reviewRequests reviews state statusCheckRollup title updatedAt url " in
+            *" $f "*) ;;
+            *) printf 'Unknown JSON field: "%s"\n' "$f" >&2; exit 1 ;;
+          esac
+        done
+        ;;
+      --jq|-q|--template|-t)
         i=$((i + 1))
         ;;
       -*)
