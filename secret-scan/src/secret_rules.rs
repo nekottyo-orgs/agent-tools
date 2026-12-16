@@ -498,10 +498,15 @@ fn assigned(group_no: usize, threshold: f64) -> Check {
     Box::new(move |c, _| assigned_value(group(c, group_no), threshold))
 }
 
-fn assigned_unless(group_no: usize, threshold: f64, skip: fn(&str) -> bool) -> Check {
-    Box::new(move |c, _| {
+fn has_non_alnum_leading_boundary(c: &Captures<str>, line: &str) -> bool {
+    let Some(m) = c.get(0) else { return false };
+    line[..m.start()].chars().next_back().is_none_or(|ch| !ch.is_alphanumeric())
+}
+
+fn assigned_unless(group_no: usize, threshold: f64, skip: fn(&Captures<str>, &str, &str) -> bool) -> Check {
+    Box::new(move |c, line| {
         let v = group(c, group_no);
-        if skip(v) {
+        if skip(c, line, v) {
             return None;
         }
         assigned_value(v, threshold)
@@ -1335,7 +1340,9 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
                 r"(?i)aws[_-]?(?:secret|pr[i<X>]vate)[_-]?(?:access[_-]?)?key",
                 r#"["']?[<S>]*[:=][<S>]*["']?([A-Za-z0-9/+=<X>]{40})(?![A-Za-z0-9/+=<X>])"#
             ),
-            assigned_unless(1, ent("aws-secret-key", 4.0), is_aws_doc_example_secret_value),
+            assigned_unless(1, ent("aws-secret-key", 4.0), |c, line, v| {
+                has_non_alnum_leading_boundary(c, line) && is_aws_doc_example_secret_value(v)
+            }),
         ),
         // STS / IAM の XML レスポンス。値は別行になり得るが行単位走査なので同一行の形だけ拾う。
         // JSON の "SecretAccessKey" は対象外 (同じ応答の AccessKeyId を aws-akid が止めるため、指示も XML のみ)
@@ -1343,7 +1350,7 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
             "cloud-credential",
             "aws-secret-xml",
             r"<SecretAccessKey>([A-Za-z0-9/+=]{40})(?![A-Za-z0-9/+=])",
-            assigned_unless(1, ent("aws-secret-key", 4.0), is_aws_doc_example_secret_value),
+            assigned_unless(1, ent("aws-secret-key", 4.0), |_, _, v| is_aws_doc_example_secret_value(v)),
         ),
         rule(
             "cloud-credential",
@@ -1352,7 +1359,9 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
                 r"(?i)aws[_-]?sess[i<X>]on[_-]?token",
                 r#"["']?[<S>]*[:=][<S>]*["']?([A-Za-z0-9/+=<X>]{100,})"#
             ),
-            assigned_unless(1, ent("aws-session-token", 3.5), is_aws_doc_example_session_value),
+            assigned_unless(1, ent("aws-session-token", 3.5), |c, line, v| {
+                has_non_alnum_leading_boundary(c, line) && is_aws_doc_example_session_value(v)
+            }),
         ),
         rule("cloud-credential", "aws-arn-acct", r"arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:([0-9]{12}):", arn_account),
         // --- cloud-credential: Azure ---
@@ -1733,5 +1742,68 @@ mod tests {
         assert!(is_malformed_datadog_api_hex("DATADOG_API_KEY", h31));
         assert!(!is_malformed_datadog_api_hex("API_KEY", h31));
         assert!(!is_malformed_datadog_api_hex("DD_API_KEY", "z1b2c3d4e5f60718293a4b5c6d7e8f9"));
+    }
+
+    #[test]
+    fn dedicated_aws_rules_gate_doc_example_exemption_on_leading_boundary() {
+        let rules = build(&Entropy::from_policy(None).unwrap());
+        let aws_secret = rules.iter().find(|r| r.id == "aws-secret-key").unwrap();
+        let aws_session = rules.iter().find(|r| r.id == "aws-session-token").unwrap();
+
+        let match_rule = |r: &Rule, line: &str| -> Option<String> {
+            r.re.captures_iter(line).filter_map(Result::ok).find_map(|c| (r.check)(&c, line))
+        };
+
+        let ex40 = ["aB3dE5fG7hJ9kL1mN3pQ", "EXAMPLE", "rT7uV9wX1yZ3a"].concat();
+        assert_eq!(ex40.len(), 40);
+        let real40 = ["aB3dE5fG7hJ9kL1mN3pQ", "rStUvWxYz0123456789+"].concat();
+        assert_eq!(real40.len(), 40);
+        let ex120 = [
+            "aB3dE5fG7hJ9kL1mN3pQrStUvWxYz0123456789+/CdEfGhIjKlMnOpQrSt",
+            "EXAMPLE",
+            "UvWxYz0123456789+/aB3dE5fG7hJ9kL1mN3pQrStUvWxYz0123456",
+        ]
+        .concat();
+        assert_eq!(ex120.len(), 120);
+
+        // 境界あり: 40/120 EXAMPLE は除外
+        for bounded in [
+            format!("aws_secret_access_key={ex40}"),
+            format!("AWS_SECRET_ACCESS_KEY=\"{ex40}\""),
+            format!("my_aws_secret_key={ex40}"),
+            format!("x-aws-secret-key={ex40}"),
+            format!("v2_aws_secret_key={ex40}"),
+        ] {
+            assert!(match_rule(aws_secret, &bounded).is_none(), "expected exempt: {bounded}");
+        }
+        for bounded in [
+            format!("aws_session_token={ex120}"),
+            format!("AWS_SESSION_TOKEN=\"{ex120}\""),
+            format!("my_aws_session_token={ex120}"),
+            format!("x-aws-session-token={ex120}"),
+        ] {
+            assert!(match_rule(aws_session, &bounded).is_none(), "expected exempt: {bounded}");
+        }
+
+        // 境界なし (英字・数字前置): EXAMPLE でも専用ルールが撃つ
+        for embedded in [
+            format!("laws_private_key={ex40}"),
+            format!("LAWS_PRIVATE_KEY={ex40}"),
+            format!("flaws_secret_key={ex40}"),
+            format!("draws_secret_key={ex40}"),
+            format!("1aws_secret_key={ex40}"),
+            format!("v2aws_secret_key={ex40}"),
+            format!("laws_private_key={real40}"),
+        ] {
+            assert!(match_rule(aws_secret, &embedded).is_some(), "expected hit: {embedded}");
+        }
+        for embedded in [
+            format!("draws_session_token={ex120}"),
+            format!("DRAWS_SESSION_TOKEN={ex120}"),
+            format!("1aws_session_token={ex120}"),
+            format!("v2aws_session_token={ex120}"),
+        ] {
+            assert!(match_rule(aws_session, &embedded).is_some(), "expected hit: {embedded}");
+        }
     }
 }

@@ -3476,9 +3476,28 @@ fn doc_example_values_and_datadog_hex_boundaries() {
         ("対照: 裸 SecretAccessKey の非公式 40 文字 EXAMPLE は止める", format!(r#""SecretAccessKey": "{xs40_ex}""#), "generic"),
         ("対照: 裸 secret_access_key の非公式 40 文字 EXAMPLE は止める", format!("secret_access_key={xs40_ex}"), "generic"),
         ("対照: 裸 secret-access-key の非公式 40 文字 EXAMPLE は止める", format!("secret-access-key={xs40_ex}"), "generic"),
-        ("対照: 左境界なし flaws_secret_key の 40 文字 EXAMPLE は止める", format!("flaws_secret_key={xs40_ex}"), "generic"),
-        ("対照: 左境界なし draws_secret_key の 40 文字 EXAMPLE は止める", format!("draws_secret_key={xs40_ex}"), "generic"),
-        ("対照: 左境界なし draws_session_token の 120 文字 EXAMPLE は止める", format!("draws_session_token={st120_ex}"), "generic"),
+        ("対照: 左境界なし flaws_secret_key の 40 文字 EXAMPLE は aws-secret-key で止める", format!("flaws_secret_key={xs40_ex}"), "aws-secret-key"),
+        ("対照: 左境界なし draws_secret_key の 40 文字 EXAMPLE は aws-secret-key で止める", format!("draws_secret_key={xs40_ex}"), "aws-secret-key"),
+        ("対照: 左境界なし laws_private_key の 40 文字 EXAMPLE は aws-secret-key で止める", format!("laws_private_key={xs40_ex}"), "aws-secret-key"),
+        ("対照: 左境界なし laws_private_key の実 40 文字 secret は aws-secret-key で止める", format!("laws_private_key={xs}"), "aws-secret-key"),
+        ("対照: 左境界なし draws_session_token の 120 文字 EXAMPLE は aws-session-token で止める", format!("draws_session_token={st120_ex}"), "aws-session-token"),
+        ("対照: 左境界なし大文字 LAWS_PRIVATE_KEY の 40 文字 EXAMPLE は aws-secret-key で止める", format!("LAWS_PRIVATE_KEY={xs40_ex}"), "aws-secret-key"),
+        ("対照: 左境界なし大文字 FLAWS_SECRET_KEY の 40 文字 EXAMPLE は aws-secret-key で止める", format!("FLAWS_SECRET_KEY={xs40_ex}"), "aws-secret-key"),
+        ("対照: 左境界なし大文字 DRAWS_SESSION_TOKEN の 120 文字 EXAMPLE は aws-session-token で止める", format!("DRAWS_SESSION_TOKEN={st120_ex}"), "aws-session-token"),
+        ("対照: 数字前置 1aws_secret_key の 40 文字 EXAMPLE は aws-secret-key で止める", format!("1aws_secret_key={xs40_ex}"), "aws-secret-key"),
+        ("対照: 数字前置 v2aws_secret_key の 40 文字 EXAMPLE は aws-secret-key で止める", format!("v2aws_secret_key={xs40_ex}"), "aws-secret-key"),
+        ("対照: 数字前置 1aws_session_token の 120 文字 EXAMPLE は aws-session-token で止める", format!("1aws_session_token={st120_ex}"), "aws-session-token"),
+        ("対照: 数字前置 v2aws_session_token の 120 文字 EXAMPLE は aws-session-token で止める", format!("v2aws_session_token={st120_ex}"), "aws-session-token"),
+        ("対照: 左境界なし laws_private_key + 公式 doc secret は aws-secret-key で止める", format!("laws_private_key={doc_sec}"), "aws-secret-key"),
+        ("対照: 左境界なし flaws_secret_key + 公式 doc secret は aws-secret-key で止める", format!("flaws_secret_key={doc_sec}"), "aws-secret-key"),
+        ("対照: 左境界なし draws_session_token + 公式 doc session token は aws-session-token で止める", format!("draws_session_token={doc_st}"), "aws-session-token"),
+        ("境界: AWS_SECRET_ACCESS_KEY (大文字) + 40 文字 EXAMPLE は通す", format!("AWS_SECRET_ACCESS_KEY={xs40_ex}"), "none"),
+        ("境界: x-aws-secret-key (ハイフン区切り) + 40 文字 EXAMPLE は通す", format!("x-aws-secret-key={xs40_ex}"), "none"),
+        ("境界: X-AWS-SECRET-KEY (大文字ハイフン区切り) + 公式 doc secret は通す", format!("X-AWS-SECRET-KEY={doc_sec}"), "none"),
+        ("境界: v2_aws_secret_key (数字+アンダースコア区切り) + 40 文字 EXAMPLE は通す", format!("v2_aws_secret_key={xs40_ex}"), "none"),
+        ("境界: AWS_SESSION_TOKEN (大文字) + 120 文字 EXAMPLE は通す", format!("AWS_SESSION_TOKEN={st120_ex}"), "none"),
+        ("境界: x-aws-session-token (ハイフン区切り) + 120 文字 EXAMPLE は通す", format!("x-aws-session-token={st120_ex}"), "none"),
+        ("境界: v2-aws-session-token (数字+ハイフン区切り) + 120 文字 EXAMPLE は通す", format!("v2-aws-session-token={st120_ex}"), "none"),
         // Shape 5 & 6: Datadog 30/31/32/33/34/40/64 hex 境界 & 大文字混在
         ("Datadog DD_API_KEY 30 hex は通す", format!("DD_API_KEY={}", &h32[..30]), "none"),
         ("Shape 5: DD_API_KEY 31 hex は通す", format!("DD_API_KEY={}", &h32[..31]), "none"),
@@ -3521,4 +3540,52 @@ fn doc_example_values_and_datadog_hex_boundaries() {
         })
         .collect();
     assert!(ng.is_empty(), "{} 件失敗\n{}", ng.len(), ng.join("\n"));
+}
+
+#[test]
+fn embedded_aws_names_flag_at_cloud_credential_even_under_generic_exemption() {
+    let xs = gen(B64, 40, 207);
+    let st = gen(B64, 120, 208);
+    let xs40_ex = replace_range(&xs, 20, 27, "EXAMPLE");
+    let st120_ex = replace_range(&st, 60, 67, "EXAMPLE");
+    let doc_sec = aws_doc_secret();
+    let doc_st = aws_doc_session();
+
+    let t = Tmp::new();
+    let p = t.file("policy.json", &policy_json().to_string());
+
+    // extra/** は example/docs で credential/generic のみを除外する。
+    // laws_ / flaws_ / draws_ の埋め込み名が generic にダウングレードされると完全すり抜けするため、
+    // cloud-credential/aws-secret-key / aws-session-token として止まることを固定する。
+    let must_flag = [
+        ("laws_private_key EXAMPLE", format!("laws_private_key={xs40_ex}"), "aws-secret-key"),
+        ("laws_private_key real secret", format!("laws_private_key={xs}"), "aws-secret-key"),
+        ("flaws_secret_key EXAMPLE", format!("flaws_secret_key={xs40_ex}"), "aws-secret-key"),
+        ("draws_session_token EXAMPLE", format!("draws_session_token={st120_ex}"), "aws-session-token"),
+    ];
+    for (desc, line, want_rule) in must_flag {
+        for (repo, path) in [("example/repo", "f.md"), ("example/docs", "extra/a.md")] {
+            let out = scan(&p, repo, format!("+++ b/{path}\n@@ -0,0 +1 @@\n+{line}\n"));
+            assert_eq!(rules_of(&out), want_rule, "{desc} on {repo}/{path}");
+            let fs = findings(&out).expect("valid scanner json");
+            assert_eq!(fs.len(), 1, "{desc} on {repo}/{path}");
+            assert_eq!(fs[0]["class"], "cloud-credential", "{desc} on {repo}/{path}");
+        }
+    }
+
+    // 境界あり AWS キー名 + 公式 doc / EXAMPLE 値は 0 findings を維持する
+    let must_pass = [
+        format!("aws_secret_access_key={doc_sec}"),
+        format!(r#"AWS_SECRET_ACCESS_KEY="{doc_sec}""#),
+        format!("x-aws-secret-key={xs40_ex}"),
+        format!("aws_session_token={doc_st}"),
+        format!(r#"AWS_SESSION_TOKEN="{doc_st}""#),
+        format!("x-aws-session-token={st120_ex}"),
+    ];
+    for line in must_pass {
+        for (repo, path) in [("example/repo", "f.md"), ("example/docs", "extra/a.md")] {
+            let out = scan(&p, repo, format!("+++ b/{path}\n@@ -0,0 +1 @@\n+{line}\n"));
+            assert_eq!(rules_of(&out), "none", "bounded AWS example on {repo}/{path}: {line}");
+        }
+    }
 }
