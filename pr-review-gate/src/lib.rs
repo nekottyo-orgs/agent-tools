@@ -2955,7 +2955,7 @@ mod tests {
     }
 
     #[test]
-    fn match_head_commit_api_user_failure_denies_pinned_unavailable() {
+    fn match_head_commit_viewer_failure_denies_pinned_unavailable() {
         let t = test_env();
         let sha = "0123456789abcdef0123456789abcdef01234567";
         let gh = FnGh(move |args: &[String]| {
@@ -2995,7 +2995,7 @@ mod tests {
             events("deny", "self_review_pinned_unavailable")
         );
 
-        // Without pinned SHA, api user failure fails open (allow)
+        // Without pinned SHA, viewer lookup failure fails open (allow)
         assert_eq!(
             run(
                 &t.env,
