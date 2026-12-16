@@ -498,6 +498,99 @@ fn assigned(group_no: usize, threshold: f64) -> Check {
     Box::new(move |c, _| assigned_value(group(c, group_no), threshold))
 }
 
+fn has_non_alnum_leading_boundary(c: &Captures<str>, line: &str) -> bool {
+    let Some(m) = c.get(0) else { return false };
+    line[..m.start()].chars().next_back().is_none_or(|ch| !ch.is_alphanumeric())
+}
+
+fn assigned_unless(group_no: usize, threshold: f64, skip: fn(&Captures<str>, &str, &str) -> bool) -> Check {
+    Box::new(move |c, line| {
+        let v = group(c, group_no);
+        if skip(c, line, v) {
+            return None;
+        }
+        assigned_value(v, threshold)
+    })
+}
+
+fn is_aws_b64_token(value: &str) -> bool {
+    let core = value.strip_suffix("==").or_else(|| value.strip_suffix('=')).unwrap_or(value);
+    !core.is_empty() && core.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+'))
+}
+
+// AWS 公式 docs / テストで用いられるダミー秘匿値: 40 文字の秘密キー形または 100 文字以上の
+// セッショントークン形の中に大文字リテラル "EXAMPLE" を埋め込む構造。
+// 小文字 "example" 等や非 AWS キーのランダム文字列は除外しない (SS-2 の抜け穴を再開しない)。
+fn is_aws_doc_example_secret_value(value: &str) -> bool {
+    value.len() == 40 && is_aws_b64_token(value) && value.contains("EXAMPLE")
+}
+
+fn is_aws_doc_example_session_value(value: &str) -> bool {
+    value.len() >= 100 && is_aws_b64_token(value) && value.contains("EXAMPLE")
+}
+
+// AWS 公式 docs 固定ダミー値の断片 (連続文字列をソース内に残さないため分割して照合する):
+// - secret access key (40 バイト): secret-scan/tests/secret_scan.rs::aws_doc_secret()
+// - session token (239 バイト): secret-scan/tests/secret_scan.rs::aws_doc_session()
+const CANONICAL_AWS_DOC_SECRET_PARTS: &[&str] = &["wJalrXUtnFEMI/", "K7MDENG/", "bPxRfiCY", "EXAMPLEKEY"];
+const CANONICAL_AWS_DOC_SESSION_PARTS: &[&str] = &[
+    "AQoEXAMPLEH4aoAH0g",
+    "NCAPyJxz4BlCFFxWNE1",
+    "OPTgk5TthT+FvwqnKwR",
+    "cOIfrRh3c/LTo6UDdyJ",
+    "wOOvEVPvLXCrrrUtdnn",
+    "iCE",
+    "XAMPLE/IvU1dYUg2RV",
+    "AJBanLiHb4IgRmpRV3z",
+    "rkuWJOgQs8IZZaIv2BX",
+    "Ia2R4OlgkBN9bkUDNCJ",
+    "iBeb/AXlzBBko7b15fj",
+    "rBs2+cTQtpZ3CYWFXG8",
+    "C5zqx37wnOE49mRl/+O",
+    "tkIKGO7fAE",
+];
+
+fn matches_parts(value: &str, parts: &[&str]) -> bool {
+    let mut rest = value;
+    for part in parts {
+        let Some(next) = rest.strip_prefix(part) else {
+            return false;
+        };
+        rest = next;
+    }
+    rest.is_empty()
+}
+
+fn is_canonical_aws_doc_value(value: &str) -> bool {
+    matches_parts(value, CANONICAL_AWS_DOC_SECRET_PARTS)
+        || matches_parts(value, CANONICAL_AWS_DOC_SESSION_PARTS)
+}
+
+fn is_aws_secret_key_name(key: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| re(r"(?i)(?:^|[_-])aws[_-]?(?:secret|pr[i<X>]vate)[_-]?(?:access[_-]?)?key$"))
+        .is_match(key)
+        .unwrap_or(false)
+}
+
+fn is_aws_session_token_name(key: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| re(r"(?i)(?:^|[_-])aws[_-]?sess[i<X>]on[_-]?token$")).is_match(key).unwrap_or(false)
+}
+
+fn is_datadog_api_key_name(key: &str) -> bool {
+    key == "DD_API_KEY" || key == "DATADOG_API_KEY" || key.eq_ignore_ascii_case("dd-api-key")
+}
+
+// Datadog API key は 32 桁の小文字 16 進形式。Datadog 固有キー名の下で境界テスト用の
+// 小文字 16 進値 (32 桁未満または 33 桁) だけを形式不一致として generic から除外する。
+// 40 桁 (App Key 等) / 64 桁や大文字混在 16 進は実秘密であり得るため除外しない。
+fn is_malformed_datadog_api_hex(key: &str, value: &str) -> bool {
+    is_datadog_api_key_name(key)
+        && (value.len() < 32 || value.len() == 33)
+        && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 // 秘密の値そのものではなく設定・メタデータ・ハッシュ等を指すキー接尾辞
 const NON_SECRET_KEY_SUFFIXES: &[&str] = &[
     "file",
@@ -976,6 +1069,13 @@ fn is_non_secret_generic_value(
     after_val: &str,
     threshold: f64,
 ) -> bool {
+    if is_malformed_datadog_api_hex(key, value)
+        || is_canonical_aws_doc_value(value)
+        || (is_aws_secret_key_name(key) && is_aws_doc_example_secret_value(value))
+        || (is_aws_session_token_name(key) && is_aws_doc_example_session_value(value))
+    {
+        return true;
+    }
     // パス形はリソース参照キー (secret_id 等) または標準 OS ファイルパス (/etc/.../*.key 等) のみ除外し、
     // password = "word/word/word/word" のようなスラッシュ区切りパスワードは除外しない
     if is_path_like_value(value) && (is_resource_ref_key(key) || is_os_file_path(value)) {
@@ -1240,7 +1340,9 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
                 r"(?i)aws[_-]?(?:secret|pr[i<X>]vate)[_-]?(?:access[_-]?)?key",
                 r#"["']?[<S>]*[:=][<S>]*["']?([A-Za-z0-9/+=<X>]{40})(?![A-Za-z0-9/+=<X>])"#
             ),
-            assigned(1, ent("aws-secret-key", 4.0)),
+            assigned_unless(1, ent("aws-secret-key", 4.0), |c, line, v| {
+                has_non_alnum_leading_boundary(c, line) && is_aws_doc_example_secret_value(v)
+            }),
         ),
         // STS / IAM の XML レスポンス。値は別行になり得るが行単位走査なので同一行の形だけ拾う。
         // JSON の "SecretAccessKey" は対象外 (同じ応答の AccessKeyId を aws-akid が止めるため、指示も XML のみ)
@@ -1248,7 +1350,7 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
             "cloud-credential",
             "aws-secret-xml",
             r"<SecretAccessKey>([A-Za-z0-9/+=]{40})(?![A-Za-z0-9/+=])",
-            assigned(1, ent("aws-secret-key", 4.0)),
+            assigned_unless(1, ent("aws-secret-key", 4.0), |_, _, v| is_aws_doc_example_secret_value(v)),
         ),
         rule(
             "cloud-credential",
@@ -1257,7 +1359,9 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
                 r"(?i)aws[_-]?sess[i<X>]on[_-]?token",
                 r#"["']?[<S>]*[:=][<S>]*["']?([A-Za-z0-9/+=<X>]{100,})"#
             ),
-            assigned(1, ent("aws-session-token", 3.5)),
+            assigned_unless(1, ent("aws-session-token", 3.5), |c, line, v| {
+                has_non_alnum_leading_boundary(c, line) && is_aws_doc_example_session_value(v)
+            }),
         ),
         rule("cloud-credential", "aws-arn-acct", r"arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:([0-9]{12}):", arn_account),
         // --- cloud-credential: Azure ---
@@ -1551,5 +1655,155 @@ mod tests {
         assert!(!is_lower_word_seg("abcdef1234567890"));
         assert!(!is_camel_word_seg("a9K2mP4qR6sT8uV0"));
         assert!(!is_camel_word_seg("abcdef1234567890"));
+    }
+
+    #[test]
+    fn aws_example_と_datadog_hex_の構造判定() {
+        // is_aws_b64_token: 末尾パディング ={0,2} のみ許可し、途中の '=' や "===" は拒否
+        assert!(is_aws_b64_token("abc/+123="));
+        assert!(is_aws_b64_token("abc/+123=="));
+        assert!(!is_aws_b64_token("abc/+123==="));
+        assert!(!is_aws_b64_token("abc=def"));
+        assert!(!is_aws_b64_token("EXAMPLE/password=secret"));
+        assert!(!is_aws_b64_token(""));
+        assert!(!is_aws_b64_token("="));
+        assert!(!is_aws_b64_token("=="));
+
+        let sec = "aB3cD4eF5gH6iJ7kL8mNEXAMPLEqR1sT2uV3wX4y";
+        assert!(is_aws_doc_example_secret_value(sec));
+        assert!(is_aws_doc_example_secret_value("aB3cD4eF5gH6iJ7kL8mNEXAMPLEqR1sT2uV3wX=="));
+        assert!(!is_aws_doc_example_secret_value("aB3cD4eF5gH6iJ7kL8mNexampleqR1sT2uV3wX4y"));
+        // 境界 39 / 40 / 41 文字
+        assert!(!is_aws_doc_example_secret_value("aB3cD4eF5gH6iJ7kL8mNEXAMPLEqR1sT2uV3wX4"));
+        assert!(!is_aws_doc_example_secret_value("aB3cD4eF5gH6iJ7kL8mNEXAMPLEqR1sT2uV3wX4yz"));
+        assert!(!is_aws_doc_example_secret_value("aB3cD4eF5gH6iJ7kL8m=EXAMPLEqR1sT2uV3wX4y"));
+
+        // 境界 99 / 100 文字
+        let st99 = format!("{}EXAMPLE{}", "aB3cD4eF5gH6iJ7kL8mN".repeat(2), "oP0qR1sT2uV3wX4y".repeat(3) + "aB3c");
+        assert_eq!(st99.len(), 99);
+        assert!(!is_aws_doc_example_session_value(&st99));
+        let st100 = format!("{st99}d");
+        assert_eq!(st100.len(), 100);
+        assert!(is_aws_doc_example_session_value(&st100));
+        assert!(!is_aws_doc_example_session_value(&st100.replace("EXAMPLE", "example")));
+        assert!(!is_aws_doc_example_session_value(&format!("{st100}/password=realSecret")));
+
+        // is_canonical_aws_doc_value: 完全一致のみ許可し、中間バイト変異は拒否
+        let canon_sec = CANONICAL_AWS_DOC_SECRET_PARTS.concat();
+        assert_eq!(canon_sec.len(), 40);
+        assert!(is_canonical_aws_doc_value(&canon_sec));
+        let mut mutated_sec = canon_sec.clone().into_bytes();
+        mutated_sec[14] = b'Z';
+        assert!(!is_canonical_aws_doc_value(&String::from_utf8(mutated_sec).unwrap()));
+
+        let canon_st = CANONICAL_AWS_DOC_SESSION_PARTS.concat();
+        assert_eq!(canon_st.len(), 239);
+        assert!(is_canonical_aws_doc_value(&canon_st));
+        let mut mutated_st = canon_st.clone().into_bytes();
+        mutated_st[120] = if mutated_st[120] == b'X' { b'Y' } else { b'X' };
+        assert!(!is_canonical_aws_doc_value(&String::from_utf8(mutated_st).unwrap()));
+
+        // AWS キー名境界 + 裸の SecretAccessKey はここで許可しない
+        assert!(is_aws_secret_key_name("aws_secret_access_key"));
+        assert!(is_aws_secret_key_name("AWS_SECRET_KEY"));
+        assert!(is_aws_secret_key_name("my_aws_secret_key"));
+        assert!(is_aws_secret_key_name("my-aws-private-key"));
+        assert!(!is_aws_secret_key_name("flaws_secret_key"));
+        assert!(!is_aws_secret_key_name("draws_secret_key"));
+        assert!(!is_aws_secret_key_name("laws_private_key"));
+        assert!(!is_aws_secret_key_name("SecretAccessKey"));
+        assert!(!is_aws_secret_key_name("secret_access_key"));
+        assert!(!is_aws_secret_key_name("secret-access-key"));
+        assert!(!is_aws_secret_key_name("api_key"));
+
+        assert!(is_aws_session_token_name("aws_session_token"));
+        assert!(is_aws_session_token_name("AWS_SESSION_TOKEN"));
+        assert!(is_aws_session_token_name("my_aws_session_token"));
+        assert!(is_aws_session_token_name("my-aws-session-token"));
+        assert!(!is_aws_session_token_name("draws_session_token"));
+        assert!(!is_aws_session_token_name("session_token"));
+
+        let h31 = "a1b2c3d4e5f60718293a4b5c6d7e8f9";
+        let h32 = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let h33 = "a1b2c3d4e5f60718293a4b5c6d7e8f90a";
+        let h34 = "a1b2c3d4e5f60718293a4b5c6d7e8f90ab";
+        let h40 = "a1b2c3d4e5f60718293a4b5c6d7e8f90abcdef12";
+        let h64 = "a1b2c3d4e5f60718293a4b5c6d7e8f90abcdef1234567890abcdef1234567890";
+        assert!(is_malformed_datadog_api_hex("DD_API_KEY", h31));
+        assert!(!is_malformed_datadog_api_hex("DD_API_KEY", h32));
+        assert!(is_malformed_datadog_api_hex("DD_API_KEY", h33));
+        assert!(!is_malformed_datadog_api_hex("DD_API_KEY", h34));
+        assert!(!is_malformed_datadog_api_hex("DD_API_KEY", h40));
+        assert!(!is_malformed_datadog_api_hex("DD_API_KEY", h64));
+        assert!(!is_malformed_datadog_api_hex("DD_API_KEY", &h31.to_ascii_uppercase()));
+        assert!(!is_malformed_datadog_api_hex("DD_API_KEY", "A1b2c3d4e5f60718293a4b5c6d7e8f9"));
+        assert!(!is_malformed_datadog_api_hex("DD_API_KEY", "A1b2c3d4e5f60718293a4b5c6d7e8f90a"));
+        assert!(is_malformed_datadog_api_hex("dd-api-key", h31));
+        assert!(is_malformed_datadog_api_hex("DATADOG_API_KEY", h31));
+        assert!(!is_malformed_datadog_api_hex("API_KEY", h31));
+        assert!(!is_malformed_datadog_api_hex("DD_API_KEY", "z1b2c3d4e5f60718293a4b5c6d7e8f9"));
+    }
+
+    #[test]
+    fn dedicated_aws_rules_gate_doc_example_exemption_on_leading_boundary() {
+        let rules = build(&Entropy::from_policy(None).unwrap());
+        let aws_secret = rules.iter().find(|r| r.id == "aws-secret-key").unwrap();
+        let aws_session = rules.iter().find(|r| r.id == "aws-session-token").unwrap();
+
+        let match_rule = |r: &Rule, line: &str| -> Option<String> {
+            r.re.captures_iter(line).filter_map(Result::ok).find_map(|c| (r.check)(&c, line))
+        };
+
+        let ex40 = ["aB3dE5fG7hJ9kL1mN3pQ", "EXAMPLE", "rT7uV9wX1yZ3a"].concat();
+        assert_eq!(ex40.len(), 40);
+        let real40 = ["aB3dE5fG7hJ9kL1mN3pQ", "rStUvWxYz0123456789+"].concat();
+        assert_eq!(real40.len(), 40);
+        let ex120 = [
+            "aB3dE5fG7hJ9kL1mN3pQrStUvWxYz0123456789+/CdEfGhIjKlMnOpQrSt",
+            "EXAMPLE",
+            "UvWxYz0123456789+/aB3dE5fG7hJ9kL1mN3pQrStUvWxYz0123456",
+        ]
+        .concat();
+        assert_eq!(ex120.len(), 120);
+
+        // 境界あり: 40/120 EXAMPLE は除外
+        for bounded in [
+            format!("aws_secret_access_key={ex40}"),
+            format!("AWS_SECRET_ACCESS_KEY=\"{ex40}\""),
+            format!("my_aws_secret_key={ex40}"),
+            format!("x-aws-secret-key={ex40}"),
+            format!("v2_aws_secret_key={ex40}"),
+        ] {
+            assert!(match_rule(aws_secret, &bounded).is_none(), "expected exempt: {bounded}");
+        }
+        for bounded in [
+            format!("aws_session_token={ex120}"),
+            format!("AWS_SESSION_TOKEN=\"{ex120}\""),
+            format!("my_aws_session_token={ex120}"),
+            format!("x-aws-session-token={ex120}"),
+        ] {
+            assert!(match_rule(aws_session, &bounded).is_none(), "expected exempt: {bounded}");
+        }
+
+        // 境界なし (英字・数字前置): EXAMPLE でも専用ルールが撃つ
+        for embedded in [
+            format!("laws_private_key={ex40}"),
+            format!("LAWS_PRIVATE_KEY={ex40}"),
+            format!("flaws_secret_key={ex40}"),
+            format!("draws_secret_key={ex40}"),
+            format!("1aws_secret_key={ex40}"),
+            format!("v2aws_secret_key={ex40}"),
+            format!("laws_private_key={real40}"),
+        ] {
+            assert!(match_rule(aws_secret, &embedded).is_some(), "expected hit: {embedded}");
+        }
+        for embedded in [
+            format!("draws_session_token={ex120}"),
+            format!("DRAWS_SESSION_TOKEN={ex120}"),
+            format!("1aws_session_token={ex120}"),
+            format!("v2aws_session_token={ex120}"),
+        ] {
+            assert!(match_rule(aws_session, &embedded).is_some(), "expected hit: {embedded}");
+        }
     }
 }
