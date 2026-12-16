@@ -262,6 +262,12 @@ if [ "$sub1" = "api" ] && [ "$sub2" = "user" ]; then
 fi
 
 if [ "$sub1" = "api" ] && [ "$sub2" = "graphql" ]; then
+  for a in "$@"; do
+    if [ "$a" = "query={viewer{login}}" ]; then
+      printf '%s\n' "${STUB_API_USER:-me}"
+      exit 0
+    fi
+  done
   printf '%s\n' "${STUB_GRAPHQL_OUT:-0}"
   exit 0
 fi
