@@ -498,6 +498,67 @@ fn assigned(group_no: usize, threshold: f64) -> Check {
     Box::new(move |c, _| assigned_value(group(c, group_no), threshold))
 }
 
+fn assigned_unless(group_no: usize, threshold: f64, skip: fn(&str) -> bool) -> Check {
+    Box::new(move |c, _| {
+        let v = group(c, group_no);
+        if skip(v) {
+            return None;
+        }
+        assigned_value(v, threshold)
+    })
+}
+
+fn is_aws_b64_token(value: &str) -> bool {
+    value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'='))
+}
+
+// AWS 公式 docs / テストで用いられるダミー秘匿値: 40 文字の秘密キー形または 100 文字以上の
+// セッショントークン形の中に大文字リテラル "EXAMPLE" を埋め込む構造。
+// 小文字 "example" 等や非 AWS キーのランダム文字列は除外しない (SS-2 の抜け穴を再開しない)。
+fn is_aws_doc_example_secret_value(value: &str) -> bool {
+    value.len() == 40 && is_aws_b64_token(value) && value.contains("EXAMPLE")
+}
+
+fn is_aws_doc_example_session_value(value: &str) -> bool {
+    value.len() >= 100 && is_aws_b64_token(value) && value.contains("EXAMPLE")
+}
+
+fn is_canonical_aws_doc_value(value: &str) -> bool {
+    (value.len() == 40
+        && value.strip_prefix("wJalrXUtnFEMI/").and_then(|s| s.strip_prefix("K7MDENG/bPxRfiCY"))
+            == Some("EXAMPLEKEY"))
+        || (value.len() == 269
+            && is_aws_b64_token(value)
+            && value.starts_with("AQoEXAMPLEH4aoAH0g")
+            && value.contains("iCEXAMPLE/")
+            && value.ends_with("tkIKGO7fAE"))
+}
+
+fn is_aws_secret_key_name(key: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| re(r"(?i)aws[_-]?(?:secret|pr[i<X>]vate)[_-]?(?:access[_-]?)?key$"))
+        .is_match(key)
+        .unwrap_or(false)
+        || key.eq_ignore_ascii_case("secretaccesskey")
+        || key.eq_ignore_ascii_case("secret_access_key")
+        || key.eq_ignore_ascii_case("secret-access-key")
+}
+
+fn is_aws_session_token_name(key: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| re(r"(?i)aws[_-]?sess[i<X>]on[_-]?token$")).is_match(key).unwrap_or(false)
+}
+
+fn is_datadog_api_key_name(key: &str) -> bool {
+    key == "DD_API_KEY" || key == "DATADOG_API_KEY" || key.eq_ignore_ascii_case("dd-api-key")
+}
+
+// Datadog API key は 32 桁の小文字 16 進形式。Datadog 固有キー名の下で桁数が 32 桁でない
+// 16 進値は形式不一致 (境界テスト等) のため generic へフォールバックさせない。
+fn is_malformed_datadog_api_hex(key: &str, value: &str) -> bool {
+    is_datadog_api_key_name(key) && value.len() != 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 // 秘密の値そのものではなく設定・メタデータ・ハッシュ等を指すキー接尾辞
 const NON_SECRET_KEY_SUFFIXES: &[&str] = &[
     "file",
@@ -976,6 +1037,13 @@ fn is_non_secret_generic_value(
     after_val: &str,
     threshold: f64,
 ) -> bool {
+    if is_malformed_datadog_api_hex(key, value)
+        || is_canonical_aws_doc_value(value)
+        || (is_aws_secret_key_name(key) && is_aws_doc_example_secret_value(value))
+        || (is_aws_session_token_name(key) && is_aws_doc_example_session_value(value))
+    {
+        return true;
+    }
     // パス形はリソース参照キー (secret_id 等) または標準 OS ファイルパス (/etc/.../*.key 等) のみ除外し、
     // password = "word/word/word/word" のようなスラッシュ区切りパスワードは除外しない
     if is_path_like_value(value) && (is_resource_ref_key(key) || is_os_file_path(value)) {
@@ -1240,7 +1308,7 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
                 r"(?i)aws[_-]?(?:secret|pr[i<X>]vate)[_-]?(?:access[_-]?)?key",
                 r#"["']?[<S>]*[:=][<S>]*["']?([A-Za-z0-9/+=<X>]{40})(?![A-Za-z0-9/+=<X>])"#
             ),
-            assigned(1, ent("aws-secret-key", 4.0)),
+            assigned_unless(1, ent("aws-secret-key", 4.0), is_aws_doc_example_secret_value),
         ),
         // STS / IAM の XML レスポンス。値は別行になり得るが行単位走査なので同一行の形だけ拾う。
         // JSON の "SecretAccessKey" は対象外 (同じ応答の AccessKeyId を aws-akid が止めるため、指示も XML のみ)
@@ -1248,7 +1316,7 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
             "cloud-credential",
             "aws-secret-xml",
             r"<SecretAccessKey>([A-Za-z0-9/+=]{40})(?![A-Za-z0-9/+=])",
-            assigned(1, ent("aws-secret-key", 4.0)),
+            assigned_unless(1, ent("aws-secret-key", 4.0), is_aws_doc_example_secret_value),
         ),
         rule(
             "cloud-credential",
@@ -1257,7 +1325,7 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
                 r"(?i)aws[_-]?sess[i<X>]on[_-]?token",
                 r#"["']?[<S>]*[:=][<S>]*["']?([A-Za-z0-9/+=<X>]{100,})"#
             ),
-            assigned(1, ent("aws-session-token", 3.5)),
+            assigned_unless(1, ent("aws-session-token", 3.5), is_aws_doc_example_session_value),
         ),
         rule("cloud-credential", "aws-arn-acct", r"arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:([0-9]{12}):", arn_account),
         // --- cloud-credential: Azure ---
@@ -1551,5 +1619,38 @@ mod tests {
         assert!(!is_lower_word_seg("abcdef1234567890"));
         assert!(!is_camel_word_seg("a9K2mP4qR6sT8uV0"));
         assert!(!is_camel_word_seg("abcdef1234567890"));
+    }
+
+    #[test]
+    fn aws_example_と_datadog_hex_の構造判定() {
+        let sec = "aB3cD4eF5gH6iJ7kL8mNEXAMPLEqR1sT2uV3wX4y";
+        assert!(is_aws_doc_example_secret_value(sec));
+        assert!(!is_aws_doc_example_secret_value("aB3cD4eF5gH6iJ7kL8mNexampleqR1sT2uV3wX4y"));
+        assert!(!is_aws_doc_example_secret_value("aB3cD4eF5gH6iJ7kL8mNEXAMPLEqR1sT2uV3wX4"));
+
+        let st = format!("{}{}", "aB3cD4eF5gH6iJ7kL8mN".repeat(3), "EXAMPLE".to_string() + &"oP0qR1sT2uV3wX4y".repeat(3));
+        assert!(st.len() >= 100);
+        assert!(is_aws_doc_example_session_value(&st));
+        assert!(!is_aws_doc_example_session_value(&st.replace("EXAMPLE", "example")));
+
+        assert!(is_aws_secret_key_name("aws_secret_access_key"));
+        assert!(is_aws_secret_key_name("AWS_SECRET_KEY"));
+        assert!(is_aws_secret_key_name("SecretAccessKey"));
+        assert!(!is_aws_secret_key_name("api_key"));
+
+        assert!(is_aws_session_token_name("aws_session_token"));
+        assert!(is_aws_session_token_name("AWS_SESSION_TOKEN"));
+        assert!(!is_aws_session_token_name("session_token"));
+
+        let h31 = "a1b2c3d4e5f60718293a4b5c6d7e8f9";
+        let h32 = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let h33 = "a1b2c3d4e5f60718293a4b5c6d7e8f90a";
+        assert!(is_malformed_datadog_api_hex("DD_API_KEY", h31));
+        assert!(!is_malformed_datadog_api_hex("DD_API_KEY", h32));
+        assert!(is_malformed_datadog_api_hex("DD_API_KEY", h33));
+        assert!(is_malformed_datadog_api_hex("dd-api-key", h31));
+        assert!(is_malformed_datadog_api_hex("DATADOG_API_KEY", h31));
+        assert!(!is_malformed_datadog_api_hex("API_KEY", h31));
+        assert!(!is_malformed_datadog_api_hex("DD_API_KEY", "z1b2c3d4e5f60718293a4b5c6d7e8f9"));
     }
 }

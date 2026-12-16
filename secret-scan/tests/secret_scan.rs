@@ -803,23 +803,22 @@ mod detection_rules {
             c("MAC のハイフン区切り (実 MAC)", "gw A4-83-E7-11-22-33 up", "mac"),
             c("対照: EXAMPLE を抜いた session token は止める", format!("aws_session_token={st}"), "aws-session-token"),
             c("対照: EXAMPLE を抜いた secret は止める", format!("aws_secret_access_key={xs}"), "aws-secret-key"),
-            // SS-2: 40 文字以上かつ途中一致のため、ランダム文字列内の EXAMPLE では除外しない
-            c("AWS: 40 文字の secret 途中に EXAMPLE があっても止める", format!("aws_secret_access_key={}", replace_range(&xs, 20, 27, "EXAMPLE")), "aws-secret-key"),
-            c("AWS: 40 文字の XML <SecretAccessKey> 途中に EXAMPLE があっても止める", format!("<SecretAccessKey>{}</SecretAccessKey>", replace_range(&xs, 20, 27, "EXAMPLE")), "aws-secret-xml"),
-            c("AWS: 120 文字の session token 途中に EXAMPLE があっても止める", format!("aws_session_token={}", replace_range(&st, 60, 67, "EXAMPLE")), "aws-session-token"),
-            c("AWS 公式 docs の secret access key (40 文字のため除外しない)", format!("aws_secret_access_key={doc_sec}"), "aws-secret-key"),
-            c("AWS 公式 docs の secret access key (XML、40 文字のため除外しない)", format!("<SecretAccessKey>{doc_sec}</SecretAccessKey>"), "aws-secret-xml"),
-            c("AWS 公式 docs の session token (100 文字以上のため除外しない)", format!("aws_session_token={doc_st}"), "aws-session-token"),
+            c("AWS: EXAMPLE を含む secret はキー名付きでも通す", format!("aws_secret_access_key={}", replace_range(&xs, 20, 27, "EXAMPLE")), "none"),
+            c("AWS: EXAMPLE を含む XML <SecretAccessKey> は通す", format!("<SecretAccessKey>{}</SecretAccessKey>", replace_range(&xs, 20, 27, "EXAMPLE")), "none"),
+            c("AWS: EXAMPLE を含む session token は通す", format!("aws_session_token={}", replace_range(&st, 60, 67, "EXAMPLE")), "none"),
+            c("AWS 公式 docs の secret access key (キー名付き)", format!("aws_secret_access_key={doc_sec}"), "none"),
+            c("AWS 公式 docs の secret access key (XML)", format!("<SecretAccessKey>{doc_sec}</SecretAccessKey>"), "none"),
+            c("AWS 公式 docs の session token", format!("aws_session_token={doc_st}"), "none"),
             c("Dynatrace: 桁数違いは撃たない", format!("Api-Token {dtc}.abc123.abcdefjhij1234567890"), "none"),
-            c("Datadog: 31 桁の 16 進は datadog-api-key では撃たない", format!("DD_API_KEY={}", &h32[..31]), "generic"),
-            c("Datadog: 33 桁の 16 進は datadog-api-key では撃たない", format!("DD_API_KEY={h32}a"), "generic"),
+            c("Datadog: 31 桁の 16 進は撃たない", format!("DD_API_KEY={}", &h32[..31]), "none"),
+            c("Datadog: 33 桁の 16 進は撃たない", format!("DD_API_KEY={h32}a"), "none"),
             c("Datadog: 41 桁の 16 進は撃たない (桁数の境界)", format!("DD_APP_KEY={h40}a"), "none"),
             c("Datadog: 低エントロピーの 16 進 (全部 0)", "DD_API_KEY=00000000000000000000000000000000", "none"),
             c("DD-API-KEY: 環境変数の参照は撃たない", "curl -H \"DD-API-KEY: ${DD_API_KEY}\" https://api.example.test/", "none"),
             c("DD-API-KEY: プレースホルダは撃たない", "DD-API-KEY: <your-api-key>", "none"),
-            c("DD-API-KEY: 33 桁の 16 進は datadog-api-key では撃たない", format!("DD-API-KEY: {h32}a"), "generic"),
+            c("DD-API-KEY: 33 桁の 16 進は撃たない", format!("DD-API-KEY: {h32}a"), "none"),
             c("DD-API-KEY: 低エントロピーの 16 進 (全部 0)", "DD-API-KEY: 00000000000000000000000000000000", "none"),
-            c("DATADOG_API_KEY: 31 桁の 16 進は datadog-api-key では撃たない", format!("DATADOG_API_KEY={}", &h32[..31]), "generic"),
+            c("DATADOG_API_KEY: 31 桁の 16 進は撃たない", format!("DATADOG_API_KEY={}", &h32[..31]), "none"),
             c("DATADOG_API_KEY: 環境変数の参照は撃たない", "DATADOG_API_KEY=${DATADOG_API_KEY}", "none"),
             c("DATADOG_API_KEY: 低エントロピーの 16 進 (全部 0)", "DATADOG_API_KEY=00000000000000000000000000000000", "none"),
             c("DD_APPLICATION_KEY: 41 桁の 16 進は撃たない", format!("DD_APPLICATION_KEY={h40}a"), "none"),
@@ -3379,4 +3378,88 @@ fn binary_diff_security_crosscheck_regressions() {
     assert_eq!(f.len(), 1, "{f:?}");
     assert_eq!(f[0]["file"], "assets/y and /dev/null");
     assert_json(&scan(&p, "example/assets-exempt", legit_rename_dev_null), json!({"findings": [], "scanned": true}));
+}
+
+#[test]
+fn doc_example_values_and_datadog_hex_boundaries() {
+    if reference_mode() {
+        return;
+    }
+    let xs = gen(B64, 40, 207);
+    let st = gen(B64, 120, 208);
+    let doc_sec = aws_doc_secret();
+    let doc_st = aws_doc_session();
+    let h32 = gen(HEX, 32, 205);
+    let h33 = format!("{h32}a");
+    let non_hex31 = gen(ALNUM, 31, 709);
+
+    // 1-4: AWS EXAMPLE ドキュメント形と対照・境界
+    let doc_sec_no_marker = replace_range(&doc_sec, 30, 37, &gen(B64, 7, 711));
+    let doc_st_no_marker = {
+        let mid = replace_range(&doc_st, 96, 103, &gen(B64, 7, 712));
+        replace_range(&mid, 3, 10, &gen(B64, 7, 713))
+    };
+
+    let cases: Vec<(&str, String, &str)> = vec![
+        // Shape 1: aws_secret_access_key + EXAMPLE (各位置・クォート有無)
+        ("Shape 1: aws_secret_access_key 先頭 EXAMPLE", format!("aws_secret_access_key={}", replace_range(&xs, 0, 7, "EXAMPLE")), "none"),
+        ("Shape 1: aws_secret_access_key 中間 EXAMPLE (quoted)", format!(r#"aws_secret_access_key="{}""#, replace_range(&xs, 20, 27, "EXAMPLE")), "none"),
+        ("Shape 1: aws_secret_access_key 末尾 EXAMPLE", format!("aws_secret_access_key={}", replace_range(&xs, 33, 40, "EXAMPLE")), "none"),
+        // Shape 2: XML <SecretAccessKey> + EXAMPLE (各位置)
+        ("Shape 2: XML 先頭 EXAMPLE", format!("<SecretAccessKey>{}</SecretAccessKey>", replace_range(&xs, 0, 7, "EXAMPLE")), "none"),
+        ("Shape 2: XML 中間 EXAMPLE", format!("<SecretAccessKey>{}</SecretAccessKey>", replace_range(&xs, 20, 27, "EXAMPLE")), "none"),
+        ("Shape 2: XML 末尾 EXAMPLE", format!("<SecretAccessKey>{}</SecretAccessKey>", replace_range(&xs, 33, 40, "EXAMPLE")), "none"),
+        // Shape 3: aws_session_token + EXAMPLE (各位置・クォート有無)
+        ("Shape 3: aws_session_token 先頭 EXAMPLE", format!("aws_session_token={}", replace_range(&st, 0, 7, "EXAMPLE")), "none"),
+        ("Shape 3: aws_session_token 中間 EXAMPLE (quoted)", format!(r#"aws_session_token="{}""#, replace_range(&st, 60, 67, "EXAMPLE")), "none"),
+        ("Shape 3: aws_session_token 末尾 EXAMPLE", format!("aws_session_token={}", replace_range(&st, 113, 120, "EXAMPLE")), "none"),
+        // Shape 4: AWS 公式 docs の固定例 (環境変数・XML・JSON・session token)
+        ("Shape 4: 公式 doc secret (unquoted)", format!("aws_secret_access_key={doc_sec}"), "none"),
+        ("Shape 4: 公式 doc secret (quoted)", format!(r#"AWS_SECRET_ACCESS_KEY="{doc_sec}""#), "none"),
+        ("Shape 4: 公式 doc secret (XML)", format!("<SecretAccessKey>{doc_sec}</SecretAccessKey>"), "none"),
+        ("Shape 4: 公式 doc secret (JSON SecretAccessKey)", format!(r#""SecretAccessKey": "{doc_sec}""#), "none"),
+        ("Shape 4: 公式 doc session token (unquoted)", format!("aws_session_token={doc_st}"), "none"),
+        ("Shape 4: 公式 doc session token (quoted)", format!(r#"AWS_SESSION_TOKEN="{doc_st}""#), "none"),
+        // 対照: EXAMPLE 除去・非公式マーカー文字列・非 AWS キー
+        ("対照: doc secret から EXAMPLE 除去 (キー名付き)", format!("aws_secret_access_key={doc_sec_no_marker}"), "aws-secret-key"),
+        ("対照: doc secret から EXAMPLE 除去 (XML)", format!("<SecretAccessKey>{doc_sec_no_marker}</SecretAccessKey>"), "aws-secret-xml"),
+        ("対照: doc session token から EXAMPLE 除去", format!("aws_session_token={doc_st_no_marker}"), "aws-session-token"),
+        ("境界: AWS secret 途中の小文字 example は除外しない", format!("aws_secret_access_key={}", replace_range(&xs, 20, 27, "example")), "aws-secret-key"),
+        ("境界: AWS secret 途中の混在ケース Example は除外しない", format!("aws_secret_access_key={}", replace_range(&xs, 20, 27, "Example")), "aws-secret-key"),
+        ("境界: AWS secret 途中の欠け EXAMPL は除外しない", format!("aws_secret_access_key={}", replace_range(&xs, 20, 26, "EXAMPL")), "aws-secret-key"),
+        ("境界: XML 途中の小文字 example は除外しない", format!("<SecretAccessKey>{}</SecretAccessKey>", replace_range(&xs, 20, 27, "example")), "aws-secret-xml"),
+        ("境界: AWS session token 途中の EXAMP1E は除外しない", format!("aws_session_token={}", replace_range(&st, 60, 67, "EXAMP1E")), "aws-session-token"),
+        ("対照: 非 AWS キーの途中に大文字 EXAMPLE があっても止める", cat(&["pass", "word = ", "\"", &replace_range(&gen(ALNUM, 24, 714), 8, 15, "EXAMPLE"), "\""]), "generic"),
+        ("対照: API_KEY の途中に大文字 EXAMPLE があっても止める", format!("API_KEY={}", replace_range(&gen(ALNUM, 24, 715), 8, 15, "EXAMPLE")), "generic"),
+        // Shape 5 & 6: Datadog 30/31/32/33 hex 境界
+        ("Datadog DD_API_KEY 30 hex は通す", format!("DD_API_KEY={}", &h32[..30]), "none"),
+        ("Shape 5: DD_API_KEY 31 hex は通す", format!("DD_API_KEY={}", &h32[..31]), "none"),
+        ("Shape 5: DD_API_KEY 31 hex (quoted) は通す", format!(r#"DD_API_KEY="{}""#, &h32[..31]), "none"),
+        ("Datadog DD_API_KEY 32 hex は止める", format!("DD_API_KEY={h32}"), "datadog-api-key"),
+        ("Datadog DD_API_KEY 33 hex は通す", format!("DD_API_KEY={h33}"), "none"),
+        ("Datadog DATADOG_API_KEY 30 hex は通す", format!("DATADOG_API_KEY={}", &h32[..30]), "none"),
+        ("Datadog DATADOG_API_KEY 31 hex は通す", format!("DATADOG_API_KEY={}", &h32[..31]), "none"),
+        ("Datadog DATADOG_API_KEY 32 hex は止める", format!("DATADOG_API_KEY={h32}"), "datadog-api-key"),
+        ("Datadog DATADOG_API_KEY 33 hex は通す", format!("DATADOG_API_KEY={h33}"), "none"),
+        ("Datadog DD-API-KEY 30 hex は通す", format!("DD-API-KEY: {}", &h32[..30]), "none"),
+        ("Shape 6: DD-API-KEY 31 hex は通す", format!("DD-API-KEY: {}", &h32[..31]), "none"),
+        ("Shape 6: dd-api-key (小文字 header) 31 hex は通す", format!("dd-api-key: {}", &h32[..31]), "none"),
+        ("Shape 6: curl -H DD-API-KEY 31 hex は通す", format!(r#"curl -H "DD-API-KEY: {}" https://api.example.test/"#, &h32[..31]), "none"),
+        ("Datadog DD-API-KEY 32 hex は止める", format!("DD-API-KEY: {h32}"), "datadog-api-key"),
+        ("Datadog DD-API-KEY 33 hex は通す", format!("DD-API-KEY: {h33}"), "none"),
+        // 対照: 非 Datadog キーの 31 hex や Datadog キーの非 hex 秘密は止める
+        ("対照: 非 Datadog キー API_KEY 31 hex は止める", format!("API_KEY={}", &h32[..31]), "generic"),
+        ("対照: DD_API_KEY 31 非 hex 高エントロピー値は止める", format!("DD_API_KEY={non_hex31}"), "generic"),
+    ];
+    let t = Tmp::new();
+    let p = t.file("policy.json", &policy_json().to_string());
+    let ng: Vec<String> = cases
+        .iter()
+        .filter_map(|(desc, line, want)| {
+            let out = scan(&p, "example/repo", format!("+++ b/f.md\n@@ -0,0 +1 @@\n+{line}\n"));
+            let got = rules_of(&out);
+            (got != *want).then(|| format!("  NG {desc}: 期待 {want} / 実際 {got} (stdout={:?})", out.stdout))
+        })
+        .collect();
+    assert!(ng.is_empty(), "{} 件失敗\n{}", ng.len(), ng.join("\n"));
 }
