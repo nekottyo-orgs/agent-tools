@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.1.7](https://github.com/nekottyo-orgs/agent-tools/compare/secret-scan/v0.1.6...secret-scan/v0.1.7) - 2026-12-16
+
+### Changes
+- fix(secret-scan): exclude AWS EXAMPLE docs and non-32-hex Datadog dummies by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/142
+
 ## [v0.1.6](https://github.com/nekottyo-orgs/agent-tools/compare/secret-scan/v0.1.5...secret-scan/v0.1.6) - 2026-12-15
 
 ### Changes
