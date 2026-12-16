@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.1.3](https://github.com/nekottyo-orgs/agent-tools/compare/pr-review-gate/v0.1.2...pr-review-gate/v0.1.3) - 2026-12-16
+
+### Changes
+- fix(pr-review-gate): 存在しない JSON field viewerDidAuthor をやめ、作者を GraphQL の viewer で照合する by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/139
+
 ## [v0.1.2](https://github.com/nekottyo-orgs/agent-tools/compare/pr-review-gate/v0.1.1...pr-review-gate/v0.1.2) - 2026-12-15
 
 ### Changes
