@@ -1213,6 +1213,7 @@ struct Frame {
     arr_indexed: bool,
     for_var: Vec<u8>,
     set_idx: usize,
+    pos_may_dyn: bool,
     assign_vars: Vec<(Vec<u8>, DashVSub, bool)>,
     pending_heredocs: Vec<Heredoc>,
 }
@@ -1273,6 +1274,7 @@ impl Frame {
             arr_indexed: false,
             for_var: Vec::new(),
             set_idx: 0,
+            pos_may_dyn: false,
             assign_vars: Vec::new(),
             pending_heredocs: Vec::new(),
         }
@@ -1320,6 +1322,18 @@ impl Frame {
         self.expect_func_name = false;
         self.for_var.clear();
         self.set_idx = 0;
+    }
+
+    fn reset_cmd_on_newline(&mut self) {
+        if self.arg_mode == ArgMode::ForIn {
+            let var = std::mem::take(&mut self.for_var);
+            self.reset_cmd();
+            self.arg_mode = ArgMode::ForIn;
+            self.for_var = var;
+            self.cmd_pos = false;
+        } else {
+            self.reset_cmd();
+        }
     }
 
     fn keep_word(&self) -> bool {
@@ -1479,9 +1493,61 @@ impl Frame {
 
     fn record_pos_arg(&mut self) {
         self.set_idx += 1;
+        self.pos_may_dyn |= self.word_had_dyn_exp
+            || self.word_has_glob
+            || self.word_has_bracket
+            || self.brace_may_expand();
         self.record_assign_var(b"*", self.word_dv, true, true);
         let idx_str = self.set_idx.to_string();
         self.record_assign_var(idx_str.as_bytes(), self.word_dv, false, false);
+    }
+
+    fn record_for_positional(&mut self, stack: &[Frame]) {
+        if self.for_var.is_empty() {
+            return;
+        }
+        let name = self.for_var.clone();
+        let pos_dv = lookup_assigned_var(self, stack, b"*").0;
+        if name == b"IFS" {
+            if self.pos_may_dyn || stack.iter().any(|f| f.pos_may_dyn) {
+                self.ifs_sep.join(DashVSub::UNKNOWN_IFS);
+            } else {
+                let sep = DashVSub {
+                    dash: pos_dv.dash,
+                    v: pos_dv.v,
+                    bracket: pos_dv.bracket,
+                    ..DashVSub::default()
+                };
+                self.ifs_sep.join(sep);
+            }
+            self.ifs_may_empty = true;
+        }
+        self.record_assign_var(&name, pos_dv, false, false);
+    }
+
+    fn handle_set_opt(&mut self) -> bool {
+        let may_expand = self.word_had_expansion
+            || self.word_has_glob
+            || self.word_has_bracket
+            || self.brace_may_expand();
+        if may_expand {
+            return true;
+        }
+        if matches!(self.word.as_slice(), b"--" | b"-") {
+            self.arg_mode = ArgMode::SetArgs;
+        } else if matches!(self.word.as_slice(), b"-o" | b"+o") {
+            self.arg_mode = ArgMode::SetOptArg;
+        } else if (self.word.starts_with(b"-") || self.word.starts_with(b"+"))
+            && self.word.len() > 1
+        {
+            if self.word[1..].contains(&b'o') {
+                self.arg_mode = ArgMode::SetOptArg;
+            }
+        } else if self.word != b"+" {
+            self.arg_mode = ArgMode::SetArgs;
+            self.record_pos_arg();
+        }
+        false
     }
 
     fn record_assign(&mut self, stack: &[Frame]) {
@@ -2077,6 +2143,14 @@ impl Frame {
                 if !self.word_had_quotes && self.word == b"in" {
                     self.arg_mode = ArgMode::ForList;
                 } else {
+                    if !self.word_had_quotes && self.word == b"do" {
+                        self.record_for_positional(stack);
+                        self.cmd_pos = matches!(
+                            self.delim,
+                            Delim::Top | Delim::CmdSub | Delim::CaseBody
+                        );
+                    }
+                    self.for_var.clear();
                     self.arg_mode = ArgMode::None;
                 }
             }
@@ -2092,33 +2166,24 @@ impl Frame {
                 self.record_assign_var(&name, self.word_dv, false, false);
             }
             ArgMode::SetOpt => {
-                let may_expand =
-                    self.word_had_expansion || self.word_has_glob || self.brace_may_expand();
-                if !may_expand
-                    && !self.word_had_quotes
-                    && matches!(self.word.as_slice(), b"--" | b"-")
-                {
-                    self.arg_mode = ArgMode::SetArgs;
-                } else if !may_expand
-                    && !self.word_had_quotes
-                    && matches!(self.word.as_slice(), b"-o" | b"+o")
-                {
-                    self.arg_mode = ArgMode::SetOptArg;
-                } else if !may_expand
-                    && !self.word_had_quotes
-                    && (self.word.starts_with(b"-") || self.word.starts_with(b"+"))
-                    && self.word.len() > 1
-                {
-                    if self.word.ends_with(b"o") {
-                        self.arg_mode = ArgMode::SetOptArg;
-                    }
-                } else {
-                    self.arg_mode = ArgMode::SetArgs;
-                    self.record_pos_arg();
+                if self.handle_set_opt() {
+                    return true;
                 }
             }
             ArgMode::SetOptArg => {
+                let may_expand = self.word_had_expansion
+                    || self.word_has_glob
+                    || self.word_has_bracket
+                    || self.brace_may_expand();
+                if may_expand {
+                    return true;
+                }
                 self.arg_mode = ArgMode::SetOpt;
+                if (self.word.starts_with(b"-") || self.word.starts_with(b"+"))
+                    && self.handle_set_opt()
+                {
+                    return true;
+                }
             }
             ArgMode::SetArgs => {
                 self.record_pos_arg();
@@ -2336,6 +2401,7 @@ fn pop_frame(cur: Frame, stack: &mut Vec<Frame>) -> Frame {
                     }
                     parent.ifs_sep.join(cur.ifs_sep);
                     parent.ifs_may_empty |= cur.ifs_may_empty;
+                    parent.pos_may_dyn |= cur.pos_may_dyn;
                 }
                 Delim::ArrayAssign => {
                     let arr_idx = cur.arr_indexed || cur.arr_append;
@@ -2604,7 +2670,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                     if cur.used_xargs && cur.wrapper != WrapperKind::None {
                         return true;
                     }
-                    cur.reset_cmd();
+                    cur.reset_cmd_on_newline();
                     cur.quote = Quote::None;
                     i += 1;
                     if !cur.pending_heredocs.is_empty() {
@@ -3173,6 +3239,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                                 {
                                     return true;
                                 }
+                                if cur.arg_mode == ArgMode::ForIn {
+                                    cur.record_for_positional(&stack);
+                                }
                                 cur.reset_cmd();
                                 i += 1;
                             }
@@ -3216,6 +3285,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                                     || (cur.used_xargs && cur.wrapper != WrapperKind::None)
                                 {
                                     return true;
+                                }
+                                if cur.arg_mode == ArgMode::ForIn {
+                                    cur.record_for_positional(&stack);
                                 }
                                 cur.reset_cmd();
                                 i += 1;
@@ -3276,7 +3348,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                         {
                             return true;
                         }
-                        cur.reset_cmd();
+                        cur.reset_cmd_on_newline();
                         i += 1;
                         if !cur.pending_heredocs.is_empty() {
                             let Some(consumed) = consume_heredocs(&cur.pending_heredocs, &bs[i..])
@@ -3489,11 +3561,14 @@ fn is_opaque(bs: &[u8]) -> bool {
                             continue;
                         }
                         if !cur.in_word
-                            && cur.cmd_pos
+                            && (cur.cmd_pos || cur.arg_mode == ArgMode::ForIn)
                             && skip_cont(rest)
                                 .first()
                                 .is_none_or(|&c| is_space_b(c) || c == b'\n')
                         {
+                            if cur.arg_mode == ArgMode::ForIn {
+                                cur.record_for_positional(&stack);
+                            }
                             cur.reset_cmd();
                         } else {
                             cur.add_word_byte(b'{', false);
@@ -5751,6 +5826,34 @@ mod tests {
             "set -- '-' 'a[0]'; IFS='v'; printf \"$*\" '%s' 1",
             "set -- '-' 'a[0]'; IFS='v'; printf \"${*}\" '%s' 1",
             "set -- '-va[0]'; printf \"$1\" '%s' 1",
+            // Round 10 bypasses (Must 1-2)
+            "set \"--\" '-va[0]'; printf \"$1\" '%s' 1",
+            "set \\-\\- '-va[0]'; printf \"$1\" '%s' 1",
+            "set \"-e\" -- '-va[0]'; printf \"$1\" '%s' 1",
+            "x='--'; set $x '-va[0]'; printf \"$1\" '%s' 1",
+            "set '-' '-va[0]'; printf \"$1\" '%s' 1",
+            "set \"-o\" errexit -- '-va[0]'; printf \"$1\" '%s' 1",
+            "set \"-eo\" errexit -- '-va[0]'; printf \"$1\" '%s' 1",
+            "set \"-oe\" errexit -- '-va[0]'; printf \"$1\" '%s' 1",
+            "set -o -- '-va[0]'; printf \"$1\" '%s' 1",
+            "x='--'; set -o \"$x\" '-va[0]'; printf \"$1\" '%s' 1",
+            "set $'--' '-va[0]'; printf \"$1\" '%s' 1",
+            "set {-,-} '-va[0]'; printf \"$1\" '%s' 1",
+            "set \"--\" 'a' '-va[0]'; printf \"$2\" '%s' 1",
+            "set \"--\" 'a' 'b' '-va[0]'; printf \"$3\" '%s' 1",
+            "set \"+\" -- '-va[0]'; printf \"$1\" '%s' 1",
+            "set -- '-va[0]'; for opt; do printf \"$opt\" '%s' 1; done",
+            "set -- 'v'; for IFS; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done",
+            "for opt\nin '-va[0]'; do printf \"$opt\" '%s' 1; done",
+            "for IFS\nin v; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done",
+            "set -- '-va[0]'; for opt\ndo printf \"$opt\" '%s' 1; done",
+            "set -- 'v'; for IFS\ndo opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done",
+            "for opt # comment\nin '-va[0]'\ndo printf \"$opt\" '%s' 1; done",
+            "set -- '-va[0]'; select opt; do printf \"$opt\" '%s' 1; done",
+            "select opt\nin '-va[0]'; do printf \"$opt\" '%s' 1; done",
+            "select IFS\nin v; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done",
+            "set -- '-va[0]'; for opt\n{\n printf \"$opt\" '%s' 1\n}",
+            "set -- \"$FOO\"; for IFS; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -6123,6 +6226,19 @@ mod tests {
         assert!(selected_names("set -- 'hello' 'world'; IFS='v'; printf \"$*\" '%s' 1").is_empty());
         assert!(selected_names("set -- -v 'a[0]'; printf \"$1\" '%s' 1").is_empty());
         assert!(selected_names("set -euo pipefail; IFS='v'; printf \"$*\" '%s' 1").is_empty());
+        // Round 10 controls & boundaries
+        assert!(selected_names("set \"--\"; printf \"$1\" '%s' 1").is_empty());
+        assert!(selected_names("set \"--\" 'hello' '-va[0]'; printf \"$1\" '%s' 1").is_empty());
+        assert!(selected_names("set \"--\" 'a' 'b' '-va[0]'; printf \"$2\" '%s' 1").is_empty());
+        assert!(selected_names("set \"-e\" -- -v 'a[0]'; printf \"$1\" '%s' 1").is_empty());
+        assert!(selected_names("set \\-\\- 'hello' 'world'; printf \"$1\" '%s' 1").is_empty());
+        assert!(selected_names("set -- 'hello' 'world'; for opt; do printf \"$opt\" '%s' 1; done").is_empty());
+        assert!(selected_names("set -- 'hello'; for IFS; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done").is_empty());
+        assert!(selected_names("for opt\nin -v 'a[0]'; do printf \"$opt\" '%s' 1; done").is_empty());
+        assert!(selected_names("for IFS\nin a b; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done").is_empty());
+        assert!(selected_names("for opt in 'hello' 'world'\ndo printf \"$opt\" '%s' 1; done").is_empty());
+        assert!(selected_names("for opt in\ndo printf \"$opt\" '%s' 1; done").is_empty());
+        assert!(selected_names("for f\ndo echo \"$f\"; done").is_empty());
     }
 
     #[test]

@@ -753,7 +753,34 @@ for c in \
   'declare -l opt='\''-Va[0]'\''; printf "$opt" '\''%s'\'' 1' \
   'set -- '\''-'\'' '\''a[0]'\''; IFS='\''v'\''; printf "$*" '\''%s'\'' 1' \
   'set -- '\''-'\'' '\''a[0]'\''; IFS='\''v'\''; printf "${*}" '\''%s'\'' 1' \
-  'set -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1'
+  'set -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set "--" '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set \-\- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set "-e" -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'x='\''--'\''; set $x '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set '\''-'\'' '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set "-o" errexit -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set "-eo" errexit -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set "-oe" errexit -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set -o -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'x='\''--'\''; set -o "$x" '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set $'\''--'\'' '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set {-,-} '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set "--" '\''a'\'' '\''-va[0]'\''; printf "$2" '\''%s'\'' 1' \
+  'set "--" '\''a'\'' '\''b'\'' '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set "+" -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set -- '\''-va[0]'\''; for opt; do printf "$opt" '\''%s'\'' 1; done' \
+  'set -- '\''v'\''; for IFS; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  $'for opt\nin \'-va[0]\'; do printf "$opt" \'%s\' 1; done' \
+  $'for IFS\nin v; do opt=(\'-\' \'a[0]\'); printf "${opt[*]}" \'%s\' 1; done' \
+  $'set -- \'-va[0]\'; for opt\ndo printf "$opt" \'%s\' 1; done' \
+  $'set -- \'v\'; for IFS\ndo opt=(\'-\' \'a[0]\'); printf "${opt[*]}" \'%s\' 1; done' \
+  $'for opt # comment\nin \'-va[0]\'\ndo printf "$opt" \'%s\' 1; done' \
+  'set -- '\''-va[0]'\''; select opt; do printf "$opt" '\''%s'\'' 1; done' \
+  $'select opt\nin \'-va[0]\'; do printf "$opt" \'%s\' 1; done' \
+  $'select IFS\nin v; do opt=(\'-\' \'a[0]\'); printf "${opt[*]}" \'%s\' 1; done' \
+  $'set -- \'-va[0]\'; for opt\n{\n printf "$opt" \'%s\' 1\n}' \
+  'set -- "$FOO"; for IFS; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -1028,7 +1055,19 @@ for c in \
   'declare -l IFS='\''X'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
   'set -- '\''hello'\'' '\''world'\''; IFS='\''v'\''; printf "$*" '\''%s'\'' 1' \
   'set -- -v '\''a[0]'\''; printf "$1" '\''%s'\'' 1' \
-  'set -euo pipefail; IFS='\''v'\''; printf "$*" '\''%s'\'' 1'
+  'set -euo pipefail; IFS='\''v'\''; printf "$*" '\''%s'\'' 1' \
+  'set "--"; printf "$1" '\''%s'\'' 1' \
+  'set "--" '\''hello'\'' '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set "--" '\''a'\'' '\''b'\'' '\''-va[0]'\''; printf "$2" '\''%s'\'' 1' \
+  'set "-e" -- -v '\''a[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set \-\- '\''hello'\'' '\''world'\''; printf "$1" '\''%s'\'' 1' \
+  'set -- '\''hello'\'' '\''world'\''; for opt; do printf "$opt" '\''%s'\'' 1; done' \
+  'set -- '\''hello'\''; for IFS; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  $'for opt\nin -v \'a[0]\'; do printf "$opt" \'%s\' 1; done' \
+  $'for IFS\nin a b; do opt=(\'-\' \'a[0]\'); printf "${opt[*]}" \'%s\' 1; done' \
+  $'for opt in \'hello\' \'world\'\ndo printf "$opt" \'%s\' 1; done' \
+  $'for opt in\ndo printf "$opt" \'%s\' 1; done' \
+  $'for f\ndo echo "$f"; done'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"

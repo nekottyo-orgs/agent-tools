@@ -538,6 +538,7 @@ structure Frame where
   arrIndexed : Bool
   forVar : Bytes
   setIdx : Nat
+  posMayDyn : Bool
   assignVars : List (Bytes × DashVSub × Bool)
   pendingHeredocs : List Heredoc
 deriving Repr, DecidableEq
@@ -561,7 +562,7 @@ private def Frame.fresh (d : Delim) : Frame :=
     paramName := [], paramSeenSub := false, paramIsLen := false, paramExpectOpChar := false,
     paramStarSub := false, paramAssignOp := false,
     ifsSep := .empty, ifsMayEmpty := false,
-    arrName := [], arrAppend := false, arrSeenElem := false, arrIndexed := false, forVar := [], setIdx := 0, assignVars := [],
+    arrName := [], arrAppend := false, arrSeenElem := false, arrIndexed := false, forVar := [], setIdx := 0, posMayDyn := false, assignVars := [],
     pendingHeredocs := [] }
 
 private def Frame.clearWord (f : Frame) : Frame :=
@@ -584,6 +585,12 @@ private def Frame.resetCmd (f : Frame) : Frame :=
     argMode := .none, skipRedirWord := false, skipWrapperArg := false,
     repl := [], replNext := false, expectFuncName := false,
     forVar := [], setIdx := 0 }
+
+private def Frame.resetCmdOnNewline (f : Frame) : Frame :=
+  if f.argMode == .forIn then
+    { f.resetCmd with cmdPos := false, argMode := .forIn, forVar := f.forVar }
+  else
+    f.resetCmd
 
 private def Frame.keepWord (f : Frame) : Bool :=
   f.cmdPos || f.inFind || f.declArgs || f.argMode != .none || f.delim == .cond ||
@@ -764,9 +771,39 @@ private def Frame.recordIfsAssign (f : Frame) (stack : List Frame) (isPlus : Boo
 
 private def Frame.recordPosArg (f : Frame) : Frame :=
   let idx := f.setIdx + 1
+  let dyn := f.posMayDyn || f.wordHadDynExp || f.wordHasGlob || f.wordHasBracket || f.braceMayExpand
   let f1 := f.recordAssignVar (asciiBytes "*") f.wordDv true true
   let f2 := f1.recordAssignVar (natToBytes idx) f1.wordDv false false
-  { f2 with setIdx := idx }
+  { f2 with setIdx := idx, posMayDyn := dyn }
+
+private def Frame.recordForPositional (f : Frame) (stack : List Frame) : Frame :=
+  if f.forVar.isEmpty then f
+  else
+    let posDv := (lookupAssignedVar f stack (asciiBytes "*")).1
+    let posDyn := f.posMayDyn || stack.any (·.posMayDyn)
+    let f1 :=
+      if f.forVar == asciiBytes "IFS" then
+        let sep : DashVSub :=
+          if posDyn then DashVSub.unknownIfs
+          else { dash := posDv.dash, v := posDv.v, bracket := posDv.bracket }
+        { f with ifsSep := f.ifsSep.join sep, ifsMayEmpty := true }
+      else f
+    f1.recordAssignVar f1.forVar posDv false false
+
+private def Frame.handleSetOpt (f : Frame) : Bool × Frame :=
+  let mayExpand := f.wordHadExpansion || f.wordHasGlob || f.wordHasBracket || f.braceMayExpand
+  if mayExpand then (true, f)
+  else if f.word == asciiBytes "--" || f.word == asciiBytes "-" then
+    (false, { f with argMode := .setArgs })
+  else if f.word == asciiBytes "-o" || f.word == asciiBytes "+o" then
+    (false, { f with argMode := .setOptArg })
+  else if (startsWithB f.word (asciiBytes "-") || startsWithB f.word (asciiBytes "+")) &&
+      f.word.length > 1 then
+    if (f.word.drop 1).contains 111 then (false, { f with argMode := .setOptArg })
+    else (false, f)
+  else if f.word == asciiBytes "+" then
+    (false, f)
+  else (false, { f with argMode := .setArgs }.recordPosArg)
 
 private def Frame.recordAssign (f : Frame) (stack : List Frame) : Frame :=
   if !f.isAssignRhs then f
@@ -832,7 +869,7 @@ private def popFrame (cur : Frame) (stack : List Frame) : Frame × List Frame :=
         else p
       | .caseBody | .casePattern =>
         let p : Frame := cur.assignVars.foldl (fun (acc : Frame) (p : Bytes × DashVSub × Bool) => acc.recordAssignVar p.1 p.2.1 p.2.2 false) parent
-        { p with ifsSep := p.ifsSep.join cur.ifsSep, ifsMayEmpty := p.ifsMayEmpty || cur.ifsMayEmpty }
+        { p with ifsSep := p.ifsSep.join cur.ifsSep, ifsMayEmpty := p.ifsMayEmpty || cur.ifsMayEmpty, posMayDyn := p.posMayDyn || cur.posMayDyn }
       | .arrayAssign =>
         let arrIdx := cur.arrIndexed || cur.arrAppend
         let p : Frame := cur.assignVars.foldl (fun (acc : Frame) (p : Bytes × DashVSub × Bool) =>
@@ -1183,7 +1220,13 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
             | .forIn =>
               if !f1.wordHadQuotes && f1.word == asciiBytes "in" then
                 (false, { f1 with argMode := .forList })
-              else (false, { f1 with argMode := .none })
+              else
+                let f1' :=
+                  if !f1.wordHadQuotes && f1.word == asciiBytes "do" then
+                    let isCmd := match f1.delim with | .top | .cmdSub | .caseBody => true | _ => false
+                    { f1.recordForPositional stack with cmdPos := isCmd }
+                  else f1
+                (false, { f1' with forVar := [], argMode := .none })
             | .forList =>
               let f1' :=
                 if f1.forVar == asciiBytes "IFS" then
@@ -1192,21 +1235,16 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
                 else f1
               (false, f1'.recordAssignVar f1'.forVar f1'.wordDv false false)
             | .setOpt =>
-              let mayExpand := f1.wordHadExpansion || f1.wordHasGlob || f1.braceMayExpand
-              if !mayExpand && !f1.wordHadQuotes &&
-                  (f1.word == asciiBytes "--" || f1.word == asciiBytes "-") then
-                (false, { f1 with argMode := .setArgs })
-              else if !mayExpand && !f1.wordHadQuotes &&
-                  (f1.word == asciiBytes "-o" || f1.word == asciiBytes "+o") then
-                (false, { f1 with argMode := .setOptArg })
-              else if !mayExpand && !f1.wordHadQuotes &&
-                  (startsWithB f1.word (asciiBytes "-") || startsWithB f1.word (asciiBytes "+")) &&
-                  f1.word.length > 1 then
-                if f1.word.getLast? == some 111 then (false, { f1 with argMode := .setOptArg })
-                else (false, f1)
-              else (false, { f1 with argMode := .setArgs }.recordPosArg)
+              f1.handleSetOpt
             | .setOptArg =>
-              (false, { f1 with argMode := .setOpt })
+              let mayExpand := f1.wordHadExpansion || f1.wordHasGlob || f1.wordHasBracket || f1.braceMayExpand
+              if mayExpand then (true, f1)
+              else
+                let f' := { f1 with argMode := .setOpt }
+                if startsWithB f'.word (asciiBytes "-") || startsWithB f'.word (asciiBytes "+") then
+                  f'.handleSetOpt
+                else
+                  (false, f')
             | .setArgs =>
               (false, f1.recordPosArg)
           if opArg then
@@ -1402,7 +1440,7 @@ private def stepComment (cur : Frame) (stack : List Frame) : Bytes → StepRes
     if b == 10 then
       if cur.usedXargs && cur.wrapper != .none then .inl true
       else
-        let next := { cur.resetCmd with quote := .none }
+        let next := { cur.resetCmdOnNewline with quote := .none }
         if next.pendingHeredocs.isEmpty then .inr (next, stack, rest)
         else match consumeHeredocs next.pendingHeredocs rest with
           | none => .inl true
@@ -1752,7 +1790,9 @@ private def stepNone (cur : Frame) (stack : List Frame) : Bytes → StepRes
       | _ =>
         let (op, cur', stack') := finishWord cur stack
         if op || (cur'.usedXargs && cur'.wrapper != .none) then .inl true
-        else .inr (cur'.resetCmd, stack', rest)
+        else
+          let cur'' := if cur'.argMode == .forIn then cur'.recordForPositional stack' else cur'
+          .inr (cur''.resetCmd, stack', rest)
   | 38 :: rest =>
     if cur.inArrSubBracket then .inr (cur.addWordByte 38 false, stack, rest)
     else withSkipCont rest fun after =>
@@ -1773,7 +1813,9 @@ private def stepNone (cur : Frame) (stack : List Frame) : Bytes → StepRes
       | _ =>
         let (op, cur', stack') := finishWord cur stack
         if op || (cur'.usedXargs && cur'.wrapper != .none) then .inl true
-        else .inr (cur'.resetCmd, stack', rest)
+        else
+          let cur'' := if cur'.argMode == .forIn then cur'.recordForPositional stack' else cur'
+          .inr (cur''.resetCmd, stack', rest)
   | 124 :: rest =>
     if cur.inArrSubBracket then .inr (cur.addWordByte 124 false, stack, rest)
     else withSkipCont rest fun after =>
@@ -1798,7 +1840,7 @@ private def stepNone (cur : Frame) (stack : List Frame) : Bytes → StepRes
       let (op, cur', stack') := finishWord cur stack
       if op || (cur'.usedXargs && cur'.wrapper != .none) then .inl true
       else
-        let next := cur'.resetCmd
+        let next := cur'.resetCmdOnNewline
         if next.pendingHeredocs.isEmpty then .inr (next, stack', rest)
         else match consumeHeredocs next.pendingHeredocs rest with
           | none => .inl true
@@ -1892,8 +1934,9 @@ private def stepNone (cur : Frame) (stack : List Frame) : Bytes → StepRes
     if cur.inArrSubBracket then .inr (cur.addWordByte 123 false, stack, rest)
     else
       let after := skipCont rest
-      if !cur.inWord && cur.cmdPos && (after.isEmpty || optMatches (fun c => isSpaceB c || c == 10) after.head?) then
-        .inr (cur.resetCmd, stack, rest)
+      if !cur.inWord && (cur.cmdPos || cur.argMode == .forIn) && (after.isEmpty || optMatches (fun c => isSpaceB c || c == 10) after.head?) then
+        let cur' := if cur.argMode == .forIn then cur.recordForPositional stack else cur
+        .inr (cur'.resetCmd, stack, rest)
       else
         let cur' := cur.addWordByte 123 false
         .inr ({ cur' with wordHasGlob := cur'.wordHasGlob || (cur'.cmdPos && !cur'.isAssignRhs), wordHasBrace := true }, stack, rest)
@@ -2385,6 +2428,56 @@ theorem isOpaque_set_positional_star :
 /-- S-set-positional-1: set -- '-va[0]' の $1 を追跡する -/
 theorem isOpaque_set_positional_1 :
     isOpaque (asciiBytes "set -- '-va[0]'; printf \"$1\" '%s' 1") = true := by
+  decide
+
+/-- S-set-quoted-sep: set "--" '-va[0]' のクォート付き区切り語を $1 として消費せず追跡する -/
+theorem isOpaque_set_quoted_sep :
+    isOpaque (asciiBytes "set \"--\" '-va[0]'; printf \"$1\" '%s' 1") = true := by
+  decide
+
+/-- S-set-escaped-sep: set \-\- '-va[0]' のエスケープ付き区切り語を追跡する -/
+theorem isOpaque_set_escaped_sep :
+    isOpaque (asciiBytes "set \\-\\- '-va[0]'; printf \"$1\" '%s' 1") = true := by
+  decide
+
+/-- S-set-quoted-flag: set "-e" -- '-va[0]' のクォート付きフラグを位置引数と誤認しない -/
+theorem isOpaque_set_quoted_flag :
+    isOpaque (asciiBytes "set \"-e\" -- '-va[0]'; printf \"$1\" '%s' 1") = true := by
+  decide
+
+/-- S-set-expanded-opt: set $x の展開オプションを fail-closed で opaque にする -/
+theorem isOpaque_set_expanded_opt :
+    isOpaque (asciiBytes "x='--'; set $x '-va[0]'; printf \"$1\" '%s' 1") = true := by
+  decide
+
+/-- S-for-semi-positional: for opt; do ... の暗黙 "$@" 束縛を追跡する -/
+theorem isOpaque_for_semi_positional :
+    isOpaque (asciiBytes "set -- '-va[0]'; for opt; do printf \"$opt\" '%s' 1; done") = true := by
+  decide
+
+/-- S-for-semi-ifs: for IFS; do ... の暗黙 "$@" 束縛で IFS 先頭バイトを追跡する -/
+theorem isOpaque_for_semi_ifs :
+    isOpaque (asciiBytes "set -- 'v'; for IFS; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done") = true := by
+  decide
+
+/-- S-for-nl-before-in: for opt\nin ... の改行跨ぎ in リストを追跡する -/
+theorem isOpaque_for_nl_before_in :
+    isOpaque (asciiBytes "for opt\nin '-va[0]'; do printf \"$opt\" '%s' 1; done") = true := by
+  decide
+
+/-- S-for-nl-before-in-ifs: for IFS\nin v の改行跨ぎ IFS 束縛を追跡する -/
+theorem isOpaque_for_nl_before_in_ifs :
+    isOpaque (asciiBytes "for IFS\nin v; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done") = true := by
+  decide
+
+/-- S-set-quoted-sep-ctrl: set "--" 'hello' '-va[0]' で $1 は無害のままである -/
+theorem isOpaque_set_quoted_sep_ctrl :
+    isOpaque (asciiBytes "set \"--\" 'hello' '-va[0]'; printf \"$1\" '%s' 1") = false := by
+  decide
+
+/-- S-for-semi-ctrl: 無害な位置パラメータ上の for opt; do ... は透明のまま -/
+theorem isOpaque_for_semi_ctrl :
+    isOpaque (asciiBytes "set -- 'hello' 'world'; for opt; do printf \"$opt\" '%s' 1; done") = false := by
   decide
 
 private theorem stepSingle_len (cur : Frame) (stack : List Frame) (bs : Bytes)
@@ -2882,6 +2975,16 @@ end BashGates
 #print axioms BashGates.isOpaque_declare_lower_ifs
 #print axioms BashGates.isOpaque_set_positional_star
 #print axioms BashGates.isOpaque_set_positional_1
+#print axioms BashGates.isOpaque_set_quoted_sep
+#print axioms BashGates.isOpaque_set_escaped_sep
+#print axioms BashGates.isOpaque_set_quoted_flag
+#print axioms BashGates.isOpaque_set_expanded_opt
+#print axioms BashGates.isOpaque_for_semi_positional
+#print axioms BashGates.isOpaque_for_semi_ifs
+#print axioms BashGates.isOpaque_for_nl_before_in
+#print axioms BashGates.isOpaque_for_nl_before_in_ifs
+#print axioms BashGates.isOpaque_set_quoted_sep_ctrl
+#print axioms BashGates.isOpaque_for_semi_ctrl
 #print axioms BashGates.isOpaque_unclosed_single
 #print axioms BashGates.isOpaque_comment_line
 #print axioms BashGates.hasWord_spec
