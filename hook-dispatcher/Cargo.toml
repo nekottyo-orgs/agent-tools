@@ -1,0 +1,13 @@
+[package]
+name = "hook-dispatcher"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Event dispatcher skeleton for consolidating Claude Code and Codex hooks"
+
+# 外部依存を持たず std のみで構築する (offline CI / sandbox での再現性と起動速度のため)。
+[dependencies]
+
+# [profile.release] は workspace の root でしか効かないため、root の Cargo.toml に置く
+# (member 側に書くと無視される)。値は移設前 (agents の crate 単体) と同一。
