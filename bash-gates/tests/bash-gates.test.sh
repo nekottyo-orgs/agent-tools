@@ -558,7 +558,458 @@ for c in \
   'xargs --replace find . -maxdepth 0 {} sh -c '\''g$(:)h pr merge 1'\'' \;' \
   'xargs -I X env find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
   'xargs -I X env -u FOO find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
-  'xargs -I X sudo -u root find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;'
+  'xargs -I X sudo -u root find . -maxdepth 0 X sh -c '\''g$(:)h pr merge 1'\'' \;' \
+  'case a in a) <<X; esac'$'\n'\''$(e$()cho GATE_AUDIT_MARKER)'\'''$'\n''X' \
+  'case a in a) <<-X; esac'$'\n'\''$(e$()cho GATE_AUDIT_MARKER)'\'''$'\n\t''X' \
+  'case a in a) : ;& a) <<X; esac'$'\n'\''$(e$()cho GATE_AUDIT_MARKER)'\'''$'\n''X' \
+  'case a in a) : ;;& a) <<X; esac'$'\n'\''$(e$()cho GATE_AUDIT_MARKER)'\'''$'\n''X' \
+  'case a in a) cat <<X;; esac'$'\n'\''$(e$()cho GATE_AUDIT_MARKER)'\'''$'\n''X' \
+  'case a in a) cat <<X;& a) :;; esac'$'\n'\''$(e$()cho GATE_AUDIT_MARKER)'\'''$'\n''X' \
+  'case a in a) cat <<X;;& a) :;; esac'$'\n'\''$(e$()cho GATE_AUDIT_MARKER)'\'''$'\n''X' \
+  'cat <<:; case x in'$'\n'\'''\'''$'\n'':'$'\n''x) g$()h pr view # '\'')'$'\n'';;'$'\n''esac'$'\n'':'$'\n' \
+  'cat <<:; [['$'\n'\'''\'''$'\n'':'$'\n''-v a[$(g$()h)] # '\'' ]]'$'\n'':'$'\n' \
+  'cat <<:; a=('$'\n'\'''\'''$'\n'':'$'\n''[$(g$()h)]=1 # '\'''$'\n'')'$'\n'':'$'\n' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; declare -i y=0; declare -I y=x' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; declare -i y=0; f(){ local -I y=x; }; f' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; declare -i y=0; f(){ typeset -I y=x; }; f' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; declare -iu y=0; f(){ local -I y=x; }; f' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; declare -i y=0; f(){ local -I y=(x); }; f' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; declare -i y=0; f(){ local -I y; y=x; }; f' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; f(){ local +I SECONDS=x; }; f' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; declare -i y=0; f(){ local +I y=x; }; f' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; declare -i y=0; f(){ typeset +I y=x; }; f' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; f(){ local +aI SECONDS=x; }; f' \
+  'declare +I y=x; echo ok' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; printf -v d -v '\''a[x]'\'' 1' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; printf -vd -v '\''a[x]'\'' 1' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; printf -v d -v'\''a[x]'\'' 1' \
+  'printf -{v,v}a[0] '\''%s'\'' 1' \
+  'printf -v a -{v,v}b[0] '\''%s'\'' 1' \
+  'printf -? '\''a[0]'\'' '\''%s'\'' 1' \
+  'printf -[v] '\''a[0]'\'' '\''%s'\'' 1' \
+  'printf {-va,-v} '\''a[x]'\'' '\''%s'\'' 1' \
+  'printf {,-v} '\''a[x]'\'' '\''%s'\'' 1' \
+  'opt=-v; printf $opt '\''a[x]'\'' '\''%s'\'' 1' \
+  'opt=-v; printf "$opt" '\''a[x]'\'' '\''%s'\'' 1' \
+  'printf $(echo -v) '\''a[x]'\'' '\''%s'\'' 1' \
+  'printf [-]? '\''a[x]'\'' '\''%s'\'' 1' \
+  'printf {,-va[0]} '\''%s'\'' 1' \
+  'opt=-v; printf $opt var -v '\''a[x]'\'' '\''%s'\'' 1' \
+  'opt='\''-va[x]'\''; printf $opt '\''%s'\'' 1' \
+  'opt='\''-va[x]'\''; printf "$opt" '\''%s'\'' 1' \
+  'opt='\''-va[x]'\''; printf ${opt} '\''%s'\'' 1' \
+  'opt='\''-va[x]'\''; printf "${opt}" '\''%s'\'' 1' \
+  'printf ${opt:--va[0]} '\''%s'\'' 1' \
+  'printf "${opt:--va[0]}" '\''%s'\'' 1' \
+  'printf $(echo -va[0]) '\''%s'\'' 1' \
+  'printf "$(echo -va[0])" '\''%s'\'' 1' \
+  'printf {-va*,x} '\''%s'\'' 1' \
+  'printf $'\''-va[0]'\'' '\''%s'\'' 1' \
+  'printf $'\''\x2dva[0]'\'' '\''%s'\'' 1' \
+  'printf -$(echo va[0]) '\''%s'\'' 1' \
+  'printf -${opt:-va[0]} '\''%s'\'' 1' \
+  'x='\''va[0]'\''; printf -${x} '\''%s'\'' 1' \
+  'x='\''va[0]'\''; printf -"${x}" '\''%s'\'' 1' \
+  'printf '\''-'\''${opt:-va[0]} '\''%s'\'' 1' \
+  'printf $'\''-'\''$(echo va[0]) '\''%s'\'' 1' \
+  'printf -${x} '\''%s'\'' 1' \
+  'printf --$(echo va[0]) '\''%s'\'' 1' \
+  'a='\''-'\''; b='\''va[0]'\''; printf "$a$b" '\''%s'\'' 1' \
+  'opt='\''-'\''; opt+='\''va[0]'\''; printf "$opt" '\''%s'\'' 1' \
+  'printf $(echo -)$(echo va[0]) '\''%s'\'' 1' \
+  'printf ${x:--}${y:-va[0]} '\''%s'\'' 1' \
+  'printf "$(printf -; printf va[0])" '\''%s'\'' 1' \
+  'opt=('\''-va[x]'\''); printf "$opt" '\''%s'\'' 1' \
+  'export opt='\''-va[x]'\''; printf "$opt" '\''%s'\'' 1' \
+  'readonly opt='\''-va[x]'\''; printf "$opt" '\''%s'\'' 1' \
+  'printf [-v]a[[]0] '\''%s'\'' 1' \
+  'printf [-]va[[]0] '\''%s'\'' 1' \
+  'printf [!a]va[[]0] '\''%s'\'' 1' \
+  'a='\''va[0]'\''; b='\''-'\''; printf "$b$a" '\''%s'\'' 1' \
+  'a='\''-'\''; b='\''v'\''; c='\''a[0]'\''; printf "$a$b$c" '\''%s'\'' 1' \
+  'opt=('\''-v'\'' '\''a[x]'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'a[0]='\''-va[x]'\''; printf "$a" '\''%s'\'' 1' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : {a[x]}>/dev/null' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : {a["x"]}>/dev/null' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : {a[b[0]]}>/dev/null' \
+  'echo ok {a[(x)]}>/dev/null' \
+  'echo ok {a[((x))]}>/dev/null' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : $[x]' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; printf '\''%s\n'\'' "$[x]"' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; select s in $[x]; do :; done' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; cat <<X'$'\n''$[x]'$'\n''X' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : <<< $[x]' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : > $[x]' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : ${v:-$[x]}' \
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : "${v:-$[x]}"' \
+  'opt=('\''-v'\''); opt+=('\''a[0]'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=(); opt+=(-v); opt+=(a[0]); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[0]='\''-v'\''; opt[1]='\''a[0]'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=('\''-v'\''); opt[1]='\''a[0]'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=('\''-v'\''); case x in x) opt+=('\''a[0]'\'');; esac; printf "${opt[@]}" '\''%s'\'' 1' \
+  'export "opt=-va[x]"; printf "$opt" '\''%s'\'' 1' \
+  'export '\''opt=-va[x]'\''; printf "$opt" '\''%s'\'' 1' \
+  'readonly "opt=-va[x]"; printf "$opt" '\''%s'\'' 1' \
+  'declare "opt=-v"; opt+='\''a[x]'\''; printf "$opt" '\''%s'\'' 1' \
+  'typeset "opt=-va[x]"; printf "$opt" '\''%s'\'' 1' \
+  'local "opt=-va[x]"; printf "$opt" '\''%s'\'' 1' \
+  'export opt\=-va[x]; printf "$opt" '\''%s'\'' 1' \
+  'export "opt"=-va[x]; printf "$opt" '\''%s'\'' 1' \
+  'declare "a[x]=1"' \
+  'case x in x) opt='\''-va[x]'\'';; esac; printf "$opt" '\''%s'\'' 1' \
+  'opt='\''-'\''; case x in x) opt+='\''va[0]'\'';; esac; printf "$opt" '\''%s'\'' 1' \
+  'case x in x) opt='\''-va[x]'\'';;& esac; printf "$opt" '\''%s'\'' 1' \
+  'case x in x) opt='\''-va[x]'\'';& y) :;; esac; printf "$opt" '\''%s'\'' 1' \
+  'case x in x) opt='\''-va[x]'\''; esac; printf "$opt" '\''%s'\'' 1' \
+  'opt[1]='\''a[0]'\''; opt[0]='\''-v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[10]='\''a[0]'\''; opt[2]='\''-v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'declare "opt[1]=a[0]"; declare "opt[0]=-v"; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''a[0]'\'' [0]='\''-v'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'declare -a opt=([1]='\''a[0]'\'' [0]='\''-v'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''a[0]'\''); opt+=([0]='\''-v'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''a[0]'\''); opt[0]='\''-v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[1]='\''a[0]'\''; opt='\''-v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[1]='\''a[0]'\''; opt+='\''-v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''a[0]'\''); opt='\''-v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'declare -A opt=([0]='\''a[0]'\'' [1]='\''-v'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[0]='\''a[0]'\''; opt[0]='\''-v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[1]='\''a[0]'\''; opt[0]='\''-'\''; opt[0]+='\''v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''a[0]'\''); opt='\''-'\''; opt+='\''v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''a[0]'\''); opt+=([0]='\''-'\''); opt[0]+='\''v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'declare "opt[1]=a[0]" "opt[0]=-" "opt[0]+=v"; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''a[0]'\''); case x in x) opt[0]='\''-'\''; opt[0]+='\''v'\'';; esac; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[010]='\''a[0]'\''; opt[2]='\''-'\''; opt[2]+='\''v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'IFS='\'''\''; opt=([0]='\''-'\'' [2]='\''a[0]'\'' [1]='\''v'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'opt=([0]='\''-'\'' [2]='\''a[0]'\''); opt[1]='\''v'\''; IFS='\'''\''; printf "${opt[*]}" '\''%s'\'' 1' \
+  'opt[0]='\''-'\''; opt[2]='\''a[0]'\''; opt[1]='\''v'\''; IFS='\'''\''; printf "${opt[*]}" '\''%s'\'' 1' \
+  'opt=([0]='\''-'\''); opt+=([2]='\''a[0]'\''); opt+=([1]='\''v'\''); IFS='\'''\''; printf "${opt[*]}" '\''%s'\'' 1' \
+  'opt=('\''-'\'' '\''a[0]'\''); opt[0]+='\''v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=('\''-'\''); opt+=('\''a[0]'\''); opt[0]+='\''v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''a[0]'\''); opt[0]='\'''\''; opt[0]+='\''-'\''; opt[0]+='\''v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''a[0]'\''); opt+=([0]='\''-'\''); opt+=([0]+='\''v'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([0]='\''-'\''); opt[2]='\''a[0]'\''; opt[0]+='\''v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'declare -a opt=([0]='\''-'\'' [2]='\''a[0]'\'' [1]='\''v'\''); IFS='\'''\''; printf "${opt[*]}" '\''%s'\'' 1' \
+  'a='\''-xa[0]'\''; b='\''v'\''; printf "${a/x/$b}" '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''-'\''; opt=('\'''\'' '\''va[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''['\''; opt=('\''-va'\'' '\''0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''v:'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''-:'\''; opt=('\'''\'' '\''va[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''[:'\''; opt=('\''-va'\'' '\''0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'sep='\''v'\''; IFS="$sep"; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS=$(echo v); opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS="${x:-v}"; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt=('\''-'\'' '\'''\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt=('\''-'\'' '\''a'\'' '\''[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt[0]='\''-'\''; opt[1]='\''a[0]'\''; printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt[1]='\''a[0]'\''; opt[0]='\''-'\''; printf "${opt[*]}" '\''%s'\'' 1' \
+  'opt[0]='\''-'\''; opt[1]='\''a[0]'\''; IFS='\''v'\''; printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\'''\''; IFS+='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'unset IFS; IFS+='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'f(){ local IFS; IFS+='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; }; f' \
+  ': "${IFS:=v}"; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\'''\''; : "${IFS:=v}"; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'read IFS; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'printf -v IFS '\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'printf -vIFS '\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'export IFS='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'declare "IFS=v"; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS=$'\''\x76'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt=('\''-'\'' '\''a'\''); printf "${opt[*]}[0]" '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]:0}" '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]/x/y}" '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf ${opt[*]} '\''%s'\'' 1' \
+  'case x in x) IFS='\''v'\'';; esac; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS=$'\''\0'\''v; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS=$'\''\0x'\''v; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS=$'\''\x00'\''v; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS=$'\''\u0000'\''v; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS=$'\''\c@'\''v; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS=$'\''\0'\'\''-'\''; opt=('\'''\'' '\''va[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS=$'\''\0'\'\''['\''; opt=('\''-va'\'' '\''0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\'''\''; IFS+=$'\''\0'\''v; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\'''\''; : "${x:-${IFS:=v}}"; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\'''\''; : "${x:-${y:-${IFS:=v}}}"; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\'''\''; dummy=("${IFS:=v}"); opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\'''\''; [[ -n "${IFS:=v}" ]]; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'x='\''-v'\''; printf "$x" IFS '\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'printf "${x:--vIFS}" '\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'printf {-vIFS,v}; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'printf {-v,x} IFS '\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'export IFS={x,v}; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'declare IFS={x,v}; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'export {x,IFS=v}; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'declare -- {x,IFS=v}; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'export IFS={v,}; export IFS+='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'wait -p IFS; IFS+='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'wait -pIFS; IFS+='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'wait -np IFS; IFS+='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'HOME='\''v'\''; IFS='\'''\''; : ${IFS:=~}; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'HOME='\''v'\''; unset IFS; : ${IFS=~}; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'for IFS in v; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  'for opt in '\''-va[0]'\''; do printf "$opt" '\''%s'\'' 1; done' \
+  'select IFS in v; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  'declare -l IFS='\''V'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'declare -l opt='\''-Va[0]'\''; printf "$opt" '\''%s'\'' 1' \
+  'set -- '\''-'\'' '\''a[0]'\''; IFS='\''v'\''; printf "$*" '\''%s'\'' 1' \
+  'set -- '\''-'\'' '\''a[0]'\''; IFS='\''v'\''; printf "${*}" '\''%s'\'' 1' \
+  'set -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set "--" '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set \-\- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set "-e" -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'x='\''--'\''; set $x '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set '\''-'\'' '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set "-o" errexit -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set "-eo" errexit -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set "-oe" errexit -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set -o -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'x='\''--'\''; set -o "$x" '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set $'\''--'\'' '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set {-,-} '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set "--" '\''a'\'' '\''-va[0]'\''; printf "$2" '\''%s'\'' 1' \
+  'set "--" '\''a'\'' '\''b'\'' '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set "+" -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set -- '\''-va[0]'\''; for opt; do printf "$opt" '\''%s'\'' 1; done' \
+  'set -- '\''v'\''; for IFS; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  $'for opt\nin \'-va[0]\'; do printf "$opt" \'%s\' 1; done' \
+  $'for IFS\nin v; do opt=(\'-\' \'a[0]\'); printf "${opt[*]}" \'%s\' 1; done' \
+  $'set -- \'-va[0]\'; for opt\ndo printf "$opt" \'%s\' 1; done' \
+  $'set -- \'v\'; for IFS\ndo opt=(\'-\' \'a[0]\'); printf "${opt[*]}" \'%s\' 1; done' \
+  $'for opt # comment\nin \'-va[0]\'\ndo printf "$opt" \'%s\' 1; done' \
+  'set -- '\''-va[0]'\''; select opt; do printf "$opt" '\''%s'\'' 1; done' \
+  $'select opt\nin \'-va[0]\'; do printf "$opt" \'%s\' 1; done' \
+  $'select IFS\nin v; do opt=(\'-\' \'a[0]\'); printf "${opt[*]}" \'%s\' 1; done' \
+  $'set -- \'-va[0]\'; for opt\n{\n printf "$opt" \'%s\' 1\n}' \
+  'set -- "$FOO"; for IFS; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  'set -oo posix noglob -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set +oo posix noglob -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set -oeo posix noglob -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set "-oo" posix noglob -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set \-\o\o posix noglob -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set -oo posix noglob a '\''-va[0]'\''; printf "$2" '\''%s'\'' 1' \
+  'set -ooo posix noglob errexit -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  $'set -- \'-va[0]\'; for opt\n{>/dev/null printf "$opt" \'%s\' 1;}' \
+  $'set -- \'-va[0]\'; for opt\n{</dev/null printf "$opt" \'%s\' 1;}' \
+  $'set -- \'-va[0]\'; for opt\n{&>/dev/null printf "$opt" \'%s\' 1;}' \
+  $'set -- \'-va[0]\'; for opt\n{(printf "$opt" \'%s\' 1);}' \
+  $'set -- \'v\'; for IFS\n{>/dev/null opt=(\'-\' \'a[0]\'); printf "${opt[*]}" \'%s\' 1;}' \
+  $'set -- \'-va[0]\'; select opt\n{>/dev/null printf "$opt" \'%s\' 1;}' \
+  'x='\'''\''; set -- $x '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'arr=(); set -- "${arr[@]}" '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set -- $(echo) '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set --; set -- "$@" '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'x='\''a b'\''; set -- $x '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- {a,b} '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'arr=(a b); set -- "${arr[@]}" '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- $(echo a b) '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- f* '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- f[12] '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- a b; set -- $* '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- a b; set -- "$@" '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'arr=(a b); set -- "${x:-${arr[@]}}" '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'arr=(a b); set -- "${!arr[@]}" '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- '\''-va[0]'\''; printf "${01}" '\''%s'\'' 1' \
+  'set -- '\''-va[0]'\''; printf "${001}" '\''%s'\'' 1' \
+  'set -- a '\''-va[0]'\''; printf "${02}" '\''%s'\'' 1' \
+  'set -- 1 2 3 4 5 6 7 8 '\''-va[0]'\''; printf "${09}" '\''%s'\'' 1' \
+  'set -- 1 2 3 4 5 6 7 8 9 '\''-va[0]'\''; printf "${010}" '\''%s'\'' 1' \
+  $'set -- \'-va[0]\'; for opt\nin "${01}"; do printf "$opt" \'%s\' 1; done' \
+  'set -- '\''-va[0]'\''; time for opt; do printf "$opt" '\''%s'\'' 1; done' \
+  'time for opt in '\''-va[0]'\''; do printf "$opt" '\''%s'\'' 1; done' \
+  $'time for opt\nin \'-va[0]\'; do printf "$opt" \'%s\' 1; done' \
+  'time -p for opt in '\''-va[0]'\''; do printf "$opt" '\''%s'\'' 1; done' \
+  'time -- for opt in '\''-va[0]'\''; do printf "$opt" '\''%s'\'' 1; done' \
+  'time ! for opt in '\''-va[0]'\''; do printf "$opt" '\''%s'\'' 1; done' \
+  '! time for opt in '\''-va[0]'\''; do printf "$opt" '\''%s'\'' 1; done' \
+  'time select opt in '\''-va[0]'\''; do printf "$opt" '\''%s'\'' 1; done' \
+  'time for IFS in v; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  'for IFS in [u-w]; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  'for IFS in [v]; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  $'for IFS\nin [u-w]; do opt=(\'-\' \'a[0]\'); printf "${opt[*]}" \'%s\' 1; done' \
+  'set -- a=* '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- a=? '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- a=[12] '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- a+=* '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set a=* '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -oo posix noglob a=* '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- v=1; for IFS; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  'set -- v+=1; for IFS; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  'set -- v=1; select IFS; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  'set -- v=1; time for IFS; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  $'set -- v=1; for IFS\n{>/dev/null opt=(\'-\' \'a[0]\'); printf "${opt[*]}" \'%s\' 1;}' \
+  'for x in v=1; do opt="-${x%%=*}a[0]"; printf "$opt" '\''%s'\'' 1; done' \
+  'for opt in -{u..w}a[0]; do printf "$opt" '\''%s'\'' 1; done' \
+  'for c in {u..w}; do opt="-${c}a[0]"; printf "$opt" '\''%s'\'' 1; done' \
+  'select opt in -{u..w}a[0]; do printf "$opt" '\''%s'\'' 1; done' \
+  'opt=(-{u..w}a[0]); printf "${opt[1]}" '\''%s'\'' 1' \
+  'for opt in -[u-w]a[0]; do printf "$opt" '\''%s'\'' 1; done' \
+  'for opt in ?va[0]; do printf "$opt" '\''%s'\'' 1; done' \
+  'for opt in *; do printf "$opt" '\''%s'\'' 1; done' \
+  'opt=({-v,a[0]}); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=(*); printf "${opt[0]}" '\''%s'\'' 1' \
+  'opt=(-[u-w]a[0]); printf "${opt[0]}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'OLDPWD='\''-va[0]'\''; set -- ~-; printf "$1" '\''%s'\'' 1' \
+  'PWD='\''-va[0]'\''; set -- ~+; printf "$1" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=~; printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; for opt in ~; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-v'\''; opt=~/a[0]; printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=(~); printf "${opt[0]}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=([0]=~); printf "${opt[0]}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=${x:-~}; printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; for opt in {~,x}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; opt=({~,x}); printf "${opt[0]}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; for opt in ~{,}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; opt=(~{,}); printf "${opt[0]}" '\''%s'\'' 1' \
+  'OLDPWD='\''-va[0]'\''; for opt in {~-,x}; do printf "$opt" '\''%s'\'' 1; done' \
+  'PWD='\''-va[0]'\''; opt=({~+,x}); printf "${opt[0]}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; for opt in {x,~}; do printf "$opt" '\''%s'\'' 1; done' \
+  'OLDPWD='\''-va[0]'\''; for opt in ~{-,+}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; printf {~,x} '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; printf ~{,} '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt=${x/a/~}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt=${x//a/~}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt="${x/a/~}"; printf "$opt" '\''%s'\'' 1' \
+  'x=a; OLDPWD='\''-va[0]'\''; opt=${x/a/~-}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; PWD='\''-va[0]'\''; opt=${x//a/~+}; printf "$opt" '\''%s'\'' 1' \
+  'printf -v HOME '\''%s'\'' '\''-va[0]'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'printf -v OLDPWD '\''%s'\'' '\''-va[0]'\''; set -- ~-; printf "$1" '\''%s'\'' 1' \
+  'printf -v PWD '\''%s'\'' '\''-va[0]'\''; set -- ~+; printf "$1" '\''%s'\'' 1' \
+  'printf -vHOME '\''%s'\'' '\''-va[0]'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'read -r HOME <<< '\''-va[0]'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'read -r -a HOME <<< '\''-va[0]'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'unset OLDPWD; : ${OLDPWD:=-va[0]}; set -- ~-; printf "$1" '\''%s'\'' 1' \
+  'unset HOME; : ${HOME:=$x}; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'unset HOME; : "${x:-${HOME:=-va[0]}}"; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; for opt in ~{x,}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; for opt in ~{a,b,}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; opt=(~{x,}); printf "${opt[1]}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=(); opt+=(~{x,}); printf "${opt[1]}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; select opt in ~{x,}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; printf ~{x,} '\''%s'\'' 1' \
+  'OLDPWD='\''-va[0]'\''; for opt in ~{,}{-,x}; do printf "$opt" '\''%s'\'' 1; done' \
+  'PWD='\''-va[0]'\''; printf ~{,}{+,x} '\''%s'\'' 1' \
+  'OLDPWD='\''-va[0]'\''; opt=(~{,}{-,x}); printf "${opt[0]}" '\''%s'\'' 1' \
+  'PWD='\''-va[0]'\''; for opt in ~{,}{+,x}; do printf "$opt" '\''%s'\'' 1; done' \
+  'OLDPWD='\''-va[0]'\''; select opt in ~{,}{-,x}; do printf "$opt" '\''%s'\'' 1; done' \
+  'PWD='\''-va[0]'\''; opt=(~{,}{+,x}); printf "${opt[0]}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=$(printf '\''%s'\'' {~,}); printf "$opt" '\''%s'\'' 1' \
+  'OLDPWD='\''-va[0]'\''; opt=$(printf '\''%s'\'' {~-,}); printf "$opt" '\''%s'\'' 1' \
+  'PWD='\''-va[0]'\''; opt=$(printf '\''%s'\'' {~+,}); printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; printf $(printf '\''%s'\'' {~,}) '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=$(printf '\''%s'\'' ~{x,}); printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=$(echo $(printf '\''%s'\'' {~,})); printf "$opt" '\''%s'\'' 1' \
+  'x='\''/'\''; HOME='\''-va[0]'\''; opt=${x////~}; printf "$opt" '\''%s'\'' 1' \
+  'x='\''/a'\''; OLDPWD='\''-va[0]'\''; opt="${x///a/~-}"; printf "$opt" '\''%s'\'' 1' \
+  'x='\''/'\''; PWD='\''-va[0]'\''; opt="${x////~+}"; printf "$opt" '\''%s'\'' 1' \
+  'x='\''/a'\''; HOME='\''-va[0]'\''; opt=${x///a/~}; printf "$opt" '\''%s'\'' 1' \
+  'x='\''/'\''; OLDPWD='\''-va[0]'\''; opt=${x////~-}; printf "$opt" '\''%s'\'' 1' \
+  'x='\''/a'\''; PWD='\''-va[0]'\''; opt="${x///a/~+}"; printf "$opt" '\''%s'\'' 1' \
+  'x='\''/a'\''; HOME='\''-va[0]'\''; opt=${x/\/a/~}; printf "$opt" '\''%s'\'' 1' \
+  'x='\''/a'\''; HOME='\''-va[0]'\''; opt=${x//\/a/~}; printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=${x:-:~}; printf "${opt#:}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=${x:-~:a}; printf "${opt%:a}" '\''%s'\'' 1' \
+  'y=1; HOME='\''-va[0]'\''; opt=${y:+:~}; printf "${opt#:}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=${x-:~}; printf "${opt#:}" '\''%s'\'' 1' \
+  'OLDPWD='\''-va[0]'\''; export opt=${x:-:~-}; printf "${opt#:}" '\''%s'\'' 1' \
+  'PWD='\''-va[0]'\''; opt=${x:-~+:a}; printf "${opt%:a}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=${x:-${y:-:~}}; printf "${opt#:}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=${x:-:~:a}; printf "$opt" '\''%s'\'' 1' \
+  'v=HOME; read -r -a "$v" <<< '\''-va[0]'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'read -r -a "$(echo HOME)" <<< '\''-va[0]'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'v=OLDPWD; read -ra "$v" <<< '\''-va[0]'\''; set -- ~-; printf "$1" '\''%s'\'' 1' \
+  'read -r -a "${x:-HOME}" <<< '\''-va[0]'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'read -r -p "$prompt" -a "$v" <<< '\''-va[0]'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'read -ra "${x:-PWD}" <<< '\''-va[0]'\''; set -- ~+; printf "$1" '\''%s'\'' 1' \
+  'read -r -a '\''HOME'\'' <<< '\''-va[0]'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'export {x,HOME=-va[0]}; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'readonly {x,PWD=-va[0]}; set -- ~+; printf "$1" '\''%s'\'' 1' \
+  'readonly {x,OLDPWD=-va[0]}; set -- ~-; printf "$1" '\''%s'\'' 1' \
+  'declare -- {x,HOME=-v}; opt=~; opt+='\''a[0]'\''; printf "$opt" '\''%s'\'' 1' \
+  'f(){ local -- {x,HOME=-v}; opt=~; opt+='\''a[0]'\''; printf "$opt" '\''%s'\'' 1; }; f' \
+  'typeset -- {x,HOME=-v}; opt=~; opt+='\''a[0]'\''; printf "$opt" '\''%s'\'' 1' \
+  'export {x,HOME}=-va[0]; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'declare {x,HOME=-v}; opt=~; opt+='\''a[0]'\''; printf "$opt" '\''%s'\'' 1' \
+  'export {x,opt=-va[0]}; printf "$opt" '\''%s'\'' 1' \
+  'readonly {x,opt=-va[0]}; printf "$opt" '\''%s'\'' 1' \
+  'declare -- {x,opt=-va[0]}; printf "$opt" '\''%s'\'' 1' \
+  'OLDPWD='\''-va[0]'\''; for opt in ~{x,}-; do printf "$opt" '\''%s'\'' 1; done' \
+  'PWD='\''-va[0]'\''; opt=(~{x,}+); printf "${opt[1]}" '\''%s'\'' 1' \
+  'OLDPWD='\''-va[0]'\''; for opt in ~{a,}{b,}-; do printf "$opt" '\''%s'\'' 1; done' \
+  'PWD='\''-va[0]'\''; for opt in ~{a,}{b,}+; do printf "$opt" '\''%s'\'' 1; done' \
+  'OLDPWD='\''-va[0]'\''; for opt in ~{x,}-/a; do printf "$opt" '\''%s'\'' 1; done' \
+  'PWD='\''-va[0]'\''; for opt in ~{x,}+/a; do printf "$opt" '\''%s'\'' 1; done' \
+  'OLDPWD='\''-va[0]'\''; for opt in ~{x,}-:a; do printf "${opt%:a}" '\''%s'\'' 1; done' \
+  'PWD='\''-va[0]'\''; select opt in ~{x,}+; do printf "$opt" '\''%s'\'' 1; done' \
+  'OLDPWD='\''-va[0]'\''; printf ~{x,}- '\''%s'\'' 1' \
+  'OLDPWD='\''-va[0]'\''; for opt in {a,~{x,}-}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; for opt in ~{'\''x}'\'',}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; for opt in ~{'\'' '\'',}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; for opt in ~{\},}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; for opt in ~{'\'';'\'',}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; for opt in ~{"}",}; do printf "$opt" '\''%s'\'' 1; done' \
+  'OLDPWD='\''-va[0]'\''; for opt in ~{'\''x}'\'',-}; do printf "$opt" '\''%s'\'' 1; done' \
+  'PWD='\''-va[0]'\''; for opt in ~{"}",+}; do printf "$opt" '\''%s'\'' 1; done' \
+  'OLDPWD='\''-va[0]'\''; for opt in ~{'\'' '\'',-}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; opt=$(printf '\''%s'\'' ~{'\''x}'\'',}); printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=$(case x in x) printf '\''%s'\'' {~,};; esac); printf "$opt" '\''%s'\'' 1' \
+  'opt=$(case x in x) printf '\''%s'\'' '\''-va[0]'\'';; esac); printf "$opt" '\''%s'\'' 1' \
+  'v='\''-va[0]'\''; opt=$(case x in x) printf '\''%s'\'' "$v";; esac); printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=$(case x in x) printf '\''%s'\'' ~;; esac); printf "$opt" '\''%s'\'' 1' \
+  'v='\''-va[0]'\''; opt=$(case x in a) echo ok;; x) printf '\''%s'\'' "$v";; esac); printf "$opt" '\''%s'\'' 1' \
+  'opt=$(case x in x) case y in y) printf '\''%s'\'' '\''-va[0]'\'';; esac;; esac); printf "$opt" '\''%s'\'' 1' \
+  'opt=$(case x in x) printf '\''%s'\'' "${v:--va[0]}";; esac); printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; for opt in ~:a; do printf "${opt%:a}" '\''%s'\'' 1; done' \
+  'OLDPWD='\''-va[0]'\''; for opt in ~-:a; do printf "${opt%:a}" '\''%s'\'' 1; done' \
+  'PWD='\''-va[0]'\''; for opt in ~+:a; do printf "${opt%:a}" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; opt=(~:a); printf "${opt[0]%:a}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=([0]=${x:-~:a}); printf "${opt[0]%:a}" '\''%s'\'' 1' \
+  'OLDPWD='\''-va[0]'\''; opt=([0]=${x:-~-:a}); printf "${opt[0]%:a}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=([0]=${x:-:~}); printf "${opt[0]#:}" '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt=$(printf '\''%s'\'' "${x/a/~:b}"); printf "${opt%:b}" '\''%s'\'' 1' \
+  'x=a; OLDPWD='\''-va[0]'\''; opt=$(printf '\''%s'\'' "${x/a/~-:b}"); printf "${opt%:b}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; for opt in x=~; do printf "${opt#x=}" '\''%s'\'' 1; done' \
+  'OLDPWD='\''-va[0]'\''; for opt in x=~-; do printf "${opt#x=}" '\''%s'\'' 1; done' \
+  'PWD='\''-va[0]'\''; for opt in x=~+; do printf "${opt#x=}" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; opt=$(printf '\''%s'\'' x=b:~); printf "${opt#x=b:}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=$(printf '\''%s'\'' x=~:a); printf "${opt%:a}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; printf ~:a '\''%s'\'' 1' \
+  'unset opt; : ${opt:=-va[0]}; printf "$opt" '\''%s'\'' 1' \
+  'unset opt; : ${opt=-va[0]}; printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; unset opt; : ${opt:=~}; printf "$opt" '\''%s'\'' 1' \
+  'OLDPWD='\''-va[0]'\''; unset opt; : ${opt=~-}; printf "$opt" '\''%s'\'' 1' \
+  'PWD='\''-va[0]'\''; unset opt; : ${opt:=~+}; printf "$opt" '\''%s'\'' 1' \
+  'opt=(); : ${opt[0]:=-va[0]}; printf "${opt[0]}" '\''%s'\'' 1' \
+  'opt=(); : ${opt[0]=-va[0]}; printf "${opt[0]}" '\''%s'\'' 1' \
+  'opt=('\''-v'\''); : ${opt[1]:='\''a[0]'\''}; printf "${opt[*]}" '\''%s'\'' 1' \
+  'v='\''-va[0]'\''; unset opt; : ${opt:=$v}; printf "$opt" '\''%s'\'' 1' \
+  'unset opt; : "${opt:=-va[0]}"; printf "$opt" '\''%s'\'' 1' \
+  'read -a[H]OME <<< '\''-va[0]'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'read -ra[O]LDPWD <<< '\''-va[0]'\''; set -- ~-; printf "$1" '\''%s'\'' 1' \
+  'read -a[P]WD <<< '\''-va[0]'\''; set -- ~+; printf "$1" '\''%s'\'' 1' \
+  'read -a[I]FS <<< '\''-va[0]'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'export {x,a='\''}'\'',HOME=-va[0]}; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'export {x,a='\''{'\'',opt=-va[0]}; printf "$opt" '\''%s'\'' 1' \
+  'export {x,a=\},HOME=-va[0]}; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'export {x,a=\{,opt=-va[0]}; printf "$opt" '\''%s'\'' 1' \
+  'export {x,a="}",OLDPWD=-va[0]}; set -- ~-; printf "$1" '\''%s'\'' 1' \
+  'readonly {x,a='\''}'\'',PWD=-va[0]}; set -- ~+; printf "$1" '\''%s'\'' 1' \
+  'readonly {x,a='\''{'\'',opt=-va[0]}; printf "$opt" '\''%s'\'' 1' \
+  'declare -- {x,a='\''}'\'',HOME=-v}; opt=~; opt+='\''a[0]'\''; printf "$opt" '\''%s'\'' 1' \
+  'declare -- {x,a='\''{'\'',opt=-va[0]}; printf "$opt" '\''%s'\'' 1' \
+  'f(){ local -- {x,a='\''}'\'',HOME=-v}; opt=~; opt+='\''a[0]'\''; printf "$opt" '\''%s'\'' 1; }; f' \
+  'typeset -- {x,a='\''}'\'',HOME=-v}; opt=~; opt+='\''a[0]'\''; printf "$opt" '\''%s'\'' 1' \
+  'export {x,a='\''}'\'',IFS=-va[0]}; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'export opt=-{t..w..2}a[0]; printf "$opt" '\''%s'\'' 1' \
+  'export HOME=-{t..w..2}a[0]; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'export OLDPWD=-{t..w..2}a[0]; set -- ~-; printf "$1" '\''%s'\'' 1' \
+  'export PWD=-{t..w..2}a[0]; set -- ~+; printf "$1" '\''%s'\'' 1' \
+  'readonly opt=-{t..w..2}a[0]; printf "$opt" '\''%s'\'' 1' \
+  'declare opt=-{t..w..2}a[0]; printf "$opt" '\''%s'\'' 1' \
+  'declare -- opt=-{t..w..2}a[0]; printf "$opt" '\''%s'\'' 1' \
+  'f(){ local opt=-{t..w..2}a[0]; printf "$opt" '\''%s'\'' 1; }; f' \
+  'typeset opt=-{t..w..2}a[0]; printf "$opt" '\''%s'\'' 1' \
+  'opt=$(printf '\''%s\n'\'' -{t..w..2}a[0] | tail -n 1); printf "$opt" '\''%s'\'' 1'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -739,7 +1190,220 @@ for c in \
   'xargs -I X find . -fprintf X fmt' \
   'xargs -I X find . -fprintf out X' \
   'xargs -I X find . -newermt X' \
-  'xargs -I X find . -name X -print'
+  'xargs -I X find . -name X -print' \
+  'case a in a) cat <<X; esac'$'\n''hello'$'\n''X' \
+  'case a in a) cat <<'\''X'\''; esac'$'\n''$(e$()cho GATE_AUDIT_MARKER)'$'\n''X' \
+  'cat <<X; case a in a) ;; esac'$'\n''hello'$'\n''X' \
+  'cat <<X; a=(1 2)'$'\n''hello'$'\n''X' \
+  'declare -I y=0; echo ok' \
+  'declare +I y=0; echo ok' \
+  'declare -I a[0]=1; echo ok' \
+  'declare -I +i y=x; echo ok' \
+  'declare +iI y=x; echo ok' \
+  'declare +I +i y=x; echo ok' \
+  'printf -v d '\''%s'\'' x' \
+  'printf -v d -- -v '\''a[0]'\''' \
+  'printf -v a '\''%s'\'' -{v,v}b[0]' \
+  'printf '\''%s'\'' hello' \
+  'printf '\''a[x]'\'' '\''%s'\'' 1' \
+  'printf $opt -- -v '\''a[0]'\''' \
+  'printf "{-v,x}" '\''a[x]'\'' '\''%s'\'' 1' \
+  'printf '\''{-v,x}'\'' '\''a[x]'\'' '\''%s'\'' 1' \
+  'printf {foo} '\''a[x]'\'' '\''%s'\'' 1' \
+  'printf -x '\''a[x]'\'' '\''%s'\'' 1' \
+  'printf "$fmt" hello' \
+  'printf [v] '\''%s'\'' 1' \
+  'printf - '\''%s'\'' 1' \
+  'printf '\''-'\'' '\''%s'\'' 1' \
+  'tag='\''[v1.0-rc1]'\''; printf "$tag %s" ok' \
+  'a='\''va[0]'\''; b='\''-'\''; printf "$a$b" '\''%s'\'' 1' \
+  'if true; then opt='\''-'\''; else opt='\''va[0]'\''; fi; printf "$opt" '\''%s'\'' 1' \
+  'export FOO=bar; printf "$FOO" hello' \
+  'readonly FMT='\''%s'\''; printf "$FMT" hello' \
+  'arr=(hello world); printf "$arr" '\''%s'\'' 1' \
+  ': {fd}>/dev/null' \
+  ': {a,b}>/dev/null' \
+  ': {a[x]} >/dev/null' \
+  ': "{a[x]}">/dev/null' \
+  'printf '\''%s\n'\'' '\''$[x]'\''' \
+  'opt=(); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=('\''hello'\''); opt+=('\''world'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=('\''-v'\''); opt=('\''a[0]'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'export "FOO=bar"; printf "$FOO" hello' \
+  'readonly '\''FMT=%s'\''; printf "$FMT" hello' \
+  'declare "x=hello"; printf "$x" '\''%s'\'' 1' \
+  'case x in x) opt='\''-'\'';; y) opt='\''va[0]'\'';; esac; printf "$opt" '\''%s'\'' 1' \
+  'case x in x) opt='\''hello'\'';; esac; printf "$opt" '\''%s'\'' 1' \
+  'opt=([1]='\''hello'\'' [0]='\''world'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[1]='\''hello'\''; opt[0]='\''world'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[10]='\''hello'\''; opt[2]='\''world'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[0]='\''hello'\''; opt[0]='\''world'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''-v'\''); opt=('\''a[0]'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[1]='\''-v'\''; opt=('\''a[0]'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt='\''va[0]'\''; opt+='\''-'\''; printf "$opt" '\''%s'\'' 1' \
+  'opt=([1]='\''a[0]'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[0]='\''-v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt='\''-'\''; opt='\''a[0]'\''; opt+='\''v'\''; printf "$opt" '\''%s'\'' 1' \
+  'opt='\''a[0]'\''; opt='\''-'\''; opt+='\''v'\''; printf "$opt" '\''%s'\'' 1' \
+  'opt='\''-v'\''; opt='\''a[0]'\''; printf "$opt" '\''%s'\'' 1' \
+  'opt=([1]='\''-'\''); opt=('\''a[0]'\''); opt+=('\''v'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''-v'\''); opt=('\''a[0]'\''); opt+=('\''x'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''a[0]'\''); opt=('\''-'\''); opt[0]+='\''v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=('\''-'\'' '\''a[0]'\''); opt=('\''v'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''foo[0]-bar'\''); opt[0]='\''v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt='\''-a[0]'\''; opt+='\''v'\''; printf "$opt" '\''%s'\'' 1' \
+  'opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\'' '\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS=$'\'' \t\n'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\'''\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\'':v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\'' '\''; IFS+='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf ${opt[@]} '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt=(); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt=('\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''-'\''; opt=('\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt=('\''hello'\'' '\''world'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt=('\''a'\'' '\''b'\'' '\''c'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'sep='\''v'\''; IFS="$sep"; opt=('\''hello'\'' '\''world'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${#opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf -- "${opt[*]}" '\''%s'\'' 1' \
+  'unset IFS; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); echo "${opt[*]}"' \
+  'IFS=$'\''a\0'\''v; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS=$'\''\0'\''a; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\'''\''; : "${x:-${IFS:=a}}"; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\'''\''; dummy=("${IFS:=a}"); opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS='\'''\''; [[ -n "${IFS:=a}" ]]; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'IFS={x,v}; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'export {x,FOO=bar}; echo ok' \
+  'wait -p var; IFS+='\''v'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'HOME='\''v'\''; IFS='\'''\''; : "${IFS:=~}"; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'for f in a b; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  'for opt in -v '\''a[0]'\''; do printf "$opt" '\''%s'\'' 1; done' \
+  'declare -l IFS='\''X'\''; opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1' \
+  'set -- '\''hello'\'' '\''world'\''; IFS='\''v'\''; printf "$*" '\''%s'\'' 1' \
+  'set -- -v '\''a[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set -euo pipefail; IFS='\''v'\''; printf "$*" '\''%s'\'' 1' \
+  'set "--"; printf "$1" '\''%s'\'' 1' \
+  'set "--" '\''hello'\'' '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set "--" '\''a'\'' '\''b'\'' '\''-va[0]'\''; printf "$2" '\''%s'\'' 1' \
+  'set "-e" -- -v '\''a[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set \-\- '\''hello'\'' '\''world'\''; printf "$1" '\''%s'\'' 1' \
+  'set -- '\''hello'\'' '\''world'\''; for opt; do printf "$opt" '\''%s'\'' 1; done' \
+  'set -- '\''hello'\''; for IFS; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  $'for opt\nin -v \'a[0]\'; do printf "$opt" \'%s\' 1; done' \
+  $'for IFS\nin a b; do opt=(\'-\' \'a[0]\'); printf "${opt[*]}" \'%s\' 1; done' \
+  $'for opt in \'hello\' \'world\'\ndo printf "$opt" \'%s\' 1; done' \
+  $'for opt in\ndo printf "$opt" \'%s\' 1; done' \
+  $'for f\ndo echo "$f"; done' \
+  'set -e -- '\''hello'\'' '\''world'\''; printf "$1" '\''%s'\'' 1' \
+  'set -o errexit -- '\''hello'\'' '\''world'\''; printf "$1" '\''%s'\'' 1' \
+  'set -oo posix noglob -- '\''hello'\'' '\''world'\''; printf "$1" '\''%s'\'' 1' \
+  'set -ooo posix noglob errexit -- '\''hello'\'' '\''world'\''; printf "$1" '\''%s'\'' 1' \
+  $'set -- \'hello\'; for opt\n{>/dev/null printf "$opt" \'%s\' 1;}' \
+  'set -- "$FOO" '\''hello'\''; printf "$1" '\''%s'\'' 1' \
+  'set -- '\''a'\'' '\''b'\''; set -- "$*" '\''hello'\''; printf "$1" '\''%s'\'' 1' \
+  'arr=(a b); set -- "${#arr[@]}" '\''hello'\''; printf "$1" '\''%s'\'' 1' \
+  'set -- '\''-va[0]'\''; printf "${0}" '\''%s'\'' 1' \
+  'set -- '\''-va[0]'\''; printf "${00}" '\''%s'\'' 1' \
+  'set -- '\''-va[0]'\''; printf "${02}" '\''%s'\'' 1' \
+  'set -- '\''hello'\'' '\''world'\''; printf "${01}" '\''%s'\'' 1' \
+  'time for i in 1 2 3; do echo "$i"; done' \
+  'time -p for f in *.txt; do echo "$f"; done' \
+  '! time for opt in '\''hello'\'' '\''world'\''; do printf "$opt" '\''%s'\'' 1; done' \
+  'for f in [u-w]; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  'set -- hello world' \
+  'set --;' \
+  'set "--" foo bar' \
+  'for i in 1 2 3; do echo "$i"; done' \
+  'for f in *.txt; do echo "$f"; done' \
+  'printf -- "%s\n" hello' \
+  'arr=(a b); set -- "${!arr[*]}" '\''user@example.com'\''' \
+  'arr=(a b); set -- "${!arr[*]}" '\''hello'\''; echo user@host' \
+  'arr=(a b); set -- "${!arr[*]}" '\''hello'\''' \
+  'set -- v=1; printf "$1" '\''%s'\'' 1' \
+  'set -- a=1 b=2; for IFS; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  'for x in a=1 b=2 c=3; do printf "$x" '\''%s'\'' 1; done' \
+  'for f in *.txt; do printf '\''%s\n'\'' "$f"; done' \
+  'for f in *; do echo "$f"; done' \
+  'for opt in {a,b}; do printf "$opt" '\''%s'\'' 1; done' \
+  'for opt in {1..3}; do printf "$opt" '\''%s'\'' 1; done' \
+  'opt=(*.txt); echo "${opt[@]}"' \
+  'opt=(a[0]); printf "${opt[@]}" '\''%s'\'' 1' \
+  'set -- ~; printf "$1" '\''%s'\'' 1' \
+  'HOME='\''hello'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'OLDPWD='\''hello'\''; set -- ~-; printf "$1" '\''%s'\'' 1' \
+  'PWD='\''hello'\''; set -- ~+; printf "$1" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; set -- ~user; printf "$1" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; set -- '\''~'\''; printf "$1" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt="${x:-~}"; printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; for opt in {~}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; for opt in ~{a,b}; do printf "$opt" '\''%s'\'' 1; done' \
+  'OLDPWD='\''-va[0]'\''; for opt in ~{,}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; opt=~{,}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt=${x/a/'\''~'\''}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt=${x/a/"~"}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt=${x/a/\~}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt=${x/a/b~}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt=${x/a/safe}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; opt=${x/a/~}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt=${x/a/~user}; printf "$opt" '\''%s'\'' 1' \
+  'read -r x <<< '\''hello'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'unset HOME; : ${HOME:=hello}; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'printf -v HOME '\''%s'\'' '\''hello'\''; echo ~' \
+  'printf "$fmt" hello; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; for opt in ~{}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; opt=(~{a,b}); printf "${opt[0]}" '\''%s'\'' 1' \
+  'OLDPWD='\''-va[0]'\''; for opt in ~{,}/dir-1; do printf "$opt" '\''%s'\'' 1; done' \
+  'OLDPWD='\''-va[0]'\''; for opt in ~{a,b}-foo; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; opt=$(printf '\''%s'\'' {~}); printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=$(for f in {a,b}; do echo ok; done); printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''hello'\''; opt=$(printf '\''%s'\'' {~,}); printf "$opt" '\''%s'\'' 1' \
+  'x='\''/'\''; HOME='\''-va[0]'\''; opt=${x///~}; printf "$opt" '\''%s'\'' 1' \
+  'x='\''/'\''; HOME='\''-va[0]'\''; opt=${x/////~}; printf "$opt" '\''%s'\'' 1' \
+  'x='\''/'\''; HOME='\''-va[0]'\''; opt=${x////'\''~'\''}; printf "$opt" '\''%s'\'' 1' \
+  'x='\''/a'\''; HOME='\''-va[0]'\''; opt="${x///a/'\''~'\''}"; printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; echo ${x:-:~}' \
+  'HOME='\''-va[0]'\''; printf '\''%s\n'\'' ${x:-:~}' \
+  'HOME='\''-va[0]'\''; opt="${x:-:~}"; printf "${opt#:}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt="${x:-~:a}"; printf "${opt%:a}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=${x:-":~"}; printf "${opt#:}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; opt=${x:-'\''~'\'':a}; printf "${opt%:a}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; echo ${x:-~:a}' \
+  'read -r -p "$prompt" -a arr <<< '\''1 2'\''' \
+  'read -rp "$prompt" x <<< '\''1'\''' \
+  'read -r -a arr <<< '\''hello'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'export {x,var=hello}; printf "$var" '\''%s'\'' 1' \
+  'export {x,HOME=hello}; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'declare -- {x,FOO=bar}; printf "$FOO" '\''%s'\'' 1' \
+  'OLDPWD='\''-va[0]'\''; for opt in ~{x,}-foo; do printf "$opt" '\''%s'\'' 1; done' \
+  'OLDPWD='\''-va[0]'\''; for opt in ~{a,b}-; do printf "$opt" '\''%s'\'' 1; done' \
+  'OLDPWD='\''-va[0]'\''; for opt in ~{a,}{b,c}-; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; for opt in ~{'\''x}'\'',a}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; for opt in ~{'\''x,}'\''}; do printf "$opt" '\''%s'\'' 1; done' \
+  'opt=$(case x in x) printf '\''%s'\'' hello;; esac); printf "$opt" '\''%s'\'' 1' \
+  'v='\''-va[0]'\''; opt=$(case "$v" in -va*) printf '\''%s'\'' hello;; esac); printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; for opt in :~; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; for opt in 1=~; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; for opt in "x"=~; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; for opt in x\=~; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; for opt in x=b\:~; do printf "$opt" '\''%s'\'' 1; done' \
+  ': ${opt:=hello}; printf "$opt" '\''%s'\'' 1' \
+  'x=hello; : ${opt:=$x}; printf "$opt" '\''%s'\'' 1' \
+  ': ${opt:=$x}; printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''hello'\''; unset opt; : ${opt:=~}; printf "$opt" '\''%s'\'' 1' \
+  ': ${opt:--va[0]}; printf "$opt" '\''%s'\'' 1' \
+  'opt='\''-v'\''; : ${opt:=a[0]}; printf "$opt" '\''%s'\'' 1' \
+  'export {x,a='\''}'\'',HOME=hello}; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'export {x,a='\''{'\'',opt=hello}; printf "$opt" '\''%s'\'' 1' \
+  'export {x,a='\''-va[0]'\'',HOME=hello}; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'declare -- {x,a='\''}'\'',FOO=bar}; printf "$FOO" '\''%s'\'' 1' \
+  'export opt={1..5}; printf "$opt" '\''%s'\'' 1' \
+  'export opt=-{t..w..2}a[0]; echo ok' \
+  'opt=-{t..w..2}a[0]; printf "$opt" '\''%s'\'' 1' \
+  'opt=$(printf '\''%s\n'\'' {1..5}); printf "$opt" '\''%s'\'' 1' \
+  'opt=$(ls -l src/{a,b}/[0-9]*); printf "$opt" '\''%s'\'' 1'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"
