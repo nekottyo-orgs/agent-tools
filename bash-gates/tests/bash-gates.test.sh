@@ -595,6 +595,17 @@ for c in \
   'printf [-]? '\''a[x]'\'' '\''%s'\'' 1' \
   'printf {,-va[0]} '\''%s'\'' 1' \
   'opt=-v; printf $opt var -v '\''a[x]'\'' '\''%s'\'' 1' \
+  'opt='\''-va[x]'\''; printf $opt '\''%s'\'' 1' \
+  'opt='\''-va[x]'\''; printf "$opt" '\''%s'\'' 1' \
+  'opt='\''-va[x]'\''; printf ${opt} '\''%s'\'' 1' \
+  'opt='\''-va[x]'\''; printf "${opt}" '\''%s'\'' 1' \
+  'printf ${opt:--va[0]} '\''%s'\'' 1' \
+  'printf "${opt:--va[0]}" '\''%s'\'' 1' \
+  'printf $(echo -va[0]) '\''%s'\'' 1' \
+  'printf "$(echo -va[0])" '\''%s'\'' 1' \
+  'printf {-va*,x} '\''%s'\'' 1' \
+  'printf $'\''-va[0]'\'' '\''%s'\'' 1' \
+  'printf $'\''\x2dva[0]'\'' '\''%s'\'' 1' \
   'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : {a[x]}>/dev/null' \
   'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : {a["x"]}>/dev/null' \
   'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : {a[b[0]]}>/dev/null' \
@@ -805,6 +816,12 @@ for c in \
   'printf '\''%s'\'' hello' \
   'printf '\''a[x]'\'' '\''%s'\'' 1' \
   'printf $opt -- -v '\''a[0]'\''' \
+  'printf "{-v,x}" '\''a[x]'\'' '\''%s'\'' 1' \
+  'printf '\''{-v,x}'\'' '\''a[x]'\'' '\''%s'\'' 1' \
+  'printf {foo} '\''a[x]'\'' '\''%s'\'' 1' \
+  'printf -x '\''a[x]'\'' '\''%s'\'' 1' \
+  'printf "$fmt" hello' \
+  'printf [v] '\''%s'\'' 1' \
   ': {fd}>/dev/null' \
   ': {a,b}>/dev/null' \
   ': {a[x]} >/dev/null' \

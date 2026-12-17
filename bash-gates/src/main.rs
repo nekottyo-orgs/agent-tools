@@ -663,6 +663,130 @@ fn printf_flag(
     }
 }
 
+fn hex_val(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+fn oct_val(b: u8) -> Option<u32> {
+    matches!(b, b'0'..=b'7').then(|| (b - b'0') as u32)
+}
+
+fn read_digits(base: u32, digit_fn: fn(u8) -> Option<u32>, max: usize, bs: &[u8]) -> (u32, usize) {
+    let mut val = 0u32;
+    let mut count = 0usize;
+    while count < max && count < bs.len() {
+        let Some(d) = digit_fn(bs[count]) else {
+            break;
+        };
+        val = val * base + d;
+        count += 1;
+    }
+    (val, count)
+}
+
+fn push_utf8_codepoint(cp: u32, out: &mut Vec<u8>) -> bool {
+    if cp <= 0x7f {
+        out.push(cp as u8);
+        true
+    } else if cp <= 0x7ff {
+        out.push((0xc0 | (cp >> 6)) as u8);
+        out.push((0x80 | (cp & 0x3f)) as u8);
+        true
+    } else if cp <= 0xffff {
+        out.push((0xe0 | (cp >> 12)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3f)) as u8);
+        out.push((0x80 | (cp & 0x3f)) as u8);
+        true
+    } else if cp <= 0x10ffff {
+        out.push((0xf0 | (cp >> 18)) as u8);
+        out.push((0x80 | ((cp >> 12) & 0x3f)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3f)) as u8);
+        out.push((0x80 | (cp & 0x3f)) as u8);
+        true
+    } else {
+        false
+    }
+}
+
+fn decode_ansi_c_escape(bs: &[u8]) -> (Vec<u8>, usize) {
+    let mut out = Vec::new();
+    match bs {
+        [b'a', ..] => (vec![0x07], 1),
+        [b'b', ..] => (vec![0x08], 1),
+        [b'e' | b'E', ..] => (vec![0x1b], 1),
+        [b'f', ..] => (vec![0x0c], 1),
+        [b'n', ..] => (vec![0x0a], 1),
+        [b'r', ..] => (vec![0x0d], 1),
+        [b't', ..] => (vec![0x09], 1),
+        [b'v', ..] => (vec![0x0b], 1),
+        [b @ (b'\\' | b'\'' | b'"' | b'?'), ..] => (vec![*b], 1),
+        [b'x', ref rest @ ..] => {
+            let (val, count) = read_digits(16, hex_val, 2, rest);
+            if count == 0 {
+                (vec![b'\\', b'x'], 1)
+            } else {
+                (vec![(val & 0xff) as u8], 1 + count)
+            }
+        }
+        [b'u', ref rest @ ..] => {
+            let (val, count) = read_digits(16, hex_val, 4, rest);
+            if count > 0 && push_utf8_codepoint(val, &mut out) {
+                (out, 1 + count)
+            } else {
+                (vec![b'\\', b'u'], 1)
+            }
+        }
+        [b'U', ref rest @ ..] => {
+            let (val, count) = read_digits(16, hex_val, 8, rest);
+            if count > 0 && push_utf8_codepoint(val, &mut out) {
+                (out, 1 + count)
+            } else {
+                (vec![b'\\', b'U'], 1)
+            }
+        }
+        [b'c', ref rest @ ..] => match rest {
+            [] => (out, 1),
+            [ch, ..] => (vec![ch & 0x1f], 2),
+        },
+        [b, ..] if oct_val(*b).is_some() => {
+            let (val, count) = read_digits(8, oct_val, 3, bs);
+            (vec![(val & 0xff) as u8], count)
+        }
+        [b, ..] => (vec![b'\\', *b], 1),
+        [] => (out, 0),
+    }
+}
+
+fn read_ident(bs: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cur = skip_cont(bs);
+    let Some((&first, rest)) = cur.split_first() else {
+        return out;
+    };
+    if !is_ident_start_b(first) {
+        return out;
+    }
+    out.push(first);
+    cur = rest;
+    loop {
+        cur = skip_cont(cur);
+        let Some((&b, rest)) = cur.split_first() else {
+            break;
+        };
+        if !is_ident_char_b(b) {
+            break;
+        }
+        out.push(b);
+        cur = rest;
+    }
+    out
+}
+
 // wait のフラグ語の解釈 (WaitOpt / WaitMaybe 共用)。フラグ語でなければ None、
 // フラグ語なら (opaque か, 次のモード) を返す。-p の変数名は添字が算術評価されるため追跡する
 fn wait_flag(
@@ -960,6 +1084,17 @@ struct Frame {
     word_has_glob: bool,
     word_has_bracket: bool,
     word_has_brace: bool,
+    word_exp_dash_v: bool,
+    word_exp_bracket: bool,
+    sub_last_dash: bool,
+    sub_has_dash_v: bool,
+    sub_has_bracket: bool,
+    param_name: Vec<u8>,
+    param_seen_sub: bool,
+    param_is_len: bool,
+    param_expect_op_char: bool,
+    assign_dash_v: Vec<Vec<u8>>,
+    assign_bracket: Vec<Vec<u8>>,
     pending_heredocs: Vec<Heredoc>,
 }
 
@@ -999,6 +1134,17 @@ impl Frame {
             word_has_glob: false,
             word_has_bracket: false,
             word_has_brace: false,
+            word_exp_dash_v: false,
+            word_exp_bracket: false,
+            sub_last_dash: false,
+            sub_has_dash_v: false,
+            sub_has_bracket: false,
+            param_name: Vec::new(),
+            param_seen_sub: false,
+            param_is_len: false,
+            param_expect_op_char: false,
+            assign_dash_v: Vec::new(),
+            assign_bracket: Vec::new(),
             pending_heredocs: Vec::new(),
         }
     }
@@ -1014,6 +1160,13 @@ impl Frame {
         self.word_has_glob = false;
         self.word_has_bracket = false;
         self.word_has_brace = false;
+        self.word_exp_dash_v = false;
+        self.word_exp_bracket = false;
+        self.sub_last_dash = false;
+        self.param_name.clear();
+        self.param_seen_sub = false;
+        self.param_is_len = false;
+        self.param_expect_op_char = false;
     }
 
     fn reset_cmd(&mut self) {
@@ -1089,6 +1242,16 @@ impl Frame {
         stack.push(parent);
     }
 
+    fn note_sub_byte(&mut self, b: u8) {
+        if b == b'v' && self.sub_last_dash {
+            self.sub_has_dash_v = true;
+        }
+        if b == b'[' {
+            self.sub_has_bracket = true;
+        }
+        self.sub_last_dash = b == b'-';
+    }
+
     fn add_word_byte(&mut self, b: u8, quoted: bool) {
         let is_eq = !quoted
             && b == b'='
@@ -1101,6 +1264,11 @@ impl Frame {
             self.arr_sub = next_arr_sub(self.in_word, b, quoted, self.arr_sub);
         }
         self.io_var_sub = next_io_var_sub(self.in_word, b, quoted, self.io_var_sub);
+        if matches!(self.delim, Delim::CmdSub)
+            || (matches!(self.delim, Delim::ParamSub { .. }) && self.param_seen_op)
+        {
+            self.note_sub_byte(b);
+        }
         let keep_word = self.keep_word();
         self.in_word = true;
         if keep_word {
@@ -1108,6 +1276,26 @@ impl Frame {
         }
         self.word_had_quotes |= quoted;
         self.is_assign_rhs |= is_eq;
+    }
+
+    fn record_assign(&mut self) {
+        if !self.is_assign_rhs {
+            return;
+        }
+        let Some(eq) = self.word.iter().position(|&b| b == b'=') else {
+            return;
+        };
+        let lhs_raw = &self.word[..eq];
+        let lhs = lhs_raw.strip_suffix(b"+").unwrap_or(lhs_raw);
+        let rhs = &self.word[eq + 1..];
+        let has_dash_v = self.word_exp_dash_v || rhs.windows(2).any(|w| w == b"-v");
+        let has_bracket = self.word_exp_bracket || rhs.contains(&b'[');
+        if has_dash_v && !self.assign_dash_v.iter().any(|v| v.as_slice() == lhs) {
+            self.assign_dash_v.push(lhs.to_vec());
+        }
+        if has_bracket && !self.assign_bracket.iter().any(|v| v.as_slice() == lhs) {
+            self.assign_bracket.push(lhs.to_vec());
+        }
     }
 
     // リダイレクト対象語 (skip_redir_word) は、行継続を挟んでもコマンドにならないので除く。コマンド語側の継続は引き続き opaque
@@ -1216,6 +1404,7 @@ impl Frame {
                         return true;
                     }
                 }
+                self.record_assign();
                 self.clear_word();
                 return false;
             }
@@ -1427,10 +1616,10 @@ impl Frame {
                     || self.word_has_bracket
                     || self.brace_may_expand()
                 {
-                    if (self.word_had_expansion
-                        || self.word_has_glob
-                        || self.brace_may_expand())
-                        && self.word.contains(&b'[')
+                    if self.word_has_glob
+                        || (self.word_exp_dash_v && self.word_exp_bracket)
+                        || ((self.word_had_expansion || self.brace_may_expand())
+                            && self.word.contains(&b'['))
                     {
                         return true;
                     }
@@ -1635,6 +1824,9 @@ impl Frame {
                 self.find_skip_args = find_value_args(&self.word);
             }
         }
+        if self.decl_args && self.is_assign_rhs {
+            self.record_assign();
+        }
         self.clear_word();
         false
     }
@@ -1656,6 +1848,44 @@ impl Frame {
     }
 }
 
+fn lookup_assigned_var(cur: &Frame, stack: &[Frame], name: &[u8]) -> (bool, bool) {
+    let mut dash_v = false;
+    let mut bracket = false;
+    for f in std::iter::once(cur).chain(stack.iter()) {
+        dash_v |= f.assign_dash_v.iter().any(|v| v.as_slice() == name);
+        bracket |= f.assign_bracket.iter().any(|v| v.as_slice() == name);
+    }
+    (dash_v, bracket)
+}
+
+fn note_dollar_var(cur: &mut Frame, stack: &[Frame], after: &[u8], in_sub_body: bool) {
+    if cur.assign_dash_v.is_empty()
+        && cur.assign_bracket.is_empty()
+        && stack
+            .iter()
+            .all(|f| f.assign_dash_v.is_empty() && f.assign_bracket.is_empty())
+    {
+        return;
+    }
+    let name = read_ident(after);
+    if name.is_empty() {
+        return;
+    }
+    let (dv, br) = lookup_assigned_var(cur, stack, &name);
+    if dv {
+        cur.word_exp_dash_v = true;
+        if in_sub_body {
+            cur.sub_has_dash_v = true;
+        }
+    }
+    if br {
+        cur.word_exp_bracket = true;
+        if in_sub_body {
+            cur.sub_has_bracket = true;
+        }
+    }
+}
+
 fn pop_frame(cur: Frame, stack: &mut Vec<Frame>) -> Frame {
     match stack.pop() {
         Some(mut parent) => {
@@ -1663,6 +1893,36 @@ fn pop_frame(cur: Frame, stack: &mut Vec<Frame>) -> Frame {
                 cur.delim,
                 Delim::CmdSub | Delim::Arith | Delim::ParamSub { .. }
             );
+            let is_sub = matches!(cur.delim, Delim::CmdSub | Delim::ParamSub { .. });
+            if is_sub {
+                let (var_dv, var_br) = if matches!(cur.delim, Delim::ParamSub { .. })
+                    && !cur.param_name.is_empty()
+                {
+                    lookup_assigned_var(&parent, stack, &cur.param_name)
+                } else {
+                    (false, false)
+                };
+                let dv = cur.sub_has_dash_v || var_dv;
+                let br = cur.sub_has_bracket || var_br;
+                parent.word_exp_dash_v |= dv;
+                parent.word_exp_bracket |= br;
+                if matches!(parent.delim, Delim::CmdSub | Delim::ParamSub { .. }) {
+                    parent.sub_has_dash_v |= dv;
+                    parent.sub_has_bracket |= br;
+                }
+            }
+            if cur.delim == Delim::CaseBody {
+                for v in cur.assign_dash_v {
+                    if !parent.assign_dash_v.iter().any(|x| x == &v) {
+                        parent.assign_dash_v.push(v);
+                    }
+                }
+                for v in cur.assign_bracket {
+                    if !parent.assign_bracket.iter().any(|x| x == &v) {
+                        parent.assign_bracket.push(v);
+                    }
+                }
+            }
             parent.in_word |= is_exp;
             parent.word_had_expansion |= is_exp;
             if is_exp {
@@ -1924,14 +2184,23 @@ fn is_opaque(bs: &[u8]) -> bool {
                 [] => break,
             },
             Quote::AnsiC => match bs[i..] {
-                [b'\\', _, ..] => i += 2,
                 [b'\\'] => return true,
+                [b'\\', ref rest @ ..] => {
+                    let (decoded, consumed) = decode_ansi_c_escape(rest);
+                    for b in decoded {
+                        cur.add_word_byte(b, true);
+                    }
+                    i += 1 + consumed;
+                }
                 [b'\'', ..] => {
                     cur.quote = Quote::None;
                     cur.in_word = true;
                     i += 1;
                 }
-                [_, ..] => i += 1,
+                [b, ..] => {
+                    cur.add_word_byte(b, true);
+                    i += 1;
+                }
                 [] => break,
             },
             Quote::Double => match bs[i..] {
@@ -1997,6 +2266,10 @@ fn is_opaque(bs: &[u8]) -> bool {
                                 if cur.expands_head() {
                                     return true;
                                 }
+                                let in_sub = matches!(cur.delim, Delim::CmdSub)
+                                    || (matches!(cur.delim, Delim::ParamSub { .. })
+                                        && cur.param_seen_op);
+                                note_dollar_var(&mut cur, &stack, after, in_sub);
                                 cur.word_had_expansion = true;
                                 cur.mark_arr_sub_other();
                             }
@@ -2082,7 +2355,14 @@ fn is_opaque(bs: &[u8]) -> bool {
                     }
                     match bs[i..] {
                         [b'\\', b'\r', b'\n', ..] => i += 3,
-                        [b'\\', b'\n', ..] | [b'\\', _, ..] => i += 2,
+                        [b'\\', b'\n', ..] => i += 2,
+                        [b'\\', b, ..] => {
+                            if cur.param_seen_op {
+                                cur.param_expect_op_char = false;
+                                cur.note_sub_byte(b);
+                            }
+                            i += 2;
+                        }
                         [b'\\'] => return true,
                         [b'"', ..] => {
                             cur.quote = Quote::Double;
@@ -2129,7 +2409,11 @@ fn is_opaque(bs: &[u8]) -> bool {
                                     i = bs.len() - after.len() + 1;
                                 }
                                 [b'[', ..] => return true,
-                                _ => i += 1,
+                                _ => {
+                                    let in_sub = cur.param_seen_op;
+                                    note_dollar_var(&mut cur, &stack, after, in_sub);
+                                    i += 1;
+                                }
                             }
                         }
                         [b'`', ..] => return true,
@@ -2138,6 +2422,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                                 return true;
                             }
                             cur.in_word = true;
+                            cur.param_seen_sub = true;
                             i += 1;
                         }
                         // ${!name} 等は name の値をパラメータ名として再評価し、a[$(...)] の添字で
@@ -2149,6 +2434,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                             {
                                 return true;
                             }
+                            if !cur.in_word && !cur.param_seen_op {
+                                cur.param_is_len = true;
+                            }
                             i += 1;
                         }
                         [b'}', ..] => {
@@ -2157,23 +2445,30 @@ fn is_opaque(bs: &[u8]) -> bool {
                         }
                         [b'[', ref rest @ ..] => {
                             if !cur.param_seen_op {
+                                cur.param_seen_sub = true;
                                 let after = skip_cont(rest);
                                 let Some(consumed) = is_safe_array_subscript(after) else {
                                     return true;
                                 };
                                 i = bs.len() - after.len() + consumed;
                             } else {
+                                cur.param_expect_op_char = false;
+                                cur.note_sub_byte(b'[');
                                 i += 1;
                             }
                         }
                         [b':', ref rest @ ..] => {
                             if !cur.param_seen_op {
-                                let is_substr = !matches!(
+                                let has_op_char = matches!(
                                     skip_cont(rest).first(),
                                     Some(b'-' | b'=' | b'?' | b'+')
                                 );
                                 cur.param_seen_op = true;
-                                cur.param_arith = is_substr;
+                                cur.param_arith = !has_op_char;
+                                cur.param_expect_op_char = has_op_char;
+                            } else {
+                                cur.param_expect_op_char = false;
+                                cur.note_sub_byte(b':');
                             }
                             i += 1;
                         }
@@ -2182,6 +2477,21 @@ fn is_opaque(bs: &[u8]) -> bool {
                             let is_op = is_pat_op || matches!(b, b'-' | b'+' | b'=' | b'?');
                             let is_special_param = matches!(b, b'?' | b'-' | b'@' | b'*' | b'$');
                             let enter_op = !cur.param_seen_op && cur.in_word && is_op;
+                            if cur.param_seen_op {
+                                if cur.param_expect_op_char {
+                                    cur.param_expect_op_char = false;
+                                } else {
+                                    cur.note_sub_byte(b);
+                                }
+                            } else if !cur.in_word && b == b'#' {
+                                cur.param_is_len = true;
+                            } else if !enter_op
+                                && !cur.param_seen_sub
+                                && !cur.param_is_len
+                                && is_ident_char_b(b)
+                            {
+                                cur.param_name.push(b);
+                            }
                             cur.param_seen_op |= enter_op;
                             cur.param_pattern |= enter_op && is_pat_op;
                             cur.in_word |= is_ident_char_b(b) || is_special_param;
@@ -2283,6 +2593,8 @@ fn is_opaque(bs: &[u8]) -> bool {
                                     if head_or_find {
                                         return true;
                                     }
+                                    let in_sub = cur.delim == Delim::CmdSub;
+                                    note_dollar_var(&mut cur, &stack, after, in_sub);
                                     cur.word_had_expansion = true;
                                     cur.mark_arr_sub_other();
                                     cur.mark_io_var_non_sub_bad();
@@ -4762,6 +5074,17 @@ mod tests {
             "printf [-]? 'a[x]' '%s' 1",
             "printf {,-va[0]} '%s' 1",
             "opt=-v; printf $opt var -v 'a[x]' '%s' 1",
+            "opt='-va[x]'; printf $opt '%s' 1",
+            "opt='-va[x]'; printf \"$opt\" '%s' 1",
+            "opt='-va[x]'; printf ${opt} '%s' 1",
+            "opt='-va[x]'; printf \"${opt}\" '%s' 1",
+            "printf ${opt:--va[0]} '%s' 1",
+            "printf \"${opt:--va[0]}\" '%s' 1",
+            "printf $(echo -va[0]) '%s' 1",
+            "printf \"$(echo -va[0])\" '%s' 1",
+            "printf {-va*,x} '%s' 1",
+            "printf $'-va[0]' '%s' 1",
+            "printf $'\\x2dva[0]' '%s' 1",
             // RC4: redirection {var}> fd variable with array subscript at non-command position
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : {a[x]}>/dev/null",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : {a[x]}</dev/null",
@@ -5066,6 +5389,14 @@ mod tests {
         assert!(selected_names("printf '%s' hello").is_empty());
         assert!(selected_names("printf 'a[x]' '%s' 1").is_empty());
         assert!(selected_names("printf $opt -- -v 'a[0]'").is_empty());
+        assert!(selected_names("printf '%s' -v 'a[0]'").is_empty());
+        assert!(selected_names("printf -- -v 'a[0]'").is_empty());
+        assert!(selected_names("printf \"{-v,x}\" 'a[x]' '%s' 1").is_empty());
+        assert!(selected_names("printf '{-v,x}' 'a[x]' '%s' 1").is_empty());
+        assert!(selected_names("printf {foo} 'a[x]' '%s' 1").is_empty());
+        assert!(selected_names("printf -x 'a[x]' '%s' 1").is_empty());
+        assert!(selected_names("printf \"$fmt\" hello").is_empty());
+        assert!(selected_names("printf [v] '%s' 1").is_empty());
         assert!(selected_names(": {fd}>/dev/null").is_empty());
         assert!(selected_names(": {a,b}>/dev/null").is_empty());
         assert!(selected_names(": {a[x]} >/dev/null").is_empty());
