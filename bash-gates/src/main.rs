@@ -60,6 +60,10 @@ enum FailMode {
 struct Entry {
     command: String,
     via: String,
+    #[serde(default, deserialize_with = "notice_list")]
+    events: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "notice_list")]
+    targets: Option<Vec<String>>,
     #[serde(default = "default_timeout")]
     timeout: u64,
     #[serde(default)]
@@ -70,6 +74,11 @@ struct Entry {
     fail_mode: FailMode,
     #[serde(default)]
     fail_mode_reason: Option<String>,
+}
+
+// 未指定と明示的な null を区別し、通知用のキーを gate に書いたら拒否する。
+fn notice_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(d).map(Some)
 }
 
 fn default_timeout() -> u64 {
@@ -2942,6 +2951,13 @@ fn validate_entries(entries: &[Entry], path: &Path) -> Result<(), String> {
                 e.command
             ));
         }
+        if e.via == PARENT && (e.events.is_some() || e.targets.is_some()) {
+            return Err(format!(
+                "bash-gates: {} の {} に通知用の events / targets は指定できません",
+                path.display(),
+                e.command
+            ));
+        }
         if e.timeout == 0 || e.timeout > 300 {
             return Err(format!(
                 "bash-gates: {} の {} の timeout ({}) が範囲外 (1..=300)。manifest を直してから再実行すること",
@@ -3490,6 +3506,8 @@ mod tests {
                 let entry = || Entry {
                     command: String::new(),
                     via: PARENT.into(),
+                    events: None,
+                    targets: None,
                     timeout: 10,
                     words: words.clone(),
                     substrings: substrings.clone(),
@@ -3574,6 +3592,8 @@ mod tests {
         Entry {
             command: command.into(),
             via: PARENT.into(),
+            events: None,
+            targets: None,
             timeout: 10,
             words: vec!["git".into()],
             substrings: vec![],
@@ -4061,6 +4081,8 @@ mod tests {
             .map(|c| Entry {
                 command: (*c).into(),
                 via: PARENT.into(),
+                events: None,
+                targets: None,
                 timeout: 10,
                 words: vec![],
                 substrings: vec![],
@@ -4116,6 +4138,8 @@ mod tests {
             Entry {
                 command: "gh-gate.sh".into(),
                 via: PARENT.into(),
+                events: None,
+                targets: None,
                 timeout: 10,
                 words: vec!["gh".into()],
                 substrings: vec![],
@@ -4125,6 +4149,8 @@ mod tests {
             Entry {
                 command: "git-gate.sh".into(),
                 via: PARENT.into(),
+                events: None,
+                targets: None,
                 timeout: 10,
                 words: vec!["git".into()],
                 substrings: vec![],
@@ -4134,6 +4160,8 @@ mod tests {
             Entry {
                 command: "sub-gate.sh".into(),
                 via: PARENT.into(),
+                events: None,
+                targets: None,
                 timeout: 10,
                 words: vec![],
                 substrings: vec!["SUB_SKIP".into()],
@@ -4934,7 +4962,7 @@ mod tests {
 
     #[test]
     fn manifest_entry_deserialization_and_validation() {
-        let base = r#"{"managed":[],"external":[],"inactive":[],"excluded":[],"dispatched":[{"command":"other.sh","via":"another.sh"},{"command":"a.sh","via":"bash-gates.sh","words":["git"]}]}"#;
+        let base = r#"{"managed":[],"external":[],"inactive":[],"excluded":[],"dispatched":[{"command":"other.sh","via":"notice-bundle.sh","events":["SessionStart"],"targets":["claude"]},{"command":"a.sh","via":"bash-gates.sh","words":["git"]}]}"#;
         let m: Manifest = serde_json::from_str(base).unwrap();
         assert_eq!(m.dispatched.len(), 2);
         assert!(m.dispatched[1].fail_mode == FailMode::FailClose);
@@ -4943,6 +4971,15 @@ mod tests {
 
         let entries: Vec<Entry> = m.dispatched.into_iter().filter(|e| e.via == PARENT).collect();
         assert!(validate_entries(&entries, Path::new("m.json")).is_ok());
+
+        let mut gate = make_entry("a.sh", FailMode::FailClose, None);
+        gate.events = Some(vec!["SessionStart".into()]);
+        assert!(validate_entries(&[gate], Path::new("m.json")).is_err());
+
+        let mut gate = make_entry("a.sh", FailMode::FailClose, None);
+        gate.targets = Some(vec![]);
+        assert!(validate_entries(&[gate], Path::new("m.json")).is_err());
+        assert!(serde_json::from_str::<Manifest>(&base.replace(r#"["claude"]"#, "null")).is_err());
 
         let unknown_field = r#"{"dispatched":[{"command":"a.sh","via":"bash-gates.sh","word":["git"]}]}"#;
         assert!(serde_json::from_str::<Manifest>(unknown_field).is_err());
@@ -4953,6 +4990,8 @@ mod tests {
         let e_boundary = |timeout, words: Vec<&str>, substrings: Vec<&str>| Entry {
             command: "a.sh".into(),
             via: PARENT.into(),
+            events: None,
+            targets: None,
             timeout,
             words: words.into_iter().map(String::from).collect(),
             substrings: substrings.into_iter().map(String::from).collect(),
@@ -4990,6 +5029,8 @@ mod tests {
             Entry {
                 command: "over_close.sh".into(),
                 via: PARENT.into(),
+                events: None,
+                targets: None,
                 timeout: u64::MAX,
                 words: vec!["x".into()],
                 substrings: vec![],
@@ -4999,6 +5040,8 @@ mod tests {
             Entry {
                 command: "over_open.sh".into(),
                 via: PARENT.into(),
+                events: None,
+                targets: None,
                 timeout: u64::MAX,
                 words: vec!["x".into()],
                 substrings: vec![],
