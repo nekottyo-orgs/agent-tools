@@ -898,7 +898,7 @@ enum ArgMode {
     ForIn,
     ForList,
     SetOpt,
-    SetOptArg,
+    SetOptArg(usize),
     SetArgs,
 }
 
@@ -1191,6 +1191,7 @@ struct Frame {
     word_had_quotes: bool,
     word_had_expansion: bool,
     word_had_dyn_exp: bool,
+    word_had_split_exp: bool,
     is_assign_rhs: bool,
     word_has_glob: bool,
     word_has_bracket: bool,
@@ -1204,6 +1205,7 @@ struct Frame {
     param_is_len: bool,
     param_expect_op_char: bool,
     param_star_sub: bool,
+    param_at_sub: bool,
     param_assign_op: bool,
     ifs_sep: DashVSub,
     ifs_may_empty: bool,
@@ -1252,6 +1254,7 @@ impl Frame {
             word_had_quotes: false,
             word_had_expansion: false,
             word_had_dyn_exp: false,
+            word_had_split_exp: false,
             is_assign_rhs: false,
             word_has_glob: false,
             word_has_bracket: false,
@@ -1265,6 +1268,7 @@ impl Frame {
             param_is_len: false,
             param_expect_op_char: false,
             param_star_sub: false,
+            param_at_sub: false,
             param_assign_op: false,
             ifs_sep: DashVSub::default(),
             ifs_may_empty: false,
@@ -1288,6 +1292,7 @@ impl Frame {
         self.word_had_quotes = false;
         self.word_had_expansion = false;
         self.word_had_dyn_exp = false;
+        self.word_had_split_exp = false;
         self.is_assign_rhs = false;
         self.word_has_glob = false;
         self.word_has_bracket = false;
@@ -1298,6 +1303,7 @@ impl Frame {
         self.param_is_len = false;
         self.param_expect_op_char = false;
         self.param_star_sub = false;
+        self.param_at_sub = false;
         self.param_assign_op = false;
     }
 
@@ -1491,7 +1497,14 @@ impl Frame {
         self.record_ifs_rhs(stack, is_plus, is_dyn, rhs);
     }
 
-    fn record_pos_arg(&mut self) {
+    fn record_pos_arg(&mut self) -> bool {
+        if self.word_had_split_exp
+            || self.word_has_glob
+            || self.word_has_bracket
+            || self.brace_may_expand()
+        {
+            return true;
+        }
         self.set_idx += 1;
         self.pos_may_dyn |= self.word_had_dyn_exp
             || self.word_has_glob
@@ -1500,6 +1513,7 @@ impl Frame {
         self.record_assign_var(b"*", self.word_dv, true, true);
         let idx_str = self.set_idx.to_string();
         self.record_assign_var(idx_str.as_bytes(), self.word_dv, false, false);
+        false
     }
 
     fn record_for_positional(&mut self, stack: &[Frame]) {
@@ -1535,17 +1549,16 @@ impl Frame {
         }
         if matches!(self.word.as_slice(), b"--" | b"-") {
             self.arg_mode = ArgMode::SetArgs;
-        } else if matches!(self.word.as_slice(), b"-o" | b"+o") {
-            self.arg_mode = ArgMode::SetOptArg;
         } else if (self.word.starts_with(b"-") || self.word.starts_with(b"+"))
             && self.word.len() > 1
         {
-            if self.word[1..].contains(&b'o') {
-                self.arg_mode = ArgMode::SetOptArg;
+            let o_count = self.word[1..].iter().filter(|&&b| b == b'o').count();
+            if o_count > 0 {
+                self.arg_mode = ArgMode::SetOptArg(o_count);
             }
         } else if self.word != b"+" {
             self.arg_mode = ArgMode::SetArgs;
-            self.record_pos_arg();
+            return self.record_pos_arg();
         }
         false
     }
@@ -1781,7 +1794,7 @@ impl Frame {
                 self.cmd_pos = true;
                 return false;
             }
-            if self.wrapper == WrapperKind::None
+            if matches!(self.wrapper, WrapperKind::None | WrapperKind::Time)
                 && !self.word_had_quotes
                 && matches!(self.word.as_slice(), b"for" | b"select")
             {
@@ -2159,6 +2172,7 @@ impl Frame {
                 if name == b"IFS" {
                     let is_dyn = self.word_had_dyn_exp
                         || self.word_has_glob
+                        || self.word_has_bracket
                         || self.brace_may_expand();
                     let rhs = self.word.clone();
                     self.record_ifs_rhs(stack, false, is_dyn, &rhs);
@@ -2170,7 +2184,7 @@ impl Frame {
                     return true;
                 }
             }
-            ArgMode::SetOptArg => {
+            ArgMode::SetOptArg(rem) => {
                 let may_expand = self.word_had_expansion
                     || self.word_has_glob
                     || self.word_has_bracket
@@ -2178,15 +2192,21 @@ impl Frame {
                 if may_expand {
                     return true;
                 }
-                self.arg_mode = ArgMode::SetOpt;
-                if (self.word.starts_with(b"-") || self.word.starts_with(b"+"))
-                    && self.handle_set_opt()
-                {
-                    return true;
+                if self.word.starts_with(b"-") || self.word.starts_with(b"+") {
+                    self.arg_mode = ArgMode::SetOpt;
+                    if self.handle_set_opt() {
+                        return true;
+                    }
+                } else if rem <= 1 {
+                    self.arg_mode = ArgMode::SetOpt;
+                } else {
+                    self.arg_mode = ArgMode::SetOptArg(rem - 1);
                 }
             }
             ArgMode::SetArgs => {
-                self.record_pos_arg();
+                if self.record_pos_arg() {
+                    return true;
+                }
             }
         }
         if self.in_find {
@@ -2338,6 +2358,16 @@ fn note_dollar_var(cur: &mut Frame, stack: &[Frame], after: &[u8], in_sub_body: 
     }
 }
 
+fn normalize_param_lookup_name(name: &[u8]) -> &[u8] {
+    if !name.is_empty() && name.iter().all(|b| b.is_ascii_digit()) {
+        let pos = name.iter().position(|&b| b != b'0').unwrap_or(name.len());
+        if pos < name.len() {
+            return &name[pos..];
+        }
+    }
+    name
+}
+
 fn pop_frame(cur: Frame, stack: &mut Vec<Frame>) -> Frame {
     match stack.pop() {
         Some(mut parent) => {
@@ -2347,11 +2377,23 @@ fn pop_frame(cur: Frame, stack: &mut Vec<Frame>) -> Frame {
             );
             let is_sub = matches!(cur.delim, Delim::CmdSub | Delim::ParamSub { .. });
             let parent_is_sub = matches!(parent.delim, Delim::CmdSub | Delim::ParamSub { .. });
+            let parent_in_double = parent.quote == Quote::Double
+                || matches!(parent.delim, Delim::ParamSub { in_double: true });
+            let is_split_exp = match cur.delim {
+                Delim::CmdSub | Delim::Arith => !parent_in_double,
+                Delim::ParamSub { in_double } => !in_double || cur.param_at_sub,
+                _ => false,
+            };
+            let propagate_param_at = matches!(
+                (&parent.delim, &cur.delim),
+                (Delim::ParamSub { .. }, Delim::ParamSub { .. })
+            ) && cur.param_at_sub;
             if is_sub {
                 let var_dv = if matches!(cur.delim, Delim::ParamSub { .. })
                     && !cur.param_name.is_empty()
                 {
-                    lookup_assigned_var(&parent, stack, &cur.param_name).0
+                    let lookup_name = normalize_param_lookup_name(&cur.param_name);
+                    lookup_assigned_var(&parent, stack, lookup_name).0
                 } else {
                     DashVSub::default()
                 };
@@ -2429,6 +2471,8 @@ fn pop_frame(cur: Frame, stack: &mut Vec<Frame>) -> Frame {
             parent.in_word |= is_exp;
             parent.word_had_expansion |= is_exp;
             parent.word_had_dyn_exp |= is_exp;
+            parent.word_had_split_exp |= is_split_exp;
+            parent.param_at_sub |= propagate_param_at;
             if is_exp && parent_is_sub {
                 parent.sub_has_dyn_exp = true;
             }
@@ -2809,6 +2853,13 @@ fn is_opaque(bs: &[u8]) -> bool {
                                 cur.word_had_expansion = true;
                                 cur.word_had_dyn_exp = true;
                                 cur.sub_has_dyn_exp |= in_sub;
+                                if after.first() == Some(&b'@') {
+                                    if matches!(cur.delim, Delim::ParamSub { .. }) {
+                                        cur.param_at_sub = true;
+                                    } else {
+                                        cur.word_had_split_exp = true;
+                                    }
+                                }
                                 cur.mark_arr_sub_other();
                             }
                             cur.add_word_byte(b'$', true);
@@ -2956,6 +3007,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                                     {
                                         cur.sub_has_dyn_exp = true;
                                     }
+                                    if in_sub && after.first() == Some(&b'@') {
+                                        cur.param_at_sub = true;
+                                    }
                                     i += 1;
                                 }
                             }
@@ -2967,6 +3021,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                             }
                             if !cur.in_word && !cur.param_seen_op && !cur.param_is_len {
                                 cur.param_name.push(b'*');
+                                cur.param_at_sub = true;
                             }
                             cur.in_word = true;
                             cur.param_seen_sub = true;
@@ -2975,14 +3030,20 @@ fn is_opaque(bs: &[u8]) -> bool {
                         // ${!name} 等は name の値をパラメータ名として再評価し、a[$(...)] の添字で
                         // コマンド置換が実行されうる。演算子右辺 (${v:-!}) や安全な特殊形式は通す。
                         [b'!', ref rest @ ..] => {
+                            let after = skip_cont(rest);
                             if !cur.in_word
                                 && !cur.param_seen_op
-                                && !is_safe_bang_param(skip_cont(rest))
+                                && !is_safe_bang_param(after)
                             {
                                 return true;
                             }
                             if !cur.in_word && !cur.param_seen_op {
                                 cur.param_is_len = true;
+                                if after.first().is_some_and(|&c| is_ident_start_b(c))
+                                    && after.contains(&b'@')
+                                {
+                                    cur.param_at_sub = true;
+                                }
                             }
                             i += 1;
                         }
@@ -2999,6 +3060,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                                 };
                                 if after.first() == Some(&b'*') && !cur.param_is_len {
                                     cur.param_star_sub = true;
+                                }
+                                if after.first() == Some(&b'@') && !cur.param_is_len {
+                                    cur.param_at_sub = true;
                                 }
                                 i = bs.len() - after.len() + consumed;
                             } else {
@@ -3163,6 +3227,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                                     note_dollar_var(&mut cur, &stack, after, in_sub);
                                     cur.word_had_expansion = true;
                                     cur.word_had_dyn_exp = true;
+                                    cur.word_had_split_exp = true;
                                     cur.sub_has_dyn_exp |= in_sub;
                                     cur.mark_arr_sub_other();
                                     cur.mark_io_var_non_sub_bad();
@@ -3564,7 +3629,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                             && (cur.cmd_pos || cur.arg_mode == ArgMode::ForIn)
                             && skip_cont(rest)
                                 .first()
-                                .is_none_or(|&c| is_space_b(c) || c == b'\n')
+                                .is_none_or(|&c| is_space_b(c) || is_sep_b(c))
                         {
                             if cur.arg_mode == ArgMode::ForIn {
                                 cur.record_for_positional(&stack);
@@ -5854,6 +5919,52 @@ mod tests {
             "select IFS\nin v; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done",
             "set -- '-va[0]'; for opt\n{\n printf \"$opt\" '%s' 1\n}",
             "set -- \"$FOO\"; for IFS; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done",
+            // Round 11 bypasses (Must 1-6)
+            "set -oo posix noglob -- '-va[0]'; printf \"$1\" '%s' 1",
+            "set +oo posix noglob -- '-va[0]'; printf \"$1\" '%s' 1",
+            "set -oeo posix noglob -- '-va[0]'; printf \"$1\" '%s' 1",
+            "set \"-oo\" posix noglob -- '-va[0]'; printf \"$1\" '%s' 1",
+            "set \\-\\o\\o posix noglob -- '-va[0]'; printf \"$1\" '%s' 1",
+            "set -oo posix noglob a '-va[0]'; printf \"$2\" '%s' 1",
+            "set -ooo posix noglob errexit -- '-va[0]'; printf \"$1\" '%s' 1",
+            "set -- '-va[0]'; for opt\n{>/dev/null printf \"$opt\" '%s' 1;}",
+            "set -- '-va[0]'; for opt\n{</dev/null printf \"$opt\" '%s' 1;}",
+            "set -- '-va[0]'; for opt\n{&>/dev/null printf \"$opt\" '%s' 1;}",
+            "set -- '-va[0]'; for opt\n{(printf \"$opt\" '%s' 1);}",
+            "set -- 'v'; for IFS\n{>/dev/null opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1;}",
+            "set -- '-va[0]'; select opt\n{>/dev/null printf \"$opt\" '%s' 1;}",
+            "x=''; set -- $x '-va[0]'; printf \"$1\" '%s' 1",
+            "arr=(); set -- \"${arr[@]}\" '-va[0]'; printf \"$1\" '%s' 1",
+            "set -- $(echo) '-va[0]'; printf \"$1\" '%s' 1",
+            "set --; set -- \"$@\" '-va[0]'; printf \"$1\" '%s' 1",
+            "x='a b'; set -- $x '-va[0]'; printf \"$3\" '%s' 1",
+            "set -- {a,b} '-va[0]'; printf \"$3\" '%s' 1",
+            "arr=(a b); set -- \"${arr[@]}\" '-va[0]'; printf \"$3\" '%s' 1",
+            "set -- $(echo a b) '-va[0]'; printf \"$3\" '%s' 1",
+            "set -- f* '-va[0]'; printf \"$3\" '%s' 1",
+            "set -- f[12] '-va[0]'; printf \"$3\" '%s' 1",
+            "set -- a b; set -- $* '-va[0]'; printf \"$3\" '%s' 1",
+            "set -- a b; set -- \"$@\" '-va[0]'; printf \"$3\" '%s' 1",
+            "arr=(a b); set -- \"${x:-${arr[@]}}\" '-va[0]'; printf \"$3\" '%s' 1",
+            "arr=(a b); set -- \"${!arr[@]}\" '-va[0]'; printf \"$3\" '%s' 1",
+            "set -- '-va[0]'; printf \"${01}\" '%s' 1",
+            "set -- '-va[0]'; printf \"${001}\" '%s' 1",
+            "set -- a '-va[0]'; printf \"${02}\" '%s' 1",
+            "set -- 1 2 3 4 5 6 7 8 '-va[0]'; printf \"${09}\" '%s' 1",
+            "set -- 1 2 3 4 5 6 7 8 9 '-va[0]'; printf \"${010}\" '%s' 1",
+            "set -- '-va[0]'; for opt\nin \"${01}\"; do printf \"$opt\" '%s' 1; done",
+            "set -- '-va[0]'; time for opt; do printf \"$opt\" '%s' 1; done",
+            "time for opt in '-va[0]'; do printf \"$opt\" '%s' 1; done",
+            "time for opt\nin '-va[0]'; do printf \"$opt\" '%s' 1; done",
+            "time -p for opt in '-va[0]'; do printf \"$opt\" '%s' 1; done",
+            "time -- for opt in '-va[0]'; do printf \"$opt\" '%s' 1; done",
+            "time ! for opt in '-va[0]'; do printf \"$opt\" '%s' 1; done",
+            "! time for opt in '-va[0]'; do printf \"$opt\" '%s' 1; done",
+            "time select opt in '-va[0]'; do printf \"$opt\" '%s' 1; done",
+            "time for IFS in v; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done",
+            "for IFS in [u-w]; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done",
+            "for IFS in [v]; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done",
+            "for IFS\nin [u-w]; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -6239,6 +6350,29 @@ mod tests {
         assert!(selected_names("for opt in 'hello' 'world'\ndo printf \"$opt\" '%s' 1; done").is_empty());
         assert!(selected_names("for opt in\ndo printf \"$opt\" '%s' 1; done").is_empty());
         assert!(selected_names("for f\ndo echo \"$f\"; done").is_empty());
+        // Round 11 controls & boundaries
+        assert!(selected_names("set -e -- 'hello' 'world'; printf \"$1\" '%s' 1").is_empty());
+        assert!(selected_names("set -o errexit -- 'hello' 'world'; printf \"$1\" '%s' 1").is_empty());
+        assert!(selected_names("set -oo posix noglob -- 'hello' 'world'; printf \"$1\" '%s' 1").is_empty());
+        assert!(selected_names("set -ooo posix noglob errexit -- 'hello' 'world'; printf \"$1\" '%s' 1").is_empty());
+        assert!(selected_names("set -- 'hello'; for opt\n{>/dev/null printf \"$opt\" '%s' 1;}").is_empty());
+        assert!(selected_names("set -- \"$FOO\" 'hello'; printf \"$1\" '%s' 1").is_empty());
+        assert!(selected_names("set -- 'a' 'b'; set -- \"$*\" 'hello'; printf \"$1\" '%s' 1").is_empty());
+        assert!(selected_names("arr=(a b); set -- \"${#arr[@]}\" 'hello'; printf \"$1\" '%s' 1").is_empty());
+        assert!(selected_names("set -- '-va[0]'; printf \"${0}\" '%s' 1").is_empty());
+        assert!(selected_names("set -- '-va[0]'; printf \"${00}\" '%s' 1").is_empty());
+        assert!(selected_names("set -- '-va[0]'; printf \"${02}\" '%s' 1").is_empty());
+        assert!(selected_names("set -- 'hello' 'world'; printf \"${01}\" '%s' 1").is_empty());
+        assert!(selected_names("time for i in 1 2 3; do echo \"$i\"; done").is_empty());
+        assert!(selected_names("time -p for f in *.txt; do echo \"$f\"; done").is_empty());
+        assert!(selected_names("! time for opt in 'hello' 'world'; do printf \"$opt\" '%s' 1; done").is_empty());
+        assert!(selected_names("for f in [u-w]; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done").is_empty());
+        assert!(selected_names("set -- hello world").is_empty());
+        assert!(selected_names("set --;").is_empty());
+        assert!(selected_names("set \"--\" foo bar").is_empty());
+        assert!(selected_names("for i in 1 2 3; do echo \"$i\"; done").is_empty());
+        assert!(selected_names("for f in *.txt; do echo \"$f\"; done").is_empty());
+        assert!(selected_names("printf -- \"%s\\n\" hello").is_empty());
     }
 
     #[test]

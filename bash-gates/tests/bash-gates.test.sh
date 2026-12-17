@@ -780,7 +780,52 @@ for c in \
   $'select opt\nin \'-va[0]\'; do printf "$opt" \'%s\' 1; done' \
   $'select IFS\nin v; do opt=(\'-\' \'a[0]\'); printf "${opt[*]}" \'%s\' 1; done' \
   $'set -- \'-va[0]\'; for opt\n{\n printf "$opt" \'%s\' 1\n}' \
-  'set -- "$FOO"; for IFS; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done'
+  'set -- "$FOO"; for IFS; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  'set -oo posix noglob -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set +oo posix noglob -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set -oeo posix noglob -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set "-oo" posix noglob -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set \-\o\o posix noglob -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set -oo posix noglob a '\''-va[0]'\''; printf "$2" '\''%s'\'' 1' \
+  'set -ooo posix noglob errexit -- '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  $'set -- \'-va[0]\'; for opt\n{>/dev/null printf "$opt" \'%s\' 1;}' \
+  $'set -- \'-va[0]\'; for opt\n{</dev/null printf "$opt" \'%s\' 1;}' \
+  $'set -- \'-va[0]\'; for opt\n{&>/dev/null printf "$opt" \'%s\' 1;}' \
+  $'set -- \'-va[0]\'; for opt\n{(printf "$opt" \'%s\' 1);}' \
+  $'set -- \'v\'; for IFS\n{>/dev/null opt=(\'-\' \'a[0]\'); printf "${opt[*]}" \'%s\' 1;}' \
+  $'set -- \'-va[0]\'; select opt\n{>/dev/null printf "$opt" \'%s\' 1;}' \
+  'x='\'''\''; set -- $x '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'arr=(); set -- "${arr[@]}" '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set -- $(echo) '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'set --; set -- "$@" '\''-va[0]'\''; printf "$1" '\''%s'\'' 1' \
+  'x='\''a b'\''; set -- $x '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- {a,b} '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'arr=(a b); set -- "${arr[@]}" '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- $(echo a b) '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- f* '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- f[12] '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- a b; set -- $* '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- a b; set -- "$@" '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'arr=(a b); set -- "${x:-${arr[@]}}" '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'arr=(a b); set -- "${!arr[@]}" '\''-va[0]'\''; printf "$3" '\''%s'\'' 1' \
+  'set -- '\''-va[0]'\''; printf "${01}" '\''%s'\'' 1' \
+  'set -- '\''-va[0]'\''; printf "${001}" '\''%s'\'' 1' \
+  'set -- a '\''-va[0]'\''; printf "${02}" '\''%s'\'' 1' \
+  'set -- 1 2 3 4 5 6 7 8 '\''-va[0]'\''; printf "${09}" '\''%s'\'' 1' \
+  'set -- 1 2 3 4 5 6 7 8 9 '\''-va[0]'\''; printf "${010}" '\''%s'\'' 1' \
+  $'set -- \'-va[0]\'; for opt\nin "${01}"; do printf "$opt" \'%s\' 1; done' \
+  'set -- '\''-va[0]'\''; time for opt; do printf "$opt" '\''%s'\'' 1; done' \
+  'time for opt in '\''-va[0]'\''; do printf "$opt" '\''%s'\'' 1; done' \
+  $'time for opt\nin \'-va[0]\'; do printf "$opt" \'%s\' 1; done' \
+  'time -p for opt in '\''-va[0]'\''; do printf "$opt" '\''%s'\'' 1; done' \
+  'time -- for opt in '\''-va[0]'\''; do printf "$opt" '\''%s'\'' 1; done' \
+  'time ! for opt in '\''-va[0]'\''; do printf "$opt" '\''%s'\'' 1; done' \
+  '! time for opt in '\''-va[0]'\''; do printf "$opt" '\''%s'\'' 1; done' \
+  'time select opt in '\''-va[0]'\''; do printf "$opt" '\''%s'\'' 1; done' \
+  'time for IFS in v; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  'for IFS in [u-w]; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  'for IFS in [v]; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  $'for IFS\nin [u-w]; do opt=(\'-\' \'a[0]\'); printf "${opt[*]}" \'%s\' 1; done'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -1067,7 +1112,29 @@ for c in \
   $'for IFS\nin a b; do opt=(\'-\' \'a[0]\'); printf "${opt[*]}" \'%s\' 1; done' \
   $'for opt in \'hello\' \'world\'\ndo printf "$opt" \'%s\' 1; done' \
   $'for opt in\ndo printf "$opt" \'%s\' 1; done' \
-  $'for f\ndo echo "$f"; done'
+  $'for f\ndo echo "$f"; done' \
+  'set -e -- '\''hello'\'' '\''world'\''; printf "$1" '\''%s'\'' 1' \
+  'set -o errexit -- '\''hello'\'' '\''world'\''; printf "$1" '\''%s'\'' 1' \
+  'set -oo posix noglob -- '\''hello'\'' '\''world'\''; printf "$1" '\''%s'\'' 1' \
+  'set -ooo posix noglob errexit -- '\''hello'\'' '\''world'\''; printf "$1" '\''%s'\'' 1' \
+  $'set -- \'hello\'; for opt\n{>/dev/null printf "$opt" \'%s\' 1;}' \
+  'set -- "$FOO" '\''hello'\''; printf "$1" '\''%s'\'' 1' \
+  'set -- '\''a'\'' '\''b'\''; set -- "$*" '\''hello'\''; printf "$1" '\''%s'\'' 1' \
+  'arr=(a b); set -- "${#arr[@]}" '\''hello'\''; printf "$1" '\''%s'\'' 1' \
+  'set -- '\''-va[0]'\''; printf "${0}" '\''%s'\'' 1' \
+  'set -- '\''-va[0]'\''; printf "${00}" '\''%s'\'' 1' \
+  'set -- '\''-va[0]'\''; printf "${02}" '\''%s'\'' 1' \
+  'set -- '\''hello'\'' '\''world'\''; printf "${01}" '\''%s'\'' 1' \
+  'time for i in 1 2 3; do echo "$i"; done' \
+  'time -p for f in *.txt; do echo "$f"; done' \
+  '! time for opt in '\''hello'\'' '\''world'\''; do printf "$opt" '\''%s'\'' 1; done' \
+  'for f in [u-w]; do opt=('\''-'\'' '\''a[0]'\''); printf "${opt[*]}" '\''%s'\'' 1; done' \
+  'set -- hello world' \
+  'set --;' \
+  'set "--" foo bar' \
+  'for i in 1 2 3; do echo "$i"; done' \
+  'for f in *.txt; do echo "$f"; done' \
+  'printf -- "%s\n" hello'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"
