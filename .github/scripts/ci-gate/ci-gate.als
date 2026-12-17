@@ -25,16 +25,17 @@
 //   java -jar <alloy.jar> exec -f -c EightPositionsRejected -t text -o /tmp/ci-gate-alloy \
 //     .github/scripts/ci-gate/ci-gate.als
 // check は scope 内の反例探索 (有限の全列挙ではない)。scope を 9 にしているのは、必須 7 job に
-// 重複や未知の job を足した反例 (最大 8 引数) まで含めるため。
+// 重複や未知の job を足した反例 (最大 8 引数) まで含めるため。個数の literal 8 は既定の
+// 4 bit Int (最大 7) に収まらないため、各コマンドで Int の bitwidth を 5 に上げる。
 
 module ciGate
 
 // check-results.sh の required_jobs と同じ並び・同じ 7 つ
 abstract sig Name {}
-one sig Paths, BashGates, HerdrTimeline, HookDispatcher, InboxCore, PrReviewGate, SecretScan, UnknownName extends Name {}
+one sig Paths, BashGates, HerdrTimeline, InboxCore, PrReviewGate, SecretScan, HookDispatcher, UnknownName extends Name {}
 
 fun Required : set Name {
-  Paths + BashGates + HerdrTimeline + HookDispatcher + InboxCore + PrReviewGate + SecretScan
+  Paths + BashGates + HerdrTimeline + InboxCore + PrReviewGate + SecretScan + HookDispatcher
 }
 
 abstract sig Result {}
@@ -81,7 +82,7 @@ assert Correspondence {
   scriptGate iff expected
 }
 
-check Correspondence for 9
+check Correspondence for 9 but 5 int
 
 // 8 position の例: 必須 7 job がすべて success / skipped でも、8 個目は必須 job の重複か
 // 未知の job になり、check-results.sh は失敗する。elems を見るだけでは重複した位置が消えるため、
@@ -96,12 +97,12 @@ assert EightPositionsRejected {
   eightPositions implies (not scriptGate and not expected)
 }
 
-check EightPositionsRejected for 9
+check EightPositionsRejected for 9 but 5 int
 
 // 8 position の入力が存在すること (check が空の集合で自明に通っていないことの確認)
 pred showEightPositions { eightPositions }
-run showEightPositions for 9
+run showEightPositions for 9 but 5 int
 
 // 成功する入力が存在すること (check が空の scope で自明に通っていないことの確認)
 pred showPass { expected }
-run showPass for 9
+run showPass for 9 but 5 int
