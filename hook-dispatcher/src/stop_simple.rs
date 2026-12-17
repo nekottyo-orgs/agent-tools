@@ -748,7 +748,7 @@ impl HookModule for SkillOutcomeGate {
             .unwrap_or_else(|| home_dir().join(".agents/state/skill-outcomes.jsonl"));
         let session_id = input.session_id.as_deref().unwrap_or("");
 
-        let transcript_objs = parse_jsonl_objects(tp);
+        let transcript_objs = input.transcript_records();
         let metric_objs = if metric_file.is_file() {
             parse_jsonl_objects(&metric_file)
         } else {
@@ -757,7 +757,7 @@ impl HookModule for SkillOutcomeGate {
 
         let mut missing: Vec<&str> = Vec::new();
         for skill in target_skills.split_whitespace() {
-            let Some(first_ts) = first_skill_ts(&transcript_objs, skill) else {
+            let Some(first_ts) = first_skill_ts(transcript_objs, skill) else {
                 continue;
             };
             if !has_outcome_since(&metric_objs, skill, &first_ts) {

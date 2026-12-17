@@ -3,7 +3,7 @@
 use crate::common::{
     body_lines, codex_stop_turn, codex_watch_blocks, env_non_empty, env_or, escape_posix_ere,
     find_executable, first_jsonl_object, home_dir, is_claude_sdk_cli, is_safe_path_component,
-    iso8601_to_epoch_us, message_text_of, parse_jsonl_objects, posix_cksum, question_matches,
+    iso8601_to_epoch_us, message_text_of, posix_cksum, question_matches,
     repo_root, run_cmd_timeout, utc_now_secs, CodexTurnCheck, QuestionMode,
 };
 use crate::hook_log::hook_log_event;
@@ -71,7 +71,7 @@ impl HookModule for KanbanStopGate {
         .trim_end_matches('/')
         .to_string();
 
-        let records = parse_jsonl_objects(tp);
+        let records = input.transcript_records();
         let candidates = extract_kanban_candidates(&records, &kanban_dir, &kanban_alt);
         if candidates.is_empty() {
             return Ok(ModuleOutput::Silent);
@@ -754,13 +754,13 @@ impl HookModule for CueQuestionGate {
             return Ok(ModuleOutput::Silent);
         }
 
-        let records = parse_jsonl_objects(tp);
+        let records = input.transcript_records();
         let mut seen_user = false;
         let mut user_is_q = false;
         let mut add_done = false;
         let mut cand_ids: HashSet<String> = HashSet::new();
 
-        for row in &records {
+        for row in records {
             if row.get_bool("isSidechain") == Some(true)
                 || row.get_bool("isMeta") == Some(true)
                 || row.get_bool("isCompactSummary") == Some(true)
@@ -1028,7 +1028,7 @@ impl HookModule for BoardUpdateGate {
             format!("{home}/.agents/skills/herdr-orchestrate/scripts/run-inbox.sh"),
         ];
 
-        let records = parse_jsonl_objects(tp);
+        let records = input.transcript_records();
         let turn_verdict = eval_board_update_turn(&records, &codex_turn, session_id, &home, &canonical);
 
         match turn_verdict {
@@ -2292,9 +2292,9 @@ impl HookModule for FrontdeskWatchGate {
             };
             n = val;
         } else {
-            let records = parse_jsonl_objects(tp);
+            let records = input.transcript_records();
             let mut cnt = 0usize;
-            for row in &records {
+            for row in records {
                 if row.get_bool("isSidechain") == Some(true)
                     || row.get_str("type") == Some("api-request-blob")
                 {
@@ -2440,10 +2440,8 @@ impl HookModule for WatchEscalationGate {
         let mut own = 0usize;
         let mut other = 0usize;
 
-        for line in tp_text.lines() {
-            let Ok(row) = parse_json_lenient(line.as_bytes()) else {
-                continue;
-            };
+        // 上の read_to_string は部分文字列の事前判定と、不正な UTF-8 で判定ごと降りる挙動のために残す。
+        for row in input.transcript_records() {
             if row.get_bool("isSidechain") == Some(true)
                 || row.get_bool("isCompactSummary") == Some(true)
                 || row.get_str("type") == Some("api-request-blob")

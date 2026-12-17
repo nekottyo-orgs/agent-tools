@@ -863,3 +863,27 @@ fn dispatch_deadline_for_isolates_by_event_and_host() {
         Duration::from_secs(20)
     );
 }
+
+#[test]
+fn cloned_hook_inputs_share_one_transcript_parse() {
+    // 確かめるのは HookInput の共有まで。各 module がこれを使うかは見ていない。
+    let path = std::env::temp_dir().join(format!("hook-shared-transcript-{}", std::process::id()));
+    std::fs::write(
+        &path,
+        "{\"type\":\"user\",\"t\":\"日本語 a\\\"b\\n末尾\"}\n壊れた行\n{\"type\":\"assistant\"}\n",
+    )
+    .unwrap();
+    let payload = format!(r#"{{"transcript_path":"{}"}}"#, path.display());
+    let input = HookInput::from_json(parse_json(payload.as_bytes()).unwrap()).unwrap();
+    let other = input.clone();
+
+    let first = input.transcript_records();
+    std::fs::remove_file(&path).unwrap();
+
+    assert_eq!(first.len(), 2, "先頭から末尾まで全行を読む");
+    assert_eq!(first[0].get_str("t"), Some("日本語 a\"b\n末尾"));
+    assert!(
+        std::ptr::eq(first, other.transcript_records()),
+        "clone した入力は読み直さず同じ record を共有する"
+    );
+}

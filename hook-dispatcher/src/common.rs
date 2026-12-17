@@ -286,6 +286,9 @@ pub fn codex_stop_turn(input: &HookInput, transcript_path: &Path) -> CodexTurnCh
 }
 
 /// `hooks/_shared/codex-stop.jq` の `codex_watch_blocks($turn; $tag)` と同等の判定。
+///
+/// `HookInput::transcript_records` は使わない。あちらは読めない行を落とすが、ここでは
+/// 該当 turn を数え始めた後の壊れた行を `None` (判定不能) にする必要がある。
 pub fn codex_watch_blocks(transcript_path: &Path, turn: &str, tag: &str) -> Option<usize> {
     let file = File::open(transcript_path).ok()?;
     let mut count: Option<usize> = None;

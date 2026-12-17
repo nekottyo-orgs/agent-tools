@@ -247,16 +247,16 @@ impl<'a> Parser<'a> {
                     }
                     _ => return Err(self.err(format!("未知のエスケープ: \\{}", esc as char))),
                 }
-            } else if b < 0x80 {
-                out.push(b as char);
-                self.pos += 1;
             } else {
-                let ch = self.text[self.pos..]
-                    .chars()
-                    .next()
-                    .ok_or_else(|| self.err("文字列の終端が不正です"))?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                // 1 文字ずつの push は数百 MB の transcript で gate の timeout を圧迫するため、
+                // 次の区切りまでまとめて写す。区切りは ASCII なので切り出し位置は文字境界になる。
+                let rest = &self.bytes[self.pos..];
+                let len = rest
+                    .iter()
+                    .position(|&c| c == b'"' || c == b'\\' || c < 0x20)
+                    .unwrap_or(rest.len());
+                out.push_str(&self.text[self.pos..self.pos + len]);
+                self.pos += len;
             }
         }
         Err(self.err("閉じ引用符がない文字列です"))
@@ -470,6 +470,7 @@ mod tests {
         assert!(parse_json(br#"{"a":1} extra"#).is_err());
         assert!(parse_json(br#"{"a":1,"a":2}"#).is_err());
         assert!(parse_json(b"\xff").is_err());
+        assert!(parse_json(b"\"a\x01b\"").is_err());
         assert!(parse_json(br#"{"bad":01}"#).is_err());
     }
 
