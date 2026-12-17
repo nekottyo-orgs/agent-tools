@@ -1050,13 +1050,14 @@ fn next_io_var_sub(in_word: bool, b: u8, quoted: bool, state: IoVarSub) -> IoVar
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct DashVSub {
     dash: bool,
     v: bool,
     bracket: bool,
     dash_v: bool,
     v_bracket: bool,
+    dash_bracket: bool,
     dash_v_bracket: bool,
 }
 
@@ -1075,6 +1076,7 @@ impl DashVSub {
             b'[' => {
                 self.dash_v_bracket |= self.dash_v;
                 self.v_bracket |= self.v;
+                self.dash_bracket |= self.dash;
                 self.bracket = true;
             }
             _ => {}
@@ -1087,6 +1089,7 @@ impl DashVSub {
             || (self.dash && other.v_bracket);
         self.dash_v |= other.dash_v || (self.dash && other.v);
         self.v_bracket |= other.v_bracket || (self.v && other.bracket);
+        self.dash_bracket |= other.dash_bracket || (self.dash && other.bracket);
         self.dash |= other.dash;
         self.v |= other.v;
         self.bracket |= other.bracket;
@@ -1098,16 +1101,33 @@ impl DashVSub {
         self.bracket |= other.bracket;
         self.dash_v |= other.dash_v;
         self.v_bracket |= other.v_bracket;
+        self.dash_bracket |= other.dash_bracket;
         self.dash_v_bracket |= other.dash_v_bracket;
     }
 
+    // 添字付き配列・複合配列・パラメータ展開では要素の記述順と展開順が一致しないため、
+    // 両方向の連結だけでなく 3 要素 (-, v, [) の任意の中間挿入 (-[ と v 等) に対しても
+    // 結合的・可換・単調な部分列閉包として結合する。
     fn combine_both(a: Self, b: Self) -> Self {
-        let mut ab = a;
-        ab.merge(b);
-        let mut ba = b;
-        ba.merge(a);
-        ab.join(ba);
-        ab
+        Self {
+            dash: a.dash || b.dash,
+            v: a.v || b.v,
+            bracket: a.bracket || b.bracket,
+            dash_v: a.dash_v || b.dash_v || (a.dash && b.v) || (b.dash && a.v),
+            v_bracket: a.v_bracket || b.v_bracket || (a.v && b.bracket) || (b.v && a.bracket),
+            dash_bracket: a.dash_bracket
+                || b.dash_bracket
+                || (a.dash && b.bracket)
+                || (b.dash && a.bracket),
+            dash_v_bracket: a.dash_v_bracket
+                || b.dash_v_bracket
+                || (a.dash_v && b.bracket)
+                || (b.dash_v && a.bracket)
+                || (a.dash && b.v_bracket)
+                || (b.dash && a.v_bracket)
+                || (a.dash_bracket && b.v)
+                || (b.dash_bracket && a.v),
+        }
     }
 }
 
@@ -5285,6 +5305,24 @@ mod tests {
             "opt=([1]='a[0]'); opt='-v'; printf \"${opt[@]}\" '%s' 1",
             "declare -A opt=([0]='a[0]' [1]='-v'); printf \"${opt[@]}\" '%s' 1",
             "opt[0]='a[0]'; opt[0]='-v'; printf \"${opt[@]}\" '%s' 1",
+            // Round 7 must: 3 ステップ以上の任意順序蓄積 (split += / IFS='' / ParamSub)
+            "opt[1]='a[0]'; opt[0]='-'; opt[0]+='v'; printf \"${opt[@]}\" '%s' 1",
+            "opt=([1]='a[0]'); opt='-'; opt+='v'; printf \"${opt[@]}\" '%s' 1",
+            "opt=([1]='a[0]'); opt+=([0]='-'); opt[0]+='v'; printf \"${opt[@]}\" '%s' 1",
+            "declare \"opt[1]=a[0]\" \"opt[0]=-\" \"opt[0]+=v\"; printf \"${opt[@]}\" '%s' 1",
+            "opt=([1]='a[0]'); case x in x) opt[0]='-'; opt[0]+='v';; esac; printf \"${opt[@]}\" '%s' 1",
+            "opt[010]='a[0]'; opt[2]='-'; opt[2]+='v'; printf \"${opt[@]}\" '%s' 1",
+            "IFS=''; opt=([0]='-' [2]='a[0]' [1]='v'); printf \"${opt[*]}\" '%s' 1",
+            "opt=([0]='-' [2]='a[0]'); opt[1]='v'; IFS=''; printf \"${opt[*]}\" '%s' 1",
+            "opt[0]='-'; opt[2]='a[0]'; opt[1]='v'; IFS=''; printf \"${opt[*]}\" '%s' 1",
+            "opt=([0]='-'); opt+=([2]='a[0]'); opt+=([1]='v'); IFS=''; printf \"${opt[*]}\" '%s' 1",
+            "opt=('-' 'a[0]'); opt[0]+='v'; printf \"${opt[@]}\" '%s' 1",
+            "opt=('-'); opt+=('a[0]'); opt[0]+='v'; printf \"${opt[@]}\" '%s' 1",
+            "opt=([1]='a[0]'); opt[0]=''; opt[0]+='-'; opt[0]+='v'; printf \"${opt[@]}\" '%s' 1",
+            "opt=([1]='a[0]'); opt+=([0]='-'); opt+=([0]+='v'); printf \"${opt[@]}\" '%s' 1",
+            "opt=([0]='-'); opt[2]='a[0]'; opt[0]+='v'; printf \"${opt[@]}\" '%s' 1",
+            "declare -a opt=([0]='-' [2]='a[0]' [1]='v'); IFS=''; printf \"${opt[*]}\" '%s' 1",
+            "a='-xa[0]'; b='v'; printf \"${a/x/$b}\" '%s' 1",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -5612,6 +5650,44 @@ mod tests {
         assert!(selected_names("opt='va[0]'; opt+='-'; printf \"$opt\" '%s' 1").is_empty());
         assert!(selected_names("opt=([1]='a[0]'); printf \"${opt[@]}\" '%s' 1").is_empty());
         assert!(selected_names("opt[0]='-v'; printf \"${opt[@]}\" '%s' 1").is_empty());
+        // Round 7 controls & boundaries (スカラー全体置き換え・compound 全体置き換え・安全順)
+        assert!(selected_names("opt='-'; opt='a[0]'; opt+='v'; printf \"$opt\" '%s' 1").is_empty());
+        assert!(selected_names("opt='a[0]'; opt='-'; opt+='v'; printf \"$opt\" '%s' 1").is_empty());
+        assert!(selected_names("opt='-v'; opt='a[0]'; printf \"$opt\" '%s' 1").is_empty());
+        assert!(selected_names("opt=([1]='-'); opt=('a[0]'); opt+=('v'); printf \"${opt[@]}\" '%s' 1").is_empty());
+        assert!(selected_names("opt=([1]='-v'); opt=('a[0]'); opt+=('x'); printf \"${opt[@]}\" '%s' 1").is_empty());
+        assert!(selected_names("opt=([1]='a[0]'); opt=('-'); opt[0]+='v'; printf \"${opt[@]}\" '%s' 1").is_empty());
+        assert!(selected_names("opt=('-' 'a[0]'); opt=('v'); printf \"${opt[@]}\" '%s' 1").is_empty());
+        assert!(selected_names("opt=([1]='foo[0]-bar'); opt[0]='v'; printf \"${opt[@]}\" '%s' 1").is_empty());
+        assert!(selected_names("opt='-a[0]'; opt+='v'; printf \"$opt\" '%s' 1").is_empty());
+    }
+
+    #[test]
+    fn dash_v_sub_combine_both_is_associative_and_commutative() {
+        let mut states = Vec::new();
+        for bits in 0u8..128 {
+            let d = DashVSub {
+                dash: (bits & 1) != 0,
+                v: (bits & 2) != 0,
+                bracket: (bits & 4) != 0,
+                dash_v: (bits & 8) != 0,
+                v_bracket: (bits & 16) != 0,
+                dash_bracket: (bits & 32) != 0,
+                dash_v_bracket: (bits & 64) != 0,
+            };
+            states.push(d);
+        }
+        for &a in &states {
+            for &b in &states {
+                assert_eq!(DashVSub::combine_both(a, b), DashVSub::combine_both(b, a));
+                for &c in &states {
+                    assert_eq!(
+                        DashVSub::combine_both(DashVSub::combine_both(a, b), c),
+                        DashVSub::combine_both(a, DashVSub::combine_both(b, c)),
+                    );
+                }
+            }
+        }
     }
 
     // 素直な実装 (先頭の `[` で割る)。is_valid_assign_lhs を末尾走査にしても結果が変わらないことの基準

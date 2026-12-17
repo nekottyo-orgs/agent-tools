@@ -428,6 +428,7 @@ structure DashVSub where
   bracket : Bool := false
   dashV : Bool := false
   vBracket : Bool := false
+  dashBracket : Bool := false
   dashVBracket : Bool := false
 deriving Repr, DecidableEq
 
@@ -440,7 +441,11 @@ private def DashVSub.feedByte (d : DashVSub) (b : UInt8) : DashVSub :=
   if b == 45 then { d with dash := true }
   else if b == 118 then { d with dashV := d.dashV || d.dash, v := true }
   else if b == 91 then
-    { d with dashVBracket := d.dashVBracket || d.dashV, vBracket := d.vBracket || d.v, bracket := true }
+    { d with
+      dashVBracket := d.dashVBracket || d.dashV,
+      vBracket := d.vBracket || d.v,
+      dashBracket := d.dashBracket || d.dash,
+      bracket := true }
   else d
 
 private def DashVSub.merge (a b : DashVSub) : DashVSub :=
@@ -449,6 +454,7 @@ private def DashVSub.merge (a b : DashVSub) : DashVSub :=
     bracket := a.bracket || b.bracket,
     dashV := a.dashV || b.dashV || (a.dash && b.v),
     vBracket := a.vBracket || b.vBracket || (a.v && b.bracket),
+    dashBracket := a.dashBracket || b.dashBracket || (a.dash && b.bracket),
     dashVBracket := a.dashVBracket || b.dashVBracket || (a.dashV && b.bracket) || (a.dash && b.vBracket) }
 
 private def DashVSub.join (a b : DashVSub) : DashVSub :=
@@ -457,10 +463,20 @@ private def DashVSub.join (a b : DashVSub) : DashVSub :=
     bracket := a.bracket || b.bracket,
     dashV := a.dashV || b.dashV,
     vBracket := a.vBracket || b.vBracket,
+    dashBracket := a.dashBracket || b.dashBracket,
     dashVBracket := a.dashVBracket || b.dashVBracket }
 
 private def DashVSub.combineBoth (a b : DashVSub) : DashVSub :=
-  (DashVSub.merge a b).join (DashVSub.merge b a)
+  { dash := a.dash || b.dash,
+    v := a.v || b.v,
+    bracket := a.bracket || b.bracket,
+    dashV := a.dashV || b.dashV || (a.dash && b.v) || (b.dash && a.v),
+    vBracket := a.vBracket || b.vBracket || (a.v && b.bracket) || (b.v && a.bracket),
+    dashBracket := a.dashBracket || b.dashBracket || (a.dash && b.bracket) || (b.dash && a.bracket),
+    dashVBracket := a.dashVBracket || b.dashVBracket ||
+      (a.dashV && b.bracket) || (b.dashV && a.bracket) ||
+      (a.dash && b.vBracket) || (b.dash && a.vBracket) ||
+      (a.dashBracket && b.v) || (b.dashBracket && a.v) }
 
 structure Frame where
   delim : Delim
@@ -1923,6 +1939,76 @@ theorem isOpaque_printf_scalar_plus_safe_ctrl :
     isOpaque (asciiBytes "opt='va[0]'; opt+='-'; printf \"$opt\" '%s' 1") = false := by
   decide
 
+/-- DashVSub.combineBoth は可換 -/
+theorem DashVSub.combineBoth_comm (a b : DashVSub) :
+    DashVSub.combineBoth a b = DashVSub.combineBoth b a := by
+  cases a; cases b
+  simp only [DashVSub.combineBoth]
+  congr 1 <;> ac_rfl
+
+/-- DashVSub.combineBoth は結合的 (3 ステップ以上の任意順序蓄積で取りこぼさない) -/
+theorem DashVSub.combineBoth_assoc (a b c : DashVSub) :
+    DashVSub.combineBoth (DashVSub.combineBoth a b) c =
+      DashVSub.combineBoth a (DashVSub.combineBoth b c) := by
+  cases a; cases b; cases c
+  simp only [DashVSub.combineBoth, Bool.and_or_distrib_left, Bool.and_or_distrib_right]
+  congr 1 <;> ac_rfl
+
+/-- S-printf-3step-split-plus: 添字逆順の後に `[0]+='v'` を追加する 3-step は fail-closed (true) -/
+theorem isOpaque_printf_3step_split_plus :
+    isOpaque (asciiBytes "opt[1]='a[0]'; opt[0]='-'; opt[0]+='v'; printf \"${opt[@]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-3step-compound-scalar-plus: 複合配列の後に scalar 代入・`+=` する 3-step は fail-closed (true) -/
+theorem isOpaque_printf_3step_compound_scalar_plus :
+    isOpaque (asciiBytes "opt=([1]='a[0]'); opt='-'; opt+='v'; printf \"${opt[@]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-3step-compound-plus-elem: 複合配列 += と要素 += の 3-step は fail-closed (true) -/
+theorem isOpaque_printf_3step_compound_plus_elem :
+    isOpaque (asciiBytes "opt=([1]='a[0]'); opt+=([0]='-'); opt[0]+='v'; printf \"${opt[@]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-3step-declare-quoted: クォートされた declare 3 引数の添字逆順 + `+=` は fail-closed (true) -/
+theorem isOpaque_printf_3step_declare_quoted :
+    isOpaque (asciiBytes "declare \"opt[1]=a[0]\" \"opt[0]=-\" \"opt[0]+=v\"; printf \"${opt[@]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-3step-case-split-plus: case 文内の 2 ステップを跨ぐ 3-step は fail-closed (true) -/
+theorem isOpaque_printf_3step_case_split_plus :
+    isOpaque (asciiBytes "opt=([1]='a[0]'); case x in x) opt[0]='-'; opt[0]+='v';; esac; printf \"${opt[@]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-3step-octal-split-plus: 0 始まり添字の 3-step は fail-closed (true) -/
+theorem isOpaque_printf_3step_octal_split_plus :
+    isOpaque (asciiBytes "opt[010]='a[0]'; opt[2]='-'; opt[2]+='v'; printf \"${opt[@]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-3step-ifs-compound-order: IFS='' と [0]='-' [2]='a[0]' [1]='v' の複合配列は fail-closed (true) -/
+theorem isOpaque_printf_3step_ifs_compound_order :
+    isOpaque (asciiBytes "IFS=''; opt=([0]='-' [2]='a[0]' [1]='v'); printf \"${opt[*]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-3step-ifs-indexed-order: 添字順が [0], [2], [1] に分かれた 3-step は fail-closed (true) -/
+theorem isOpaque_printf_3step_ifs_indexed_order :
+    isOpaque (asciiBytes "opt[0]='-'; opt[2]='a[0]'; opt[1]='v'; IFS=''; printf \"${opt[*]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-3step-paramsub-insert: `-xa[0]` へ `${a/x/$b}` で `v` を挿入する形は fail-closed (true) -/
+theorem isOpaque_printf_3step_paramsub_insert :
+    isOpaque (asciiBytes "a='-xa[0]'; b='v'; printf \"${a/x/$b}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-scalar-overwrite-3step-ctrl: スカラー全体置き換え後に `+=` する安全形状は透明 (false) -/
+theorem isOpaque_printf_scalar_overwrite_3step_ctrl :
+    isOpaque (asciiBytes "opt='a[0]'; opt='-'; opt+='v'; printf \"$opt\" '%s' 1") = false := by
+  decide
+
+/-- S-printf-compound-overwrite-3step-ctrl: 複合配列全体置き換え後に `+=` する安全形状は透明 (false) -/
+theorem isOpaque_printf_compound_overwrite_3step_ctrl :
+    isOpaque (asciiBytes "opt=([1]='-'); opt=('a[0]'); opt+=('v'); printf \"${opt[@]}\" '%s' 1") = false := by
+  decide
+
 private theorem stepSingle_len (cur : Frame) (stack : List Frame) (bs : Bytes)
     {cur' stack' rest'} (h : stepSingle cur stack bs = .inr (cur', stack', rest')) :
     rest'.length < bs.length := by
@@ -2370,6 +2456,19 @@ end BashGates
 #print axioms BashGates.isOpaque_printf_indexed_benign_rev_ctrl
 #print axioms BashGates.isOpaque_printf_indexed_overwrite_ctrl
 #print axioms BashGates.isOpaque_printf_scalar_plus_safe_ctrl
+#print axioms BashGates.DashVSub.combineBoth_comm
+#print axioms BashGates.DashVSub.combineBoth_assoc
+#print axioms BashGates.isOpaque_printf_3step_split_plus
+#print axioms BashGates.isOpaque_printf_3step_compound_scalar_plus
+#print axioms BashGates.isOpaque_printf_3step_compound_plus_elem
+#print axioms BashGates.isOpaque_printf_3step_declare_quoted
+#print axioms BashGates.isOpaque_printf_3step_case_split_plus
+#print axioms BashGates.isOpaque_printf_3step_octal_split_plus
+#print axioms BashGates.isOpaque_printf_3step_ifs_compound_order
+#print axioms BashGates.isOpaque_printf_3step_ifs_indexed_order
+#print axioms BashGates.isOpaque_printf_3step_paramsub_insert
+#print axioms BashGates.isOpaque_printf_scalar_overwrite_3step_ctrl
+#print axioms BashGates.isOpaque_printf_compound_overwrite_3step_ctrl
 #print axioms BashGates.isOpaque_unclosed_single
 #print axioms BashGates.isOpaque_comment_line
 #print axioms BashGates.hasWord_spec

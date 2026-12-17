@@ -936,7 +936,34 @@ def vectors : List String := Id.run do
     "opt=([1]='-v'); opt=('a[0]'); printf \"${opt[@]}\" '%s' 1",
     "opt='va[0]'; opt+='-'; printf \"$opt\" '%s' 1",
     "opt=([1]='a[0]'); printf \"${opt[@]}\" '%s' 1",
-    "opt[0]='-v'; printf \"${opt[@]}\" '%s' 1"
+    "opt[0]='-v'; printf \"${opt[@]}\" '%s' 1",
+    -- round 7 must: 3 ステップ以上の任意順序蓄積 (split += / IFS='' / ParamSub) と controls
+    "opt[1]='a[0]'; opt[0]='-'; opt[0]+='v'; printf \"${opt[@]}\" '%s' 1",
+    "opt=([1]='a[0]'); opt='-'; opt+='v'; printf \"${opt[@]}\" '%s' 1",
+    "opt=([1]='a[0]'); opt+=([0]='-'); opt[0]+='v'; printf \"${opt[@]}\" '%s' 1",
+    "declare \"opt[1]=a[0]\" \"opt[0]=-\" \"opt[0]+=v\"; printf \"${opt[@]}\" '%s' 1",
+    "opt=([1]='a[0]'); case x in x) opt[0]='-'; opt[0]+='v';; esac; printf \"${opt[@]}\" '%s' 1",
+    "opt[010]='a[0]'; opt[2]='-'; opt[2]+='v'; printf \"${opt[@]}\" '%s' 1",
+    "IFS=''; opt=([0]='-' [2]='a[0]' [1]='v'); printf \"${opt[*]}\" '%s' 1",
+    "opt=([0]='-' [2]='a[0]'); opt[1]='v'; IFS=''; printf \"${opt[*]}\" '%s' 1",
+    "opt[0]='-'; opt[2]='a[0]'; opt[1]='v'; IFS=''; printf \"${opt[*]}\" '%s' 1",
+    "opt=([0]='-'); opt+=([2]='a[0]'); opt+=([1]='v'); IFS=''; printf \"${opt[*]}\" '%s' 1",
+    "opt=('-' 'a[0]'); opt[0]+='v'; printf \"${opt[@]}\" '%s' 1",
+    "opt=('-'); opt+=('a[0]'); opt[0]+='v'; printf \"${opt[@]}\" '%s' 1",
+    "opt=([1]='a[0]'); opt[0]=''; opt[0]+='-'; opt[0]+='v'; printf \"${opt[@]}\" '%s' 1",
+    "opt=([1]='a[0]'); opt+=([0]='-'); opt+=([0]+='v'); printf \"${opt[@]}\" '%s' 1",
+    "opt=([0]='-'); opt[2]='a[0]'; opt[0]+='v'; printf \"${opt[@]}\" '%s' 1",
+    "declare -a opt=([0]='-' [2]='a[0]' [1]='v'); IFS=''; printf \"${opt[*]}\" '%s' 1",
+    "a='-xa[0]'; b='v'; printf \"${a/x/$b}\" '%s' 1",
+    "opt='-'; opt='a[0]'; opt+='v'; printf \"$opt\" '%s' 1",
+    "opt='a[0]'; opt='-'; opt+='v'; printf \"$opt\" '%s' 1",
+    "opt='-v'; opt='a[0]'; printf \"$opt\" '%s' 1",
+    "opt=([1]='-'); opt=('a[0]'); opt+=('v'); printf \"${opt[@]}\" '%s' 1",
+    "opt=([1]='-v'); opt=('a[0]'); opt+=('x'); printf \"${opt[@]}\" '%s' 1",
+    "opt=([1]='a[0]'); opt=('-'); opt[0]+='v'; printf \"${opt[@]}\" '%s' 1",
+    "opt=('-' 'a[0]'); opt=('v'); printf \"${opt[@]}\" '%s' 1",
+    "opt=([1]='foo[0]-bar'); opt[0]='v'; printf \"${opt[@]}\" '%s' 1",
+    "opt='-a[0]'; opt+='v'; printf \"$opt\" '%s' 1"
   ]
   for c in bgCmds do
     out := out.push (oLine (bytesOf c))
