@@ -857,6 +857,7 @@ enum Quote {
     None,
     Single,
     AnsiC,
+    AnsiCNul,
     Double,
     Comment,
 }
@@ -893,6 +894,12 @@ enum ArgMode {
     WaitOpt,
     WaitVar,
     WaitMaybe,
+    ForVar,
+    ForIn,
+    ForList,
+    SetOpt,
+    SetOptArg,
+    SetArgs,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1165,6 +1172,7 @@ struct Frame {
     // declare/typeset/local のコマンド引数全体で true (オプション後のクォート添字や -i 値検査用)
     decl_args: bool,
     decl_int: bool,
+    decl_lower: bool,
     arg_mode: ArgMode,
     arr_sub: ArrSub,
     io_var_sub: IoVarSub,
@@ -1203,6 +1211,8 @@ struct Frame {
     arr_append: bool,
     arr_seen_elem: bool,
     arr_indexed: bool,
+    for_var: Vec<u8>,
+    set_idx: usize,
     assign_vars: Vec<(Vec<u8>, DashVSub, bool)>,
     pending_heredocs: Vec<Heredoc>,
 }
@@ -1224,6 +1234,7 @@ impl Frame {
             decl_cmd: false,
             decl_args: false,
             decl_int: false,
+            decl_lower: false,
             arg_mode: ArgMode::None,
             arr_sub: ArrSub::None,
             io_var_sub: IoVarSub::None,
@@ -1260,6 +1271,8 @@ impl Frame {
             arr_append: false,
             arr_seen_elem: false,
             arr_indexed: false,
+            for_var: Vec::new(),
+            set_idx: 0,
             assign_vars: Vec::new(),
             pending_heredocs: Vec::new(),
         }
@@ -1298,12 +1311,15 @@ impl Frame {
         self.decl_cmd = false;
         self.decl_args = false;
         self.decl_int = false;
+        self.decl_lower = false;
         self.arg_mode = ArgMode::None;
         self.skip_redir_word = false;
         self.skip_wrapper_arg = false;
         self.repl.clear();
         self.repl_next = false;
         self.expect_func_name = false;
+        self.for_var.clear();
+        self.set_idx = 0;
     }
 
     fn keep_word(&self) -> bool {
@@ -1392,7 +1408,11 @@ impl Frame {
         if reset_dv {
             self.word_dv = DashVSub::default();
         } else {
-            self.word_dv.feed_byte(b);
+            let lower_dv = self.decl_lower
+                && ((self.decl_args && self.is_assign_rhs)
+                    || (self.delim == Delim::ArrayAssign && !self.in_arr_sub_bracket()));
+            let dv_b = if lower_dv { b.to_ascii_lowercase() } else { b };
+            self.word_dv.feed_byte(dv_b);
         }
         let keep_word = self.keep_word();
         self.in_word = true;
@@ -1427,10 +1447,10 @@ impl Frame {
         }
     }
 
-    fn record_ifs_assign(&mut self, stack: &[Frame], is_plus: bool, rhs: &[u8]) {
+    fn record_ifs_rhs(&mut self, stack: &[Frame], is_plus: bool, is_dyn: bool, rhs: &[u8]) {
         let (_, may_empty) = lookup_ifs(self, stack);
         if !is_plus || may_empty {
-            if self.word_had_dyn_exp {
+            if is_dyn {
                 self.ifs_sep.join(DashVSub::UNKNOWN_IFS);
                 self.ifs_may_empty = true;
             } else {
@@ -1439,11 +1459,29 @@ impl Frame {
                         self.ifs_may_empty = true;
                     }
                     Some(first) => {
-                        self.ifs_sep.join(DashVSub::from_single_byte(first));
+                        let b = if self.decl_args && self.decl_lower {
+                            first.to_ascii_lowercase()
+                        } else {
+                            first
+                        };
+                        self.ifs_sep.join(DashVSub::from_single_byte(b));
                     }
                 }
             }
         }
+    }
+
+    fn record_ifs_assign(&mut self, stack: &[Frame], is_plus: bool, rhs: &[u8]) {
+        let is_dyn = self.word_had_dyn_exp
+            || ((self.decl_args || self.arg_mode == ArgMode::Assign) && self.brace_may_expand());
+        self.record_ifs_rhs(stack, is_plus, is_dyn, rhs);
+    }
+
+    fn record_pos_arg(&mut self) {
+        self.set_idx += 1;
+        self.record_assign_var(b"*", self.word_dv, true, true);
+        let idx_str = self.set_idx.to_string();
+        self.record_assign_var(idx_str.as_bytes(), self.word_dv, false, false);
     }
 
     fn record_assign(&mut self, stack: &[Frame]) {
@@ -1677,6 +1715,18 @@ impl Frame {
                 self.cmd_pos = true;
                 return false;
             }
+            if self.wrapper == WrapperKind::None
+                && !self.word_had_quotes
+                && matches!(self.word.as_slice(), b"for" | b"select")
+            {
+                self.clear_word();
+                self.cmd_pos = false;
+                self.wrapper = WrapperKind::None;
+                self.wrapper_end_flags = false;
+                self.arg_mode = ArgMode::ForVar;
+                self.for_var.clear();
+                return false;
+            }
             let wk = wrapper_of(base);
             if wk != WrapperKind::None {
                 self.clear_word();
@@ -1695,6 +1745,7 @@ impl Frame {
                 b"test" | b"[" => ArgMode::Test,
                 b"wait" => ArgMode::WaitOpt,
                 b"export" | b"readonly" => ArgMode::Assign,
+                b"set" => ArgMode::SetOpt,
                 _ => ArgMode::None,
             };
             self.clear_word();
@@ -1702,7 +1753,9 @@ impl Frame {
             self.decl_cmd = is_decl;
             self.decl_args = is_decl;
             self.decl_int = false;
+            self.decl_lower = false;
             self.arg_mode = arg_mode;
+            self.set_idx = 0;
             self.wrapper = WrapperKind::None;
             self.wrapper_end_flags = false;
             self.in_find |= is_find;
@@ -1749,6 +1802,11 @@ impl Frame {
                     {
                         self.decl_int = true;
                     }
+                    if self.word.starts_with(b"+") && self.word[1..].contains(&b'l') {
+                        self.decl_lower = false;
+                    } else if self.word.starts_with(b"-") && self.word[1..].contains(&b'l') {
+                        self.decl_lower = true;
+                    }
                 }
                 if !has_glob_or_bracket
                     && (self.word == b"--"
@@ -1758,6 +1816,13 @@ impl Frame {
                     self.decl_cmd = false;
                 }
             }
+        }
+        if (self.decl_args || self.arg_mode == ArgMode::Assign)
+            && !self.is_assign_rhs
+            && self.brace_may_expand()
+        {
+            self.ifs_sep.join(DashVSub::UNKNOWN_IFS);
+            self.ifs_may_empty = true;
         }
         if self.decl_args && !self.is_assign_rhs && self.word == b"IFS" {
             self.ifs_may_empty = true;
@@ -1809,6 +1874,8 @@ impl Frame {
                     {
                         return true;
                     }
+                    self.ifs_sep.join(DashVSub::UNKNOWN_IFS);
+                    self.ifs_may_empty = true;
                     self.arg_mode = ArgMode::PrintfMaybe;
                 } else {
                     self.arg_mode = ArgMode::None;
@@ -1843,6 +1910,10 @@ impl Frame {
                 } else {
                     if self.var_arg_is_opaque() {
                         return true;
+                    }
+                    if self.word == b"IFS" {
+                        self.ifs_sep.join(DashVSub::UNKNOWN_IFS);
+                        self.ifs_may_empty = true;
                     }
                     self.arg_mode = ArgMode::PrintfOpt;
                 }
@@ -1955,15 +2026,22 @@ impl Frame {
                     if opaque {
                         return true;
                     }
+                    if self.word == b"-pIFS" {
+                        self.ifs_may_empty = true;
+                    }
                     self.arg_mode = next;
                 } else if self.word_had_expansion || self.word_has_glob || self.brace_may_expand() {
                     // 展開・グロブで -p に化けうる語の直後は、次語が変数名として読まれうる
+                    self.ifs_may_empty = true;
                     self.arg_mode = ArgMode::WaitMaybe;
                 }
             }
             ArgMode::WaitVar => {
                 if self.var_arg_is_opaque() {
                     return true;
+                }
+                if self.word == b"IFS" {
+                    self.ifs_may_empty = true;
                 }
                 self.arg_mode = ArgMode::WaitOpt;
             }
@@ -1977,13 +2055,73 @@ impl Frame {
                     if opaque {
                         return true;
                     }
+                    if self.word == b"-pIFS" {
+                        self.ifs_may_empty = true;
+                    }
                     self.arg_mode = next;
                 } else {
                     if self.var_arg_is_opaque() {
                         return true;
                     }
+                    if self.word == b"IFS" {
+                        self.ifs_may_empty = true;
+                    }
                     self.arg_mode = ArgMode::WaitOpt;
                 }
+            }
+            ArgMode::ForVar => {
+                self.for_var = std::mem::take(&mut self.word);
+                self.arg_mode = ArgMode::ForIn;
+            }
+            ArgMode::ForIn => {
+                if !self.word_had_quotes && self.word == b"in" {
+                    self.arg_mode = ArgMode::ForList;
+                } else {
+                    self.arg_mode = ArgMode::None;
+                }
+            }
+            ArgMode::ForList => {
+                let name = self.for_var.clone();
+                if name == b"IFS" {
+                    let is_dyn = self.word_had_dyn_exp
+                        || self.word_has_glob
+                        || self.brace_may_expand();
+                    let rhs = self.word.clone();
+                    self.record_ifs_rhs(stack, false, is_dyn, &rhs);
+                }
+                self.record_assign_var(&name, self.word_dv, false, false);
+            }
+            ArgMode::SetOpt => {
+                let may_expand =
+                    self.word_had_expansion || self.word_has_glob || self.brace_may_expand();
+                if !may_expand
+                    && !self.word_had_quotes
+                    && matches!(self.word.as_slice(), b"--" | b"-")
+                {
+                    self.arg_mode = ArgMode::SetArgs;
+                } else if !may_expand
+                    && !self.word_had_quotes
+                    && matches!(self.word.as_slice(), b"-o" | b"+o")
+                {
+                    self.arg_mode = ArgMode::SetOptArg;
+                } else if !may_expand
+                    && !self.word_had_quotes
+                    && (self.word.starts_with(b"-") || self.word.starts_with(b"+"))
+                    && self.word.len() > 1
+                {
+                    if self.word.ends_with(b"o") {
+                        self.arg_mode = ArgMode::SetOptArg;
+                    }
+                } else {
+                    self.arg_mode = ArgMode::SetArgs;
+                    self.record_pos_arg();
+                }
+            }
+            ArgMode::SetOptArg => {
+                self.arg_mode = ArgMode::SetOpt;
+            }
+            ArgMode::SetArgs => {
+                self.record_pos_arg();
             }
         }
         if self.in_find {
@@ -2096,31 +2234,42 @@ fn lookup_ifs(cur: &Frame, stack: &[Frame]) -> (DashVSub, bool) {
     (sep, may_empty)
 }
 
-fn note_dollar_var(cur: &mut Frame, stack: &[Frame], after: &[u8], in_sub_body: bool) {
-    if after.first() == Some(&b'*') {
-        let ifs_dv = lookup_ifs(cur, stack).0;
-        if !ifs_dv.is_empty() {
-            cur.word_dv.merge(ifs_dv);
-            if in_sub_body {
-                cur.sub_dv.merge(ifs_dv);
-            }
-        }
-        return;
-    }
-    if cur.assign_vars.is_empty() && stack.iter().all(|f| f.assign_vars.is_empty()) {
-        return;
-    }
-    let name = read_ident(after);
-    if name.is_empty() {
-        return;
-    }
-    let (dv, _) = lookup_assigned_var(cur, stack, &name);
+fn merge_tracked_dv(cur: &mut Frame, dv: DashVSub, in_sub_body: bool) {
     if dv.is_empty() {
         return;
     }
     cur.word_dv.merge(dv);
     if in_sub_body {
         cur.sub_dv.merge(dv);
+    }
+}
+
+fn note_dollar_var(cur: &mut Frame, stack: &[Frame], after: &[u8], in_sub_body: bool) {
+    match after.first().copied() {
+        Some(b'*') => {
+            let pos_dv = lookup_assigned_var(cur, stack, b"*").0;
+            let ifs_dv = lookup_ifs(cur, stack).0;
+            merge_tracked_dv(cur, DashVSub::combine_both(pos_dv, ifs_dv), in_sub_body);
+        }
+        Some(b'@') => {
+            let pos_dv = lookup_assigned_var(cur, stack, b"*").0;
+            merge_tracked_dv(cur, pos_dv, in_sub_body);
+        }
+        Some(d) if (b'1'..=b'9').contains(&d) => {
+            let dv = lookup_assigned_var(cur, stack, &[d]).0;
+            merge_tracked_dv(cur, dv, in_sub_body);
+        }
+        _ => {
+            if cur.assign_vars.is_empty() && stack.iter().all(|f| f.assign_vars.is_empty()) {
+                return;
+            }
+            let name = read_ident(after);
+            if name.is_empty() {
+                return;
+            }
+            let (dv, _) = lookup_assigned_var(cur, stack, &name);
+            merge_tracked_dv(cur, dv, in_sub_body);
+        }
     }
 }
 
@@ -2160,20 +2309,24 @@ fn pop_frame(cur: Frame, stack: &mut Vec<Frame>) -> Frame {
                 }
             }
             match cur.delim {
-                Delim::ParamSub { .. } if cur.param_assign_op && cur.param_name == b"IFS" => {
-                    if cur.sub_has_dyn_exp {
-                        parent.ifs_sep.join(DashVSub::UNKNOWN_IFS);
-                        parent.ifs_may_empty = true;
-                    } else {
-                        let sep = DashVSub {
-                            dash: cur.sub_dv.dash,
-                            v: cur.sub_dv.v,
-                            bracket: cur.sub_dv.bracket,
-                            ..DashVSub::default()
-                        };
-                        parent.ifs_sep.join(sep);
-                        if !cur.sub_seen_byte {
+                Delim::ParamSub { .. } => {
+                    parent.ifs_sep.join(cur.ifs_sep);
+                    parent.ifs_may_empty |= cur.ifs_may_empty;
+                    if cur.param_assign_op && cur.param_name == b"IFS" {
+                        if cur.sub_has_dyn_exp {
+                            parent.ifs_sep.join(DashVSub::UNKNOWN_IFS);
                             parent.ifs_may_empty = true;
+                        } else {
+                            let sep = DashVSub {
+                                dash: cur.sub_dv.dash,
+                                v: cur.sub_dv.v,
+                                bracket: cur.sub_dv.bracket,
+                                ..DashVSub::default()
+                            };
+                            parent.ifs_sep.join(sep);
+                            if !cur.sub_seen_byte {
+                                parent.ifs_may_empty = true;
+                            }
                         }
                     }
                 }
@@ -2195,9 +2348,15 @@ fn pop_frame(cur: Frame, stack: &mut Vec<Frame>) -> Frame {
                         };
                         parent.record_assign_var(&name, merged, idx || arr_idx || prev_idx, false);
                     }
+                    parent.ifs_sep.join(cur.ifs_sep);
+                    parent.ifs_may_empty |= cur.ifs_may_empty;
                     if cur.arr_name == b"IFS" {
                         parent.ifs_may_empty = true;
                     }
+                }
+                Delim::Cond => {
+                    parent.ifs_sep.join(cur.ifs_sep);
+                    parent.ifs_may_empty |= cur.ifs_may_empty;
                 }
                 _ => {}
             }
@@ -2404,11 +2563,13 @@ fn handle_open_paren(cur: &mut Frame, stack: &mut Vec<Frame>) -> bool {
         let lhs_raw = cur.word.strip_suffix(b"=").unwrap_or(&cur.word);
         let arr_append = lhs_raw.ends_with(b"+");
         let arr_name = extract_assign_var_name(lhs_raw).to_vec();
+        let child_decl_lower = cur.decl_args && cur.decl_lower;
         cur.clear_word();
         cur.decl_cmd = false;
         cur.push_frame_carry_heredocs(stack, Delim::ArrayAssign);
         cur.arr_name = arr_name;
         cur.arr_append = arr_append;
+        cur.decl_lower = child_decl_lower;
         return false;
     }
     if cur.delim == Delim::CasePattern {
@@ -2475,6 +2636,10 @@ fn is_opaque(bs: &[u8]) -> bool {
                 [b'\\', ref rest @ ..] => {
                     let (decoded, consumed) = decode_ansi_c_escape(rest);
                     for b in decoded {
+                        if b == 0 {
+                            cur.quote = Quote::AnsiCNul;
+                            break;
+                        }
                         cur.add_word_byte(b, true);
                     }
                     i += 1 + consumed;
@@ -2484,10 +2649,28 @@ fn is_opaque(bs: &[u8]) -> bool {
                     cur.in_word = true;
                     i += 1;
                 }
+                [0, ..] => {
+                    cur.quote = Quote::AnsiCNul;
+                    i += 1;
+                }
                 [b, ..] => {
                     cur.add_word_byte(b, true);
                     i += 1;
                 }
+                [] => break,
+            },
+            Quote::AnsiCNul => match bs[i..] {
+                [b'\\'] => return true,
+                [b'\\', ref rest @ ..] => {
+                    let (_, consumed) = decode_ansi_c_escape(rest);
+                    i += 1 + consumed;
+                }
+                [b'\'', ..] => {
+                    cur.quote = Quote::None;
+                    cur.in_word = true;
+                    i += 1;
+                }
+                [_, ..] => i += 1,
                 [] => break,
             },
             Quote::Double => match bs[i..] {
@@ -2716,6 +2899,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                             if skip_cont(rest).first() == Some(&b'P') {
                                 return true;
                             }
+                            if !cur.in_word && !cur.param_seen_op && !cur.param_is_len {
+                                cur.param_name.push(b'*');
+                            }
                             cur.in_word = true;
                             cur.param_seen_sub = true;
                             i += 1;
@@ -2779,6 +2965,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                                 if cur.param_expect_op_char {
                                     cur.param_expect_op_char = false;
                                 } else {
+                                    if !in_double && !cur.sub_seen_byte && b == b'~' {
+                                        cur.sub_has_dyn_exp = true;
+                                    }
                                     cur.note_sub_byte(b);
                                 }
                             } else if !cur.in_word && b == b'#' {
@@ -2786,7 +2975,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                             } else if !enter_op
                                 && !cur.param_seen_sub
                                 && !cur.param_is_len
-                                && is_ident_char_b(b)
+                                && (is_ident_char_b(b) || (!cur.in_word && b == b'*'))
                             {
                                 cur.param_name.push(b);
                             }
@@ -3367,7 +3556,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                 || !cur.pending_heredocs.is_empty()
                 || (cur.used_xargs && cur.wrapper != WrapperKind::None)
         }
-        Quote::Single | Quote::AnsiC | Quote::Double => true,
+        Quote::Single | Quote::AnsiC | Quote::AnsiCNul | Quote::Double => true,
         Quote::None => match cur.delim {
             Delim::Arith | Delim::ParamSub { .. } => true,
             _ => {
@@ -5527,6 +5716,41 @@ mod tests {
             "IFS='v'; opt=('-' 'a[0]'); printf \"${opt[*]/x/y}\" '%s' 1",
             "IFS='v'; opt=('-' 'a[0]'); printf ${opt[*]} '%s' 1",
             "case x in x) IFS='v';; esac; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            // Round 9 bypasses (Must 1-6)
+            "IFS=$'\\0'v; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS=$'\\0x'v; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS=$'\\x00'v; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS=$'\\u0000'v; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS=$'\\c@'v; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS=$'\\0''-'; opt=('' 'va[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS=$'\\0''['; opt=('-va' '0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS=''; IFS+=$'\\0'v; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS=''; : \"${x:-${IFS:=v}}\"; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS=''; : \"${x:-${y:-${IFS:=v}}}\"; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS=''; dummy=(\"${IFS:=v}\"); opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS=''; [[ -n \"${IFS:=v}\" ]]; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "x='-v'; printf \"$x\" IFS 'v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "printf \"${x:--vIFS}\" 'v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "printf {-vIFS,v}; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "printf {-v,x} IFS 'v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "export IFS={x,v}; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "declare IFS={x,v}; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "export {x,IFS=v}; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "declare -- {x,IFS=v}; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "export IFS={v,}; export IFS+='v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "wait -p IFS; IFS+='v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "wait -pIFS; IFS+='v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "wait -np IFS; IFS+='v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "HOME='v'; IFS=''; : ${IFS:=~}; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "HOME='v'; unset IFS; : ${IFS=~}; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "for IFS in v; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done",
+            "for opt in '-va[0]'; do printf \"$opt\" '%s' 1; done",
+            "select IFS in v; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done",
+            "declare -l IFS='V'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "declare -l opt='-Va[0]'; printf \"$opt\" '%s' 1",
+            "set -- '-' 'a[0]'; IFS='v'; printf \"$*\" '%s' 1",
+            "set -- '-' 'a[0]'; IFS='v'; printf \"${*}\" '%s' 1",
+            "set -- '-va[0]'; printf \"$1\" '%s' 1",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -5883,6 +6107,22 @@ mod tests {
         assert!(selected_names("IFS='v'; opt=('-' 'a[0]'); printf -- \"${opt[*]}\" '%s' 1").is_empty());
         assert!(selected_names("unset IFS; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
         assert!(selected_names("IFS='v'; opt=('-' 'a[0]'); echo \"${opt[*]}\"").is_empty());
+        // Round 9 controls & boundaries
+        assert!(selected_names("IFS=$'a\\0'v; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS=$'\\0'a; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS=''; : \"${x:-${IFS:=a}}\"; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS=''; dummy=(\"${IFS:=a}\"); opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS=''; [[ -n \"${IFS:=a}\" ]]; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS={x,v}; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("export {x,FOO=bar}; echo ok").is_empty());
+        assert!(selected_names("wait -p var; IFS+='v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("HOME='v'; IFS=''; : \"${IFS:=~}\"; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("for f in a b; do opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; done").is_empty());
+        assert!(selected_names("for opt in -v 'a[0]'; do printf \"$opt\" '%s' 1; done").is_empty());
+        assert!(selected_names("declare -l IFS='X'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("set -- 'hello' 'world'; IFS='v'; printf \"$*\" '%s' 1").is_empty());
+        assert!(selected_names("set -- -v 'a[0]'; printf \"$1\" '%s' 1").is_empty());
+        assert!(selected_names("set -euo pipefail; IFS='v'; printf \"$*\" '%s' 1").is_empty());
     }
 
     #[test]
