@@ -641,7 +641,26 @@ for c in \
   'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : <<< $[x]' \
   'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : > $[x]' \
   'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : ${v:-$[x]}' \
-  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : "${v:-$[x]}"'
+  'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : "${v:-$[x]}"' \
+  'opt=('\''-v'\''); opt+=('\''a[0]'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=(); opt+=(-v); opt+=(a[0]); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[0]='\''-v'\''; opt[1]='\''a[0]'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=('\''-v'\''); opt[1]='\''a[0]'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=('\''-v'\''); case x in x) opt+=('\''a[0]'\'');; esac; printf "${opt[@]}" '\''%s'\'' 1' \
+  'export "opt=-va[x]"; printf "$opt" '\''%s'\'' 1' \
+  'export '\''opt=-va[x]'\''; printf "$opt" '\''%s'\'' 1' \
+  'readonly "opt=-va[x]"; printf "$opt" '\''%s'\'' 1' \
+  'declare "opt=-v"; opt+='\''a[x]'\''; printf "$opt" '\''%s'\'' 1' \
+  'typeset "opt=-va[x]"; printf "$opt" '\''%s'\'' 1' \
+  'local "opt=-va[x]"; printf "$opt" '\''%s'\'' 1' \
+  'export opt\=-va[x]; printf "$opt" '\''%s'\'' 1' \
+  'export "opt"=-va[x]; printf "$opt" '\''%s'\'' 1' \
+  'declare "a[x]=1"' \
+  'case x in x) opt='\''-va[x]'\'';; esac; printf "$opt" '\''%s'\'' 1' \
+  'opt='\''-'\''; case x in x) opt+='\''va[0]'\'';; esac; printf "$opt" '\''%s'\'' 1' \
+  'case x in x) opt='\''-va[x]'\'';;& esac; printf "$opt" '\''%s'\'' 1' \
+  'case x in x) opt='\''-va[x]'\'';& y) :;; esac; printf "$opt" '\''%s'\'' 1' \
+  'case x in x) opt='\''-va[x]'\''; esac; printf "$opt" '\''%s'\'' 1'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -857,7 +876,15 @@ for c in \
   ': {a,b}>/dev/null' \
   ': {a[x]} >/dev/null' \
   ': "{a[x]}">/dev/null' \
-  'printf '\''%s\n'\'' '\''$[x]'\'''
+  'printf '\''%s\n'\'' '\''$[x]'\''' \
+  'opt=(); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=('\''hello'\''); opt+=('\''world'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=('\''-v'\''); opt=('\''a[0]'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'export "FOO=bar"; printf "$FOO" hello' \
+  'readonly '\''FMT=%s'\''; printf "$FMT" hello' \
+  'declare "x=hello"; printf "$x" '\''%s'\'' 1' \
+  'case x in x) opt='\''-'\'';; y) opt='\''va[0]'\'';; esac; printf "$opt" '\''%s'\'' 1' \
+  'case x in x) opt='\''hello'\'';; esac; printf "$opt" '\''%s'\'' 1'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"

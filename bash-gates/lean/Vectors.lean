@@ -887,7 +887,37 @@ def vectors : List String := Id.run do
     "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : > $[x]",
     "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : ${v:-$[x]}",
     "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : \"${v:-$[x]}\"",
-    "printf '%s\\n' '$[x]'"
+    "printf '%s\\n' '$[x]'",
+    -- round 5 must A: ArrayAssign の += と indexed element の join
+    "opt=('-v'); opt+=('a[0]'); printf \"${opt[@]}\" '%s' 1",
+    "opt=(); opt+=(-v); opt+=(a[0]); printf \"${opt[@]}\" '%s' 1",
+    "opt[0]='-v'; opt[1]='a[0]'; printf \"${opt[@]}\" '%s' 1",
+    "opt=('-v'); opt[1]='a[0]'; printf \"${opt[@]}\" '%s' 1",
+    "opt=('-v'); case x in x) opt+=('a[0]');; esac; printf \"${opt[@]}\" '%s' 1",
+    "opt=(); printf \"${opt[@]}\" '%s' 1",
+    "opt=('hello'); opt+=('world'); printf \"${opt[@]}\" '%s' 1",
+    "opt=('-v'); opt=('a[0]'); printf \"${opt[@]}\" '%s' 1",
+    -- round 5 must B: quoted な export / readonly / declare / typeset / local 代入
+    "export \"opt=-va[x]\"; printf \"$opt\" '%s' 1",
+    "export 'opt=-va[x]'; printf \"$opt\" '%s' 1",
+    "readonly \"opt=-va[x]\"; printf \"$opt\" '%s' 1",
+    "declare \"opt=-v\"; opt+='a[x]'; printf \"$opt\" '%s' 1",
+    "typeset \"opt=-va[x]\"; printf \"$opt\" '%s' 1",
+    "local \"opt=-va[x]\"; printf \"$opt\" '%s' 1",
+    "export opt\\=-va[x]; printf \"$opt\" '%s' 1",
+    "export \"opt\"=-va[x]; printf \"$opt\" '%s' 1",
+    "export \"FOO=bar\"; printf \"$FOO\" hello",
+    "readonly 'FMT=%s'; printf \"$FMT\" hello",
+    "declare \"x=hello\"; printf \"$x\" '%s' 1",
+    "declare \"a[x]=1\"",
+    -- round 5 must C: case ;; / ;& / ;;& 後の assign_vars 保持
+    "case x in x) opt='-va[x]';; esac; printf \"$opt\" '%s' 1",
+    "opt='-'; case x in x) opt+='va[0]';; esac; printf \"$opt\" '%s' 1",
+    "case x in x) opt='-va[x]';;& esac; printf \"$opt\" '%s' 1",
+    "case x in x) opt='-va[x]';& y) :;; esac; printf \"$opt\" '%s' 1",
+    "case x in x) opt='-va[x]'; esac; printf \"$opt\" '%s' 1",
+    "case x in x) opt='-';; y) opt='va[0]';; esac; printf \"$opt\" '%s' 1",
+    "case x in x) opt='hello';; esac; printf \"$opt\" '%s' 1"
   ]
   for c in bgCmds do
     out := out.push (oLine (bytesOf c))

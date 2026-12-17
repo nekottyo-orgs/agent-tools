@@ -1157,6 +1157,7 @@ struct Frame {
     param_is_len: bool,
     param_expect_op_char: bool,
     arr_name: Vec<u8>,
+    arr_append: bool,
     assign_vars: Vec<(Vec<u8>, DashVSub)>,
     pending_heredocs: Vec<Heredoc>,
 }
@@ -1204,6 +1205,7 @@ impl Frame {
             param_is_len: false,
             param_expect_op_char: false,
             arr_name: Vec::new(),
+            arr_append: false,
             assign_vars: Vec::new(),
             pending_heredocs: Vec::new(),
         }
@@ -1305,10 +1307,11 @@ impl Frame {
     }
 
     fn add_word_byte(&mut self, b: u8, quoted: bool) {
-        let is_eq = !quoted
+        let allow_quoted_assign = self.decl_args || self.arg_mode == ArgMode::Assign;
+        let is_eq = (!quoted || allow_quoted_assign)
             && b == b'='
             && !self.is_assign_rhs
-            && !self.word_had_quotes
+            && (!self.word_had_quotes || allow_quoted_assign)
             // wrapper のオプション引数は代入語ではない (`env -u A=$(…)` は引数位置の展開で語分割される)
             && !self.skip_wrapper_arg
             && is_valid_assign_lhs(&self.word);
@@ -1365,9 +1368,9 @@ impl Frame {
             return;
         };
         let lhs_raw = &self.word[..eq];
-        let is_plus = lhs_raw.ends_with(b"+");
+        let is_plus_or_indexed = lhs_raw.ends_with(b"+") || lhs_raw.contains(&b'[');
         let lhs = extract_assign_var_name(lhs_raw).to_vec();
-        if is_plus {
+        if is_plus_or_indexed {
             let mut combined = lookup_assigned_var(self, stack, &lhs);
             combined.merge(self.word_dv);
             self.record_assign_var(&lhs, combined, false);
@@ -1994,10 +1997,25 @@ fn pop_frame(cur: Frame, stack: &mut Vec<Frame>) -> Frame {
                     parent.sub_dv.merge(dv);
                 }
             }
-            if cur.delim == Delim::CaseBody || cur.delim == Delim::ArrayAssign {
-                for (name, dv) in cur.assign_vars {
-                    parent.record_assign_var(&name, dv, false);
+            match cur.delim {
+                Delim::CaseBody | Delim::CasePattern => {
+                    for (name, dv) in cur.assign_vars {
+                        parent.record_assign_var(&name, dv, false);
+                    }
                 }
+                Delim::ArrayAssign => {
+                    for (name, dv) in cur.assign_vars {
+                        let merged = if cur.arr_append {
+                            let mut prev = lookup_assigned_var(&parent, stack, &name);
+                            prev.merge(dv);
+                            prev
+                        } else {
+                            dv
+                        };
+                        parent.record_assign_var(&name, merged, false);
+                    }
+                }
+                _ => {}
             }
             parent.in_word |= is_exp;
             parent.word_had_expansion |= is_exp;
@@ -2195,11 +2213,14 @@ fn handle_open_paren(cur: &mut Frame, stack: &mut Vec<Frame>) -> bool {
         if cur.decl_int {
             return true;
         }
-        let arr_name = extract_assign_var_name(cur.word.strip_suffix(b"=").unwrap_or(&cur.word)).to_vec();
+        let lhs_raw = cur.word.strip_suffix(b"=").unwrap_or(&cur.word);
+        let arr_append = lhs_raw.ends_with(b"+");
+        let arr_name = extract_assign_var_name(lhs_raw).to_vec();
         cur.clear_word();
         cur.decl_cmd = false;
         cur.push_frame_carry_heredocs(stack, Delim::ArrayAssign);
         cur.arr_name = arr_name;
+        cur.arr_append = arr_append;
         return false;
     }
     if cur.delim == Delim::CasePattern {
@@ -5205,6 +5226,28 @@ mod tests {
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : > $[x]",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : ${v:-$[x]}",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : \"${v:-$[x]}\"",
+            // Round 5 must A: ArrayAssign の += と indexed element の join
+            "opt=('-v'); opt+=('a[0]'); printf \"${opt[@]}\" '%s' 1",
+            "opt=(); opt+=(-v); opt+=(a[0]); printf \"${opt[@]}\" '%s' 1",
+            "opt[0]='-v'; opt[1]='a[0]'; printf \"${opt[@]}\" '%s' 1",
+            "opt=('-v'); opt[1]='a[0]'; printf \"${opt[@]}\" '%s' 1",
+            "opt=('-v'); case x in x) opt+=('a[0]');; esac; printf \"${opt[@]}\" '%s' 1",
+            // Round 5 must B: quoted な export / readonly / declare / typeset / local 代入
+            "export \"opt=-va[x]\"; printf \"$opt\" '%s' 1",
+            "export 'opt=-va[x]'; printf \"$opt\" '%s' 1",
+            "readonly \"opt=-va[x]\"; printf \"$opt\" '%s' 1",
+            "declare \"opt=-v\"; opt+='a[x]'; printf \"$opt\" '%s' 1",
+            "typeset \"opt=-va[x]\"; printf \"$opt\" '%s' 1",
+            "local \"opt=-va[x]\"; printf \"$opt\" '%s' 1",
+            "export opt\\=-va[x]; printf \"$opt\" '%s' 1",
+            "export \"opt\"=-va[x]; printf \"$opt\" '%s' 1",
+            "declare \"a[x]=1\"",
+            // Round 5 must C: case ;; / ;& / ;;& 後の assign_vars 保持
+            "case x in x) opt='-va[x]';; esac; printf \"$opt\" '%s' 1",
+            "opt='-'; case x in x) opt+='va[0]';; esac; printf \"$opt\" '%s' 1",
+            "case x in x) opt='-va[x]';;& esac; printf \"$opt\" '%s' 1",
+            "case x in x) opt='-va[x]';& y) :;; esac; printf \"$opt\" '%s' 1",
+            "case x in x) opt='-va[x]'; esac; printf \"$opt\" '%s' 1",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -5513,6 +5556,15 @@ mod tests {
         assert!(selected_names(": {a[x]} >/dev/null").is_empty());
         assert!(selected_names(": \"{a[x]}\">/dev/null").is_empty());
         assert!(selected_names("printf '%s\\n' '$[x]'").is_empty());
+        // Round 5 controls & boundaries
+        assert!(selected_names("opt=(); printf \"${opt[@]}\" '%s' 1").is_empty());
+        assert!(selected_names("opt=('hello'); opt+=('world'); printf \"${opt[@]}\" '%s' 1").is_empty());
+        assert!(selected_names("opt=('-v'); opt=('a[0]'); printf \"${opt[@]}\" '%s' 1").is_empty());
+        assert!(selected_names("export \"FOO=bar\"; printf \"$FOO\" hello").is_empty());
+        assert!(selected_names("readonly 'FMT=%s'; printf \"$FMT\" hello").is_empty());
+        assert!(selected_names("declare \"x=hello\"; printf \"$x\" '%s' 1").is_empty());
+        assert!(selected_names("case x in x) opt='-';; y) opt='va[0]';; esac; printf \"$opt\" '%s' 1").is_empty());
+        assert!(selected_names("case x in x) opt='hello';; esac; printf \"$opt\" '%s' 1").is_empty());
     }
 
     // 素直な実装 (先頭の `[` で割る)。is_valid_assign_lhs を末尾走査にしても結果が変わらないことの基準

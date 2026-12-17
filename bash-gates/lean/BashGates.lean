@@ -502,6 +502,7 @@ structure Frame where
   paramIsLen : Bool
   paramExpectOpChar : Bool
   arrName : Bytes
+  arrAppend : Bool
   assignVars : List (Bytes × DashVSub)
   pendingHeredocs : List Heredoc
 deriving Repr, DecidableEq
@@ -523,7 +524,7 @@ private def Frame.fresh (d : Delim) : Frame :=
     wordHasGlob := false, wordHasBracket := false, wordHasBrace := false,
     wordDv := .empty, subDv := .empty,
     paramName := [], paramSeenSub := false, paramIsLen := false, paramExpectOpChar := false,
-    arrName := [], assignVars := [],
+    arrName := [], arrAppend := false, assignVars := [],
     pendingHeredocs := [] }
 
 private def Frame.clearWord (f : Frame) : Frame :=
@@ -636,7 +637,9 @@ private def Frame.noteSubByte (f : Frame) (b : UInt8) : Frame :=
   { f with subDv := f.subDv.feedByte b }
 
 private def Frame.addWordByte (f : Frame) (b : UInt8) (quoted : Bool) : Frame :=
-  let isEq := !quoted && b == 61 && !f.isAssignRhs && !f.wordHadQuotes && !f.skipWrapperArg && isValidAssignLhs f.word
+  let allowQuotedAssign := f.declArgs || f.argMode == .assign
+  let isEq := (!quoted || allowQuotedAssign) && b == 61 && !f.isAssignRhs &&
+    (!f.wordHadQuotes || allowQuotedAssign) && !f.skipWrapperArg && isValidAssignLhs f.word
   let nextSub := if f.delim == .arrayAssign then nextArrSub f.inWord b quoted f.arrSub else f.arrSub
   let nextIo := nextIoVarSub f.inWord b quoted f.ioVarSub
   let inSub := f.delim == .cmdSub || match f.delim with | .paramSub _ => f.paramSeenOp | _ => false
@@ -686,9 +689,9 @@ private def Frame.recordAssign (f : Frame) (stack : List Frame) : Frame :=
     if eq ≥ f.word.length then f
     else
       let lhsRaw := f.word.take eq
-      let isPlus := lhsRaw.getLast? == some 43
+      let isPlusOrIndexed := lhsRaw.getLast? == some 43 || lhsRaw.contains 91
       let lhs := extractAssignVarName lhsRaw
-      if isPlus then
+      if isPlusOrIndexed then
         let prev := lookupAssignedVar f stack lhs
         f.recordAssignVar lhs (prev.merge f.wordDv) false
       else
@@ -715,8 +718,12 @@ private def popFrame (cur : Frame) (stack : List Frame) : Frame × List Frame :=
       | .cmdSub | .paramSub _ => true
       | _ => false
     let p0 :=
-      if cur.delim == .caseBody || cur.delim == .arrayAssign then
+      if cur.delim == .caseBody || cur.delim == .casePattern then
         cur.assignVars.foldl (fun acc p => acc.recordAssignVar p.1 p.2 false) parent
+      else if cur.delim == .arrayAssign then
+        cur.assignVars.foldl (fun acc p =>
+          let dv := if cur.arrAppend then (lookupAssignedVar parent outer p.1).merge p.2 else p.2
+          acc.recordAssignVar p.1 dv false) parent
       else parent
     let p1 := { p0 with
       inWord := p0.inWord || isExp
@@ -1392,9 +1399,11 @@ private def stepOpenParen (cur : Frame) (stack : List Frame) (rest : Bytes) : St
   else if cur.inWord && cur.isAssignRhs && cur.word.getLast? == some 61 then
     if cur.declInt then .inl true
     else
-      let arrName := extractAssignVarName (cur.word.take (cur.word.length - 1))
+      let lhsRaw := cur.word.take (cur.word.length - 1)
+      let arrAppend := lhsRaw.getLast? == some 43
+      let arrName := extractAssignVarName lhsRaw
       let (child, parent') := { cur.clearWord with declCmd := false }.pushCarryHeredocs .arrayAssign
-      .inr ({ child with arrName := arrName }, parent' :: stack, rest)
+      .inr ({ child with arrName := arrName, arrAppend := arrAppend }, parent' :: stack, rest)
   else if cur.delim == .casePattern then
     if !cur.inWord && cur.parenDepth == 0 then .inr (cur, stack, rest)
     else .inr ({ cur.clearWord with parenDepth := cur.parenDepth + 1 }, stack, rest)
@@ -1795,6 +1804,51 @@ theorem isOpaque_printf_dash_ctrl :
 /-- S-printf-single-bracket-ctrl: 単一ブラケット `[v]` の printf は透明 (false) -/
 theorem isOpaque_printf_single_bracket_ctrl :
     isOpaque (asciiBytes "printf [v] '%s' 1") = false := by
+  decide
+
+/-- S-printf-array-plus: `opt=('-v'); opt+=('a[0]')` 由来の printf は fail-closed (true) -/
+theorem isOpaque_printf_array_plus :
+    isOpaque (asciiBytes "opt=('-v'); opt+=('a[0]'); printf \"${opt[@]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-array-empty-plus: `opt=(); opt+=(-v); opt+=(a[0])` 由来の printf は fail-closed (true) -/
+theorem isOpaque_printf_array_empty_plus :
+    isOpaque (asciiBytes "opt=(); opt+=(-v); opt+=(a[0]); printf \"${opt[@]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-array-indexed: `opt[0]='-v'; opt[1]='a[0]'` 由来の printf は fail-closed (true) -/
+theorem isOpaque_printf_array_indexed :
+    isOpaque (asciiBytes "opt[0]='-v'; opt[1]='a[0]'; printf \"${opt[@]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-export-quoted: クォートされた export 代入由来の printf は fail-closed (true) -/
+theorem isOpaque_printf_export_quoted :
+    isOpaque (asciiBytes "export \"opt=-va[x]\"; printf \"$opt\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-declare-quoted: クォートされた declare 代入 + `+=` 由来の printf は fail-closed (true) -/
+theorem isOpaque_printf_declare_quoted :
+    isOpaque (asciiBytes "declare \"opt=-v\"; opt+='a[x]'; printf \"$opt\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-case-semi: `case ... ;; esac` 内の代入由来の printf は fail-closed (true) -/
+theorem isOpaque_printf_case_semi :
+    isOpaque (asciiBytes "case x in x) opt='-va[x]';; esac; printf \"$opt\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-case-plus: `case ... ;; esac` 内の `+=` 代入由来の printf は fail-closed (true) -/
+theorem isOpaque_printf_case_plus :
+    isOpaque (asciiBytes "opt='-'; case x in x) opt+='va[0]';; esac; printf \"$opt\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-case-overwrite-ctrl: case の別分岐の非 `+=` 上書きは透明 (false) -/
+theorem isOpaque_printf_case_overwrite_ctrl :
+    isOpaque (asciiBytes "case x in x) opt='-';; y) opt='va[0]';; esac; printf \"$opt\" '%s' 1") = false := by
+  decide
+
+/-- S-printf-export-quoted-ctrl: 無害なクォート付き export 代入は透明 (false) -/
+theorem isOpaque_printf_export_quoted_ctrl :
+    isOpaque (asciiBytes "export \"FOO=bar\"; printf \"$FOO\" hello") = false := by
   decide
 
 private theorem stepSingle_len (cur : Frame) (stack : List Frame) (bs : Bytes)
@@ -2224,6 +2278,15 @@ end BashGates
 #print axioms BashGates.isOpaque_printf_bracket_glob
 #print axioms BashGates.isOpaque_printf_dash_ctrl
 #print axioms BashGates.isOpaque_printf_single_bracket_ctrl
+#print axioms BashGates.isOpaque_printf_array_plus
+#print axioms BashGates.isOpaque_printf_array_empty_plus
+#print axioms BashGates.isOpaque_printf_array_indexed
+#print axioms BashGates.isOpaque_printf_export_quoted
+#print axioms BashGates.isOpaque_printf_declare_quoted
+#print axioms BashGates.isOpaque_printf_case_semi
+#print axioms BashGates.isOpaque_printf_case_plus
+#print axioms BashGates.isOpaque_printf_case_overwrite_ctrl
+#print axioms BashGates.isOpaque_printf_export_quoted_ctrl
 #print axioms BashGates.isOpaque_unclosed_single
 #print axioms BashGates.isOpaque_comment_line
 #print axioms BashGates.hasWord_spec
