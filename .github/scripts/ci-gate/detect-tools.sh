@@ -16,6 +16,7 @@ herdr_timeline=false
 inbox_core=false
 secret_scan=false
 pr_review_gate=false
+hook_dispatcher=false
 
 case "${1-}" in
   '')
@@ -47,6 +48,11 @@ case "${1-}" in
           pr_review_gate=true
           ;;
       esac
+      case "$file" in
+        hook-dispatcher/*|Cargo.toml|Cargo.lock|.github/workflows/hook-dispatcher.yml|.github/workflows/actions.lock)
+          hook_dispatcher=true
+          ;;
+      esac
     done
     ;;
   --all)
@@ -56,6 +62,7 @@ case "${1-}" in
     inbox_core=true
     secret_scan=true
     pr_review_gate=true
+    hook_dispatcher=true
     ;;
   *)
     printf 'usage: %s [--all]\n' "$0" >&2
@@ -68,3 +75,4 @@ printf 'herdr_timeline=%s\n' "$herdr_timeline"
 printf 'inbox_core=%s\n' "$inbox_core"
 printf 'secret_scan=%s\n' "$secret_scan"
 printf 'pr_review_gate=%s\n' "$pr_review_gate"
+printf 'hook_dispatcher=%s\n' "$hook_dispatcher"

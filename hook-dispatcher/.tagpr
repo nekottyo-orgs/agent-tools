@@ -1,0 +1,14 @@
+# hook-dispatcher の release 設定。tool ごとに tagpr の設定を分ける (config: hook-dispatcher/.tagpr)。
+# tag は `hook-dispatcher/v<version>` になる (tagPrefix は / 区切りになる仕様)。
+# パスは tagpr の作業 dir (repo root) 起点で書く。
+[tagpr]
+    releaseBranch = main
+    tagPrefix = hook-dispatcher
+    vPrefix = true
+    versionFile = hook-dispatcher/Cargo.toml
+    # release PR の CI は --locked で build するので、version を上げたら Cargo.lock も追従させる。lock は workspace の root にある
+    postVersionCommand = cargo update --workspace --manifest-path hook-dispatcher/Cargo.toml
+    changelogFile = hook-dispatcher/CHANGELOG.md
+    releaseYAMLPath = hook-dispatcher/.github/release.yml
+    # immutable releases は公開後に asset を足せない。draft で作らせ、release.yml が asset を載せてから公開する
+    release = draft

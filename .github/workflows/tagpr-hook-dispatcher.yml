@@ -1,0 +1,25 @@
+# hook-dispatcher の release の自動化。仕組みと前提は tagpr.yml と同じ (設定は hook-dispatcher/.tagpr)。
+# bash-gates の merge で hook-dispatcher の release PR が更新されないよう、hook-dispatcher/ の変更だけで走らせる。
+# docs と markdown だけの変更では走らせない (理由は tagpr.yml と同じ)。
+name: tagpr-hook-dispatcher
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - 'hook-dispatcher/**'
+      - '!**/docs/**'
+      - '!**/*.md'
+
+permissions:
+  contents: read
+
+jobs:
+  hook-dispatcher:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: $/.github/actions/tagpr
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          config: hook-dispatcher/.tagpr

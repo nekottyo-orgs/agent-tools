@@ -27,6 +27,7 @@ jobs:
       inbox_core: ${{ steps.changed.outputs.inbox_core }}
       pr_review_gate: ${{ steps.changed.outputs.pr_review_gate }}
       secret_scan: ${{ steps.changed.outputs.secret_scan }}
+      hook_dispatcher: ${{ steps.changed.outputs.hook_dispatcher }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -94,10 +95,15 @@ jobs:
     if: needs.paths.outputs.secret_scan == 'true'
     uses: ./.github/workflows/secret-scan.yml
 
+  hook-dispatcher:
+    needs: paths
+    if: needs.paths.outputs.hook_dispatcher == 'true'
+    uses: ./.github/workflows/hook-dispatcher.yml
+
   # branch protection で必須にする唯一の check (PR)。main では全 suite の結果を集約する。
   # success と skipped は成功、それ以外 (failure / cancelled / 未知) は失敗として扱う
   gate:
-    needs: [paths, bash-gates, herdr-timeline, inbox-core, pr-review-gate, secret-scan]
+    needs: [paths, bash-gates, herdr-timeline, inbox-core, pr-review-gate, secret-scan, hook-dispatcher]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -113,6 +119,7 @@ jobs:
           INBOX_CORE: ${{ needs['inbox-core'].result }}
           PR_REVIEW_GATE: ${{ needs['pr-review-gate'].result }}
           SECRET_SCAN: ${{ needs['secret-scan'].result }}
+          HOOK_DISPATCHER: ${{ needs['hook-dispatcher'].result }}
         run: |
           bash .github/scripts/ci-gate/check-results.sh \
             "paths=$PATHS" \
@@ -120,4 +127,5 @@ jobs:
             "herdr-timeline=$HERDR_TIMELINE" \
             "inbox-core=$INBOX_CORE" \
             "pr-review-gate=$PR_REVIEW_GATE" \
-            "secret-scan=$SECRET_SCAN"
+            "secret-scan=$SECRET_SCAN" \
+            "hook-dispatcher=$HOOK_DISPATCHER"
