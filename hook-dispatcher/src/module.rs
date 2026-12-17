@@ -3,6 +3,7 @@
 use crate::common::parse_jsonl_objects;
 use crate::json::JsonValue;
 use crate::matcher::{HookEvent, Matcher};
+use crate::transcript::Summary;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{mpsc, Arc, OnceLock};
@@ -89,6 +90,7 @@ pub struct HookInput {
     pub session_id: Option<String>,
     pub cwd: Option<String>,
     transcript: Arc<OnceLock<Vec<JsonValue>>>,
+    summary: Arc<OnceLock<Summary>>,
 }
 
 impl HookInput {
@@ -115,7 +117,13 @@ impl HookInput {
             session_id,
             cwd,
             transcript: Arc::default(),
+            summary: Arc::default(),
         })
+    }
+
+    /// gate が transcript から使う値。全 module で 1 回だけ作る (ADR-388)。
+    pub fn transcript_summary(&self) -> &Summary {
+        self.summary.get_or_init(|| crate::transcript::load(self))
     }
 
     /// `transcript_path` の全 record。module ごとに読み直すと数百 MB の parse が module 数だけ
