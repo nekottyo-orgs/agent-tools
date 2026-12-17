@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.2.7](https://github.com/nekottyo-orgs/agent-tools/compare/bash-gates/v0.2.6...bash-gates/v0.2.7) - 2026-12-17
+
+### Changes
+- fix(bash-gates): 通知の events と targets を含む登録を読み込む by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/145
+
 ## [v0.2.6](https://github.com/nekottyo-orgs/agent-tools/compare/bash-gates/v0.2.5...bash-gates/v0.2.6) - 2026-12-14
 
 ### Changes
