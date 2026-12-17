@@ -3,7 +3,7 @@
 use crate::common::{
     body_lines, codex_stop_turn, codex_watch_blocks, env_non_empty, env_or, escape_posix_ere,
     find_executable, first_jsonl_object, home_dir, is_claude_sdk_cli, is_safe_path_component,
-    iso8601_to_epoch_us, message_text_of, posix_cksum, question_matches,
+    message_text_of, posix_cksum, question_matches,
     repo_root, run_cmd_timeout, utc_now_secs, CodexTurnCheck, QuestionMode,
 };
 use crate::hook_log::hook_log_event;
@@ -13,7 +13,10 @@ use crate::module::{
     FailurePolicy, HookInput, HookModule, HostTargets, ModuleError, ModuleKind, ModuleOutput,
     ModuleSpec, DEFAULT_GATE_TIMEOUT,
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::transcript::{
+    obj, string, strings, FoldConfig, WatchState, ESCALATION_TAG, FRONTDESK_TAG,
+};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -58,21 +61,8 @@ impl HookModule for KanbanStopGate {
         }
         let session_id = input.session_id.as_deref().unwrap_or("");
 
-        let kanban_dir = env_or(
-            "KANBAN_GATE_KANBAN_DIR",
-            &home_dir().join(".agents/kanban").display().to_string(),
-        )
-        .trim_end_matches('/')
-        .to_string();
-        let kanban_alt = env_or(
-            "KANBAN_GATE_KANBAN_ALT_DIR",
-            &home_dir().join(".claude/kanban").display().to_string(),
-        )
-        .trim_end_matches('/')
-        .to_string();
-
-        let records = input.transcript_records();
-        let candidates = extract_kanban_candidates(&records, &kanban_dir, &kanban_alt);
+        let summary = input.transcript_summary();
+        let candidates = &summary.kanban_files;
         if candidates.is_empty() {
             return Ok(ModuleOutput::Silent);
         }
@@ -80,7 +70,7 @@ impl HookModule for KanbanStopGate {
         let today = local_today_ymd();
         let mut blocked = String::new();
         for fp in candidates {
-            let p = Path::new(&fp);
+            let p = Path::new(fp);
             if !p.is_file() {
                 continue;
             }
@@ -104,7 +94,7 @@ impl HookModule for KanbanStopGate {
             .ok()
             .unwrap_or(900);
         let now = utc_now_secs();
-        let pending = count_recent_pending_background(&records, now, window);
+        let pending = summary.pending_background(now, window);
         if pending > 0 {
             hook_log_event(
                 "kanban-stop-gate",
@@ -116,7 +106,7 @@ impl HookModule for KanbanStopGate {
             return Ok(ModuleOutput::Silent);
         }
 
-        if count_tool_uses_this_turn(&records) == Some(0) {
+        if summary.turn_tool_uses == Some(0) {
             hook_log_event(
                 "kanban-stop-gate",
                 "Stop",
@@ -233,67 +223,6 @@ impl HookModule for KanbanStopGate {
             system_message: None,
         })
     }
-}
-
-fn collapse_slashes(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut prev_slash = false;
-    for ch in s.chars() {
-        if ch == '/' {
-            if !prev_slash {
-                out.push('/');
-            }
-            prev_slash = true;
-        } else {
-            prev_slash = false;
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn extract_kanban_candidates(
-    records: &[JsonValue],
-    kanban_dir: &str,
-    kanban_alt: &str,
-) -> Vec<String> {
-    let mut set: BTreeSet<String> = BTreeSet::new();
-    let main_prefix = format!("{kanban_dir}/");
-    let alt_prefix = format!("{kanban_alt}/");
-
-    for row in records {
-        if row.get_str("type") != Some("assistant") {
-            continue;
-        }
-        let Some(content) = row.get("message").and_then(|m| m.get_array("content")) else {
-            continue;
-        };
-        for item in content {
-            if item.get_str("type") != Some("tool_use") {
-                continue;
-            }
-            if !matches!(
-                item.get_str("name"),
-                Some("Edit" | "Write" | "MultiEdit")
-            ) {
-                continue;
-            }
-            let Some(fp) = item.get("input").and_then(|i| i.get_str("file_path")) else {
-                continue;
-            };
-            let norm = collapse_slashes(fp);
-            if !norm.ends_with(".md") {
-                continue;
-            }
-            if norm.starts_with(&main_prefix) {
-                set.insert(norm);
-            } else if !kanban_alt.is_empty() && norm.starts_with(&alt_prefix) {
-                let suffix = &norm[kanban_alt.len()..];
-                set.insert(format!("{kanban_dir}{suffix}"));
-            }
-        }
-    }
-    set.into_iter().collect()
 }
 
 fn local_today_ymd() -> String {
@@ -425,91 +354,6 @@ fn extract_kanban_skip_cause(msg: &str) -> Option<String> {
         | "unrelated_turn" | "deferred" | "user_wrapup" => Some(tok),
         _ => Some("other".to_string()),
     }
-}
-
-fn count_recent_pending_background(records: &[JsonValue], now: i64, window: i64) -> usize {
-    let mut done_ids: HashSet<String> = HashSet::new();
-    for row in records {
-        if row.get_str("type") != Some("queue-operation") {
-            continue;
-        }
-        let Some(content) = row.get_str("content") else {
-            continue;
-        };
-        let mut rest = content;
-        while let Some(start) = rest.find("<tool-use-id>") {
-            let after = &rest[start + "<tool-use-id>".len()..];
-            if let Some(end) = after.find("</tool-use-id>") {
-                done_ids.insert(after[..end].to_string());
-                rest = &after[end + "</tool-use-id>".len()..];
-            } else {
-                break;
-            }
-        }
-    }
-
-    let mut count = 0usize;
-    for row in records {
-        if row.get_str("type") != Some("user") {
-            continue;
-        }
-        let ts = row.get_str("timestamp").unwrap_or("");
-        let epoch = iso8601_to_epoch_us(ts).map(|us| us / 1_000_000).unwrap_or(0);
-        let Some(content) = row.get("message").and_then(|m| m.get_array("content")) else {
-            continue;
-        };
-        for item in content {
-            if item.get_str("type") != Some("tool_result") {
-                continue;
-            }
-            let id = item.get_str("tool_use_id").unwrap_or("");
-            if id.is_empty() || done_ids.contains(id) {
-                continue;
-            }
-            let text = match item.get("content") {
-                Some(JsonValue::Array(arr)) => arr
-                    .iter()
-                    .map(|x| x.get_str("text").unwrap_or(""))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                Some(JsonValue::String(s)) => s.clone(),
-                Some(v) => v.to_compact_string(),
-                None => String::new(),
-            };
-            if !(text.starts_with("Async agent launched successfully")
-                || text.starts_with("Command running in background"))
-            {
-                continue;
-            }
-            if epoch > 0 && (now - epoch) >= 0 && (now - epoch) <= window {
-                count += 1;
-            }
-        }
-    }
-    count
-}
-
-fn count_tool_uses_this_turn(records: &[JsonValue]) -> Option<usize> {
-    let last_user_idx = records.iter().rposition(|row| {
-        row.get_str("type") == Some("user")
-            && (row
-                .get("origin")
-                .and_then(|o| o.get_str("kind"))
-                == Some("human")
-                || row.get_str("promptSource") == Some("sdk"))
-    })?;
-    let count = records[last_user_idx + 1..]
-        .iter()
-        .filter(|row| row.get_str("type") == Some("assistant"))
-        .flat_map(|row| {
-            row.get("message")
-                .and_then(|m| m.get_array("content"))
-                .unwrap_or(&[])
-                .iter()
-        })
-        .filter(|item| item.get_str("type") == Some("tool_use"))
-        .count();
-    Some(count)
 }
 
 fn note_idle_workers(list_mode: bool) -> Option<String> {
@@ -754,79 +598,11 @@ impl HookModule for CueQuestionGate {
             return Ok(ModuleOutput::Silent);
         }
 
-        let records = input.transcript_records();
-        let mut seen_user = false;
-        let mut user_is_q = false;
-        let mut add_done = false;
-        let mut cand_ids: HashSet<String> = HashSet::new();
-
-        for row in records {
-            if row.get_bool("isSidechain") == Some(true)
-                || row.get_bool("isMeta") == Some(true)
-                || row.get_bool("isCompactSummary") == Some(true)
-                || row.get_str("type") == Some("api-request-blob")
-            {
-                continue;
-            }
-            let Some(msg_obj) = row.get("message") else {
-                continue;
-            };
-            let role = msg_obj.get_str("role").unwrap_or("");
-            let Some(content) = msg_obj.get("content") else {
-                continue;
-            };
-            if role == "user" {
-                if let Some(arr) = content.as_array() {
-                    for item in arr {
-                        if item.get_str("type") == Some("tool_result") {
-                            let tr_text = item.get("content").map(message_text_of).unwrap_or_default();
-                            if contains_hex_id(&tr_text) {
-                                if let Some(tid) = item.get_str("tool_use_id") {
-                                    if cand_ids.contains(tid) {
-                                        add_done = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                let text = message_text_of(content);
-                if !text.is_empty() && !text.trim_start().starts_with('<') {
-                    seen_user = true;
-                    let last_line = body_lines(&text)
-                        .into_iter()
-                        .filter(|l| l.chars().any(|c| !c.is_whitespace()))
-                        .next_back()
-                        .unwrap_or("");
-                    user_is_q = question_matches(last_line, QuestionMode::General);
-                    add_done = false;
-                    cand_ids.clear();
-                }
-            } else if role == "assistant" {
-                if let Some(arr) = content.as_array() {
-                    for item in arr {
-                        if item.get_str("type") == Some("tool_use")
-                            && item.get_str("name") == Some("Bash")
-                        {
-                            let cmd = item
-                                .get("input")
-                                .and_then(|i| i.get_str("command"))
-                                .unwrap_or("");
-                            if cmd.contains("decision-inbox") && contains_word(cmd, "add") {
-                                if let Some(id) = item.get_str("id").filter(|s| !s.is_empty()) {
-                                    cand_ids.insert(id.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if !seen_user {
+        let cue = &input.transcript_summary().cue;
+        if !cue.seen_user {
             return Ok(ModuleOutput::Silent);
         }
-        if add_done {
+        if cue.add_done {
             hook_log_event(
                 "cue-question-gate",
                 "Stop",
@@ -836,7 +612,7 @@ impl HookModule for CueQuestionGate {
             );
             return Ok(ModuleOutput::Silent);
         }
-        if user_is_q && !check_permission {
+        if cue.user_is_q && !check_permission {
             hook_log_event(
                 "cue-question-gate",
                 "Stop",
@@ -888,7 +664,7 @@ fn has_standalone_hex_len(s: &str, len: usize) -> bool {
     false
 }
 
-fn contains_hex_id(s: &str) -> bool {
+pub(crate) fn contains_hex_id(s: &str) -> bool {
     has_standalone_hex_len(s, 32) || has_standalone_hex_len(s, 8)
 }
 
@@ -931,7 +707,7 @@ fn has_cue_ref_in_message(s: &str) -> bool {
     false
 }
 
-fn contains_word(s: &str, word: &str) -> bool {
+pub(crate) fn contains_word(s: &str, word: &str) -> bool {
     let mut pos = 0;
     while let Some(rel) = s[pos..].find(word) {
         let idx = pos + rel;
@@ -1021,15 +797,21 @@ impl HookModule for BoardUpdateGate {
             return Ok(ModuleOutput::Silent);
         }
 
-        let home = home_dir().to_string_lossy().into_owned();
-        let canonical = vec![
-            expand_home(&run_inbox, &home),
-            format!("{home}/.claude/skills/herdr-orchestrate/scripts/run-inbox.sh"),
-            format!("{home}/.agents/skills/herdr-orchestrate/scripts/run-inbox.sh"),
-        ];
-
-        let records = input.transcript_records();
-        let turn_verdict = eval_board_update_turn(&records, &codex_turn, session_id, &home, &canonical);
+        let turn_verdict = if codex_turn.is_empty() {
+            input.transcript_summary().board.verdict()
+        } else {
+            // Codex の抽出は今の turn に依存するため保存せず、毎回全行を読む
+            let cfg = FoldConfig::from_env();
+            let mut state = BoardState::default();
+            for rec in input.transcript_records() {
+                for mark in
+                    codex_board_marks(rec, &codex_turn, session_id, &cfg.home, &cfg.canonical)
+                {
+                    state.apply(mark);
+                }
+            }
+            state.verdict()
+        };
 
         match turn_verdict {
             BoardVerdict::Exempt => {
@@ -1087,8 +869,8 @@ enum BoardVerdict {
     Ignore,
 }
 
-#[derive(Default)]
-struct AckEntry {
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct AckEntry {
     targets: Vec<String>,
     seen_p: bool,
     seen_e: bool,
@@ -1097,7 +879,7 @@ struct AckEntry {
     invalid: bool,
 }
 
-enum BoardMark {
+pub(crate) enum BoardMark {
     UserReset,
     Handled,
     AckPhase {
@@ -1122,7 +904,7 @@ enum BoardMark {
     },
 }
 
-fn expand_home(s: &str, home: &str) -> String {
+pub(crate) fn expand_home(s: &str, home: &str) -> String {
     if let Some(rest) = s.strip_prefix("~/") {
         format!("{home}/{rest}")
     } else if let Some(rest) = s.strip_prefix("${HOME}/") {
@@ -1134,90 +916,158 @@ fn expand_home(s: &str, home: &str) -> String {
     }
 }
 
-fn eval_board_update_turn(
-    records: &[JsonValue],
-    codex_turn: &str,
-    session_id: &str,
-    home: &str,
-    canonical: &[String],
-) -> BoardVerdict {
-    let mut handled = false;
-    let mut wrote = false;
-    let mut calls: HashMap<String, &'static str> = HashMap::new();
-    let mut acks: HashMap<String, AckEntry> = HashMap::new();
+/// board-update-gate が 1 turn 分の mark を畳み込んだ状態。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BoardState {
+    handled: bool,
+    wrote: bool,
+    calls: BTreeMap<String, String>,
+    acks: BTreeMap<String, AckEntry>,
+}
 
-    for rec in records {
-        let marks = if codex_turn.is_empty() {
-            claude_board_marks(rec, home, canonical)
-        } else {
-            codex_board_marks(rec, codex_turn, session_id, home, canonical)
-        };
-        for mark in marks {
-            match mark {
-                BoardMark::UserReset => {
-                    handled = false;
-                    wrote = false;
-                    calls.clear();
-                    acks.clear();
+impl BoardState {
+    pub(crate) fn apply(&mut self, mark: BoardMark) {
+        match mark {
+            BoardMark::UserReset => *self = Self::default(),
+            BoardMark::Handled => self.handled = true,
+            BoardMark::AckPhase { is_e, id, targets } => {
+                let entry = self.acks.entry(id).or_insert_with(|| AckEntry {
+                    targets: targets.clone(),
+                    ..Default::default()
+                });
+                let already = if is_e { entry.seen_e } else { entry.seen_p };
+                if already || entry.targets != targets {
+                    entry.invalid = true;
                 }
-                BoardMark::Handled => handled = true,
-                BoardMark::AckPhase { is_e, id, targets } => {
-                    let entry = acks.entry(id).or_insert_with(|| AckEntry {
-                        targets: targets.clone(),
-                        ..Default::default()
-                    });
-                    let already = if is_e { entry.seen_e } else { entry.seen_p };
-                    if already || entry.targets != targets {
-                        entry.invalid = true;
-                    }
-                    if is_e {
-                        entry.seen_e = true;
-                    } else {
-                        entry.seen_p = true;
-                    }
+                if is_e {
+                    entry.seen_e = true;
+                } else {
+                    entry.seen_p = true;
                 }
-                BoardMark::AckResult { id, text } => {
-                    if !id.is_empty() {
-                        if let Some(entry) = acks.get_mut(&id) {
-                            if entry.has_confirmed {
-                                entry.invalid = true;
-                            }
-                            entry.has_confirmed = true;
-                            entry.confirmed = confirms_no_task(&entry.targets, &text);
+            }
+            BoardMark::AckResult { id, text } => {
+                if !id.is_empty() {
+                    if let Some(entry) = self.acks.get_mut(&id) {
+                        if entry.has_confirmed {
+                            entry.invalid = true;
                         }
+                        entry.has_confirmed = true;
+                        entry.confirmed = confirms_no_task(&entry.targets, &text);
                     }
                 }
-                BoardMark::Call { id, kind } => {
-                    calls.insert(id, kind);
+            }
+            BoardMark::Call { id, kind } => {
+                self.calls.insert(id, kind.to_string());
+            }
+            BoardMark::WriteOk => self.wrote = true,
+            BoardMark::ResultTask { id } => {
+                if self.calls.get(&id).is_some_and(|k| k == "task") {
+                    self.wrote = true;
                 }
-                BoardMark::WriteOk => wrote = true,
-                BoardMark::ResultTask { id } => {
-                    if calls.get(&id) == Some(&"task") {
-                        wrote = true;
-                    }
-                }
-                BoardMark::ResultInbox { id } => {
-                    if calls.get(&id) == Some(&"inbox") {
-                        wrote = true;
-                    }
+            }
+            BoardMark::ResultInbox { id } => {
+                if self.calls.get(&id).is_some_and(|k| k == "inbox") {
+                    self.wrote = true;
                 }
             }
         }
     }
 
-    let any_invalid_or_unconfirmed = acks
-        .values()
-        .any(|a| a.invalid || !a.has_confirmed || !a.confirmed);
-    if handled || any_invalid_or_unconfirmed {
-        if wrote {
-            BoardVerdict::Allow
+    fn verdict(&self) -> BoardVerdict {
+        let any_invalid_or_unconfirmed = self
+            .acks
+            .values()
+            .any(|a| a.invalid || !a.has_confirmed || !a.confirmed);
+        if self.handled || any_invalid_or_unconfirmed {
+            if self.wrote {
+                BoardVerdict::Allow
+            } else {
+                BoardVerdict::Block
+            }
+        } else if !self.wrote && !self.acks.is_empty() {
+            BoardVerdict::Exempt
         } else {
-            BoardVerdict::Block
+            BoardVerdict::Ignore
         }
-    } else if !wrote && !acks.is_empty() {
-        BoardVerdict::Exempt
-    } else {
-        BoardVerdict::Ignore
+    }
+
+    pub(crate) fn to_json(&self) -> JsonValue {
+        let acks = self
+            .acks
+            .iter()
+            .map(|(id, a)| {
+                let flags = [a.seen_p, a.seen_e, a.has_confirmed, a.confirmed, a.invalid];
+                let entry = obj(vec![
+                    ("targets", strings(&a.targets)),
+                    (
+                        "flags",
+                        JsonValue::Array(flags.iter().map(|&f| JsonValue::Bool(f)).collect()),
+                    ),
+                ]);
+                (id.clone(), entry)
+            })
+            .collect();
+        obj(vec![
+            ("handled", JsonValue::Bool(self.handled)),
+            ("wrote", JsonValue::Bool(self.wrote)),
+            (
+                "calls",
+                JsonValue::Object(
+                    self.calls
+                        .iter()
+                        .map(|(id, kind)| (id.clone(), string(kind)))
+                        .collect(),
+                ),
+            ),
+            ("acks", JsonValue::Object(acks)),
+        ])
+    }
+
+    pub(crate) fn from_json(v: &JsonValue) -> Option<Self> {
+        let calls = v
+            .get("calls")?
+            .as_object()?
+            .iter()
+            .map(|(id, kind)| Some((id.clone(), kind.as_str()?.to_string())))
+            .collect::<Option<BTreeMap<_, _>>>()?;
+        let acks = v
+            .get("acks")?
+            .as_object()?
+            .iter()
+            .map(|(id, a)| {
+                let targets = a
+                    .get_array("targets")?
+                    .iter()
+                    .map(|t| t.as_str().map(ToOwned::to_owned))
+                    .collect::<Option<Vec<_>>>()?;
+                let flags = a
+                    .get_array("flags")?
+                    .iter()
+                    .map(|f| match f {
+                        JsonValue::Bool(b) => Some(*b),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let [seen_p, seen_e, has_confirmed, confirmed, invalid] = flags[..] else {
+                    return None;
+                };
+                let entry = AckEntry {
+                    targets,
+                    seen_p,
+                    seen_e,
+                    has_confirmed,
+                    confirmed,
+                    invalid,
+                };
+                Some((id.clone(), entry))
+            })
+            .collect::<Option<BTreeMap<_, _>>>()?;
+        Some(Self {
+            handled: v.get_bool("handled")?,
+            wrote: v.get_bool("wrote")?,
+            calls,
+            acks,
+        })
     }
 }
 
@@ -1236,7 +1086,7 @@ fn claude_result_text(val: &JsonValue) -> Option<&str> {
     }
 }
 
-fn claude_board_marks(rec: &JsonValue, home: &str, canonical: &[String]) -> Vec<BoardMark> {
+pub(crate) fn claude_board_marks(rec: &JsonValue, home: &str, canonical: &[String]) -> Vec<BoardMark> {
     if rec.get_bool("isSidechain") == Some(true)
         || rec.get_bool("isMeta") == Some(true)
         || rec.get_bool("isCompactSummary") == Some(true)
@@ -2049,7 +1899,7 @@ impl HookModule for FrontdeskWatchGate {
     }
 
     fn run(&self, input: &HookInput) -> Result<ModuleOutput, ModuleError> {
-        const TAG: &str = "[frontdesk watch gate]";
+        const TAG: &str = FRONTDESK_TAG;
         if input
             .raw
             .get_str("agent_id")
@@ -2292,39 +2142,7 @@ impl HookModule for FrontdeskWatchGate {
             };
             n = val;
         } else {
-            let records = input.transcript_records();
-            let mut cnt = 0usize;
-            for row in records {
-                if row.get_bool("isSidechain") == Some(true)
-                    || row.get_str("type") == Some("api-request-blob")
-                {
-                    continue;
-                }
-                if row.get_str("type") == Some("system")
-                    && row.get_str("subtype") == Some("turn_duration")
-                {
-                    cnt = 0;
-                    continue;
-                }
-                if row.get_str("type") == Some("user") {
-                    let msg_content = row.get("message").and_then(|m| m.get("content"));
-                    if let Some(s) = msg_content.and_then(JsonValue::as_str) {
-                        if s.starts_with("Stop hook feedback:") {
-                            if s.contains(TAG) {
-                                cnt += 1;
-                            }
-                            continue;
-                        }
-                    }
-                    if row.get_bool("isMeta") != Some(true) {
-                        let text = msg_content.map(message_text_of).unwrap_or_default();
-                        if !text.is_empty() && !text.trim_start().starts_with("<system-reminder>") {
-                            cnt = 0;
-                        }
-                    }
-                }
-            }
-            n = cnt;
+            n = input.transcript_summary().frontdesk_blocks;
         }
 
         if n >= max_blocks {
@@ -2382,7 +2200,7 @@ impl HookModule for WatchEscalationGate {
     }
 
     fn run(&self, input: &HookInput) -> Result<ModuleOutput, ModuleError> {
-        const TAG: &str = "[watch escalation gate]";
+        const TAG: &str = ESCALATION_TAG;
         let Some(pane_id) = env_non_empty("HERDR_PANE_ID") else {
             return Ok(ModuleOutput::Silent);
         };
@@ -2424,75 +2242,22 @@ impl HookModule for WatchEscalationGate {
             return Ok(ModuleOutput::Silent);
         }
 
-        let Ok(tp_text) = fs::read_to_string(tp) else {
-            return Ok(ModuleOutput::Silent);
-        };
-        if !(tp_text.contains("<command-message>watch-") || tp_text.contains("/skills/watch-")) {
+        let summary = input.transcript_summary();
+        // 不正な UTF-8 を含む transcript はこの gate だけ判定ごと降りる
+        if summary.invalid_utf8 || !summary.watch_marker {
             return Ok(ModuleOutput::Silent);
         }
         if is_claude_sdk_cli(tp) {
             return Ok(ModuleOutput::Silent);
         }
 
-        let mut watch = false;
-        let mut kind = '-';
-        let mut start_us: i64 = 0;
-        let mut own = 0usize;
-        let mut other = 0usize;
-
-        // 上の read_to_string は部分文字列の事前判定と、不正な UTF-8 で判定ごと降りる挙動のために残す。
-        for row in input.transcript_records() {
-            if row.get_bool("isSidechain") == Some(true)
-                || row.get_bool("isCompactSummary") == Some(true)
-                || row.get_str("type") == Some("api-request-blob")
-            {
-                continue;
-            }
-            let Some(m) = row.get("message") else {
-                continue;
-            };
-            if m.get_str("role") != Some("user") {
-                continue;
-            }
-            let t = m.get("content").map(message_text_of).unwrap_or_default();
-            if t.is_empty() {
-                continue;
-            }
-            if t.starts_with("Stop hook feedback:") {
-                if t.contains(TAG) {
-                    own += 1;
-                } else {
-                    other += 1;
-                }
-                continue;
-            }
-            if is_watch_trace(&t) {
-                watch = true;
-            }
-            if row.get_bool("isMeta") != Some(true) && !t.trim_start().starts_with("<system-reminder>")
-            {
-                let is_task_notif = row
-                    .get("origin")
-                    .and_then(|o| o.get_str("kind"))
-                    == Some("task-notification")
-                    || t.trim_start().starts_with("<task-notification>");
-                kind = if is_task_notif {
-                    if t.contains("<summary>Monitor event:") {
-                        'N'
-                    } else {
-                        'O'
-                    }
-                } else {
-                    'H'
-                };
-                start_us = row
-                    .get_str("timestamp")
-                    .and_then(iso8601_to_epoch_us)
-                    .unwrap_or(0);
-                own = 0;
-                other = 0;
-            }
-        }
+        let WatchState {
+            watch,
+            kind,
+            start_us,
+            own,
+            other,
+        } = summary.watch;
 
         if !watch || kind != 'N' {
             return Ok(ModuleOutput::Silent);
@@ -2690,7 +2455,7 @@ fn is_decision_heading(line: &str) -> bool {
     after.starts_with(':') || after.starts_with('：')
 }
 
-fn is_watch_trace(t: &str) -> bool {
+pub(crate) fn is_watch_trace(t: &str) -> bool {
     for line in t.split('\n') {
         if line.starts_with("<command-message>watch-") {
             return true;

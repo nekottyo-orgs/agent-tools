@@ -10,6 +10,7 @@ pub mod session_start;
 pub mod stop_herdr;
 pub mod stop_simple;
 pub mod synth;
+pub mod transcript;
 
 use crate::json::parse_json;
 use crate::matcher::HookEvent;

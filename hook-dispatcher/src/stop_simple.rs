@@ -748,7 +748,7 @@ impl HookModule for SkillOutcomeGate {
             .unwrap_or_else(|| home_dir().join(".agents/state/skill-outcomes.jsonl"));
         let session_id = input.session_id.as_deref().unwrap_or("");
 
-        let transcript_objs = input.transcript_records();
+        let skill_first = &input.transcript_summary().skill_first;
         let metric_objs = if metric_file.is_file() {
             parse_jsonl_objects(&metric_file)
         } else {
@@ -757,10 +757,10 @@ impl HookModule for SkillOutcomeGate {
 
         let mut missing: Vec<&str> = Vec::new();
         for skill in target_skills.split_whitespace() {
-            let Some(first_ts) = first_skill_ts(transcript_objs, skill) else {
+            let Some(first_ts) = skill_first.get(skill) else {
                 continue;
             };
-            if !has_outcome_since(&metric_objs, skill, &first_ts) {
+            if !has_outcome_since(&metric_objs, skill, first_ts) {
                 missing.push(skill);
             }
         }
@@ -829,40 +829,6 @@ outcome の語彙と metric の書式は skill-metric.sh の冒頭コメント�
             system_message: None,
         })
     }
-}
-
-fn first_skill_ts(records: &[JsonValue], skill: &str) -> Option<String> {
-    let mut best: Option<String> = None;
-    for row in records {
-        if row.get_str("type") == Some("api-request-blob") {
-            continue;
-        }
-        if row.get_bool("isSidechain") == Some(true) {
-            continue;
-        }
-        let Some(msg) = row.get("message") else {
-            continue;
-        };
-        if msg.get_str("role") != Some("assistant") {
-            continue;
-        }
-        let Some(content) = msg.get_array("content") else {
-            continue;
-        };
-        let matched = content.iter().any(|item| {
-            item.get_str("type") == Some("tool_use")
-                && item.get_str("name") == Some("Skill")
-                && item.get("input").and_then(|i| i.get_str("skill")) == Some(skill)
-        });
-        if matched {
-            if let Some(ts) = row.get_str("timestamp").filter(|s| !s.is_empty()) {
-                if best.as_deref().is_none_or(|b| ts < b) {
-                    best = Some(ts.to_string());
-                }
-            }
-        }
-    }
-    best
 }
 
 fn has_outcome_since(records: &[JsonValue], skill: &str, since: &str) -> bool {
