@@ -1062,6 +1062,22 @@ struct DashVSub {
 }
 
 impl DashVSub {
+    const UNKNOWN_IFS: Self = Self {
+        dash: true,
+        v: true,
+        bracket: true,
+        dash_v: false,
+        v_bracket: false,
+        dash_bracket: false,
+        dash_v_bracket: false,
+    };
+
+    fn from_single_byte(b: u8) -> Self {
+        let mut d = Self::default();
+        d.feed_byte(b);
+        d
+    }
+
     fn is_empty(self) -> bool {
         !self.dash && !self.v && !self.bracket
     }
@@ -1166,16 +1182,23 @@ struct Frame {
     word: Vec<u8>,
     word_had_quotes: bool,
     word_had_expansion: bool,
+    word_had_dyn_exp: bool,
     is_assign_rhs: bool,
     word_has_glob: bool,
     word_has_bracket: bool,
     word_has_brace: bool,
     word_dv: DashVSub,
     sub_dv: DashVSub,
+    sub_seen_byte: bool,
+    sub_has_dyn_exp: bool,
     param_name: Vec<u8>,
     param_seen_sub: bool,
     param_is_len: bool,
     param_expect_op_char: bool,
+    param_star_sub: bool,
+    param_assign_op: bool,
+    ifs_sep: DashVSub,
+    ifs_may_empty: bool,
     arr_name: Vec<u8>,
     arr_append: bool,
     arr_seen_elem: bool,
@@ -1216,16 +1239,23 @@ impl Frame {
             word: Vec::new(),
             word_had_quotes: false,
             word_had_expansion: false,
+            word_had_dyn_exp: false,
             is_assign_rhs: false,
             word_has_glob: false,
             word_has_bracket: false,
             word_has_brace: false,
             word_dv: DashVSub::default(),
             sub_dv: DashVSub::default(),
+            sub_seen_byte: false,
+            sub_has_dyn_exp: false,
             param_name: Vec::new(),
             param_seen_sub: false,
             param_is_len: false,
             param_expect_op_char: false,
+            param_star_sub: false,
+            param_assign_op: false,
+            ifs_sep: DashVSub::default(),
+            ifs_may_empty: false,
             arr_name: Vec::new(),
             arr_append: false,
             arr_seen_elem: false,
@@ -1242,6 +1272,7 @@ impl Frame {
         self.word.clear();
         self.word_had_quotes = false;
         self.word_had_expansion = false;
+        self.word_had_dyn_exp = false;
         self.is_assign_rhs = false;
         self.word_has_glob = false;
         self.word_has_bracket = false;
@@ -1251,6 +1282,8 @@ impl Frame {
         self.param_seen_sub = false;
         self.param_is_len = false;
         self.param_expect_op_char = false;
+        self.param_star_sub = false;
+        self.param_assign_op = false;
     }
 
     fn reset_cmd(&mut self) {
@@ -1328,6 +1361,7 @@ impl Frame {
 
     fn note_sub_byte(&mut self, b: u8) {
         self.sub_dv.feed_byte(b);
+        self.sub_seen_byte = true;
     }
 
     fn add_word_byte(&mut self, b: u8, quoted: bool) {
@@ -1393,6 +1427,25 @@ impl Frame {
         }
     }
 
+    fn record_ifs_assign(&mut self, stack: &[Frame], is_plus: bool, rhs: &[u8]) {
+        let (_, may_empty) = lookup_ifs(self, stack);
+        if !is_plus || may_empty {
+            if self.word_had_dyn_exp {
+                self.ifs_sep.join(DashVSub::UNKNOWN_IFS);
+                self.ifs_may_empty = true;
+            } else {
+                match rhs.first().copied() {
+                    None | Some(0) => {
+                        self.ifs_may_empty = true;
+                    }
+                    Some(first) => {
+                        self.ifs_sep.join(DashVSub::from_single_byte(first));
+                    }
+                }
+            }
+        }
+    }
+
     fn record_assign(&mut self, stack: &[Frame]) {
         if !self.is_assign_rhs {
             return;
@@ -1404,6 +1457,10 @@ impl Frame {
         let is_plus = lhs_raw.ends_with(b"+");
         let has_subscript = lhs_raw.contains(&b'[');
         let lhs = extract_assign_var_name(lhs_raw).to_vec();
+        if lhs == b"IFS" && !has_subscript {
+            let rhs = self.word[eq + 1..].to_vec();
+            self.record_ifs_assign(stack, is_plus, &rhs);
+        }
         let (prev, prev_indexed) = lookup_assigned_var(self, stack, &lhs);
         if has_subscript || prev_indexed {
             let combined = DashVSub::combine_both(prev, self.word_dv);
@@ -1702,6 +1759,9 @@ impl Frame {
                 }
             }
         }
+        if self.decl_args && !self.is_assign_rhs && self.word == b"IFS" {
+            self.ifs_may_empty = true;
+        }
         // -i (整数属性) の宣言は、純粋な整数リテラルへの代入のみ透明とし、識別子/展開/単独宣言は算術評価文脈として opaque にする
         if self.decl_args && self.decl_int {
             if self.is_assign_rhs {
@@ -1730,6 +1790,10 @@ impl Frame {
                     if opaque {
                         return true;
                     }
+                    if self.word == b"-vIFS" {
+                        self.ifs_sep.join(DashVSub::UNKNOWN_IFS);
+                        self.ifs_may_empty = true;
+                    }
                     self.arg_mode = next;
                 } else if self.word_had_expansion
                     || self.word_has_glob
@@ -1754,6 +1818,10 @@ impl Frame {
                 if self.var_arg_is_opaque() {
                     return true;
                 }
+                if self.word == b"IFS" {
+                    self.ifs_sep.join(DashVSub::UNKNOWN_IFS);
+                    self.ifs_may_empty = true;
+                }
                 self.arg_mode = ArgMode::PrintfOpt;
             }
             ArgMode::PrintfMaybe => {
@@ -1766,6 +1834,10 @@ impl Frame {
                 ) {
                     if opaque {
                         return true;
+                    }
+                    if self.word == b"-vIFS" {
+                        self.ifs_sep.join(DashVSub::UNKNOWN_IFS);
+                        self.ifs_may_empty = true;
                     }
                     self.arg_mode = next;
                 } else {
@@ -1792,6 +1864,10 @@ impl Frame {
                     if self.var_arg_is_opaque() {
                         return true;
                     }
+                    if self.word == b"IFS" {
+                        self.ifs_sep.join(DashVSub::UNKNOWN_IFS);
+                        self.ifs_may_empty = true;
+                    }
                     self.arg_mode = ArgMode::ReadVars;
                 }
             }
@@ -1803,11 +1879,18 @@ impl Frame {
                 {
                     return true;
                 }
+                if self.word == b"IFS" {
+                    self.ifs_may_empty = true;
+                }
                 self.arg_mode = ArgMode::ReadOpt;
             }
             ArgMode::ReadVars => {
                 if self.var_arg_is_opaque() {
                     return true;
+                }
+                if self.word == b"IFS" {
+                    self.ifs_sep.join(DashVSub::UNKNOWN_IFS);
+                    self.ifs_may_empty = true;
                 }
             }
             ArgMode::UnsetOpt => {
@@ -1825,12 +1908,18 @@ impl Frame {
                     if self.var_arg_is_opaque() {
                         return true;
                     }
+                    if self.word == b"IFS" {
+                        self.ifs_may_empty = true;
+                    }
                     self.arg_mode = ArgMode::UnsetVars;
                 }
             }
             ArgMode::UnsetVars => {
                 if self.var_arg_is_opaque() {
                     return true;
+                }
+                if self.word == b"IFS" {
+                    self.ifs_may_empty = true;
                 }
             }
             ArgMode::Test => {
@@ -1997,7 +2086,27 @@ fn lookup_assigned_var(cur: &Frame, stack: &[Frame], name: &[u8]) -> (DashVSub, 
     (acc, indexed)
 }
 
+fn lookup_ifs(cur: &Frame, stack: &[Frame]) -> (DashVSub, bool) {
+    let mut sep = DashVSub::default();
+    let mut may_empty = false;
+    for f in stack.iter().chain(std::iter::once(cur)) {
+        sep.join(f.ifs_sep);
+        may_empty |= f.ifs_may_empty;
+    }
+    (sep, may_empty)
+}
+
 fn note_dollar_var(cur: &mut Frame, stack: &[Frame], after: &[u8], in_sub_body: bool) {
+    if after.first() == Some(&b'*') {
+        let ifs_dv = lookup_ifs(cur, stack).0;
+        if !ifs_dv.is_empty() {
+            cur.word_dv.merge(ifs_dv);
+            if in_sub_body {
+                cur.sub_dv.merge(ifs_dv);
+            }
+        }
+        return;
+    }
     if cur.assign_vars.is_empty() && stack.iter().all(|f| f.assign_vars.is_empty()) {
         return;
     }
@@ -2023,6 +2132,7 @@ fn pop_frame(cur: Frame, stack: &mut Vec<Frame>) -> Frame {
                 Delim::CmdSub | Delim::Arith | Delim::ParamSub { .. }
             );
             let is_sub = matches!(cur.delim, Delim::CmdSub | Delim::ParamSub { .. });
+            let parent_is_sub = matches!(parent.delim, Delim::CmdSub | Delim::ParamSub { .. });
             if is_sub {
                 let var_dv = if matches!(cur.delim, Delim::ParamSub { .. })
                     && !cur.param_name.is_empty()
@@ -2031,21 +2141,48 @@ fn pop_frame(cur: Frame, stack: &mut Vec<Frame>) -> Frame {
                 } else {
                     DashVSub::default()
                 };
+                let ifs_dv = if matches!(cur.delim, Delim::ParamSub { .. }) && cur.param_star_sub {
+                    lookup_ifs(&parent, stack).0
+                } else {
+                    DashVSub::default()
+                };
                 let dv = if matches!(cur.delim, Delim::ParamSub { .. }) {
-                    DashVSub::combine_both(var_dv, cur.sub_dv)
+                    DashVSub::combine_both(
+                        DashVSub::combine_both(var_dv, ifs_dv),
+                        cur.sub_dv,
+                    )
                 } else {
                     cur.sub_dv
                 };
                 parent.word_dv.merge(dv);
-                if matches!(parent.delim, Delim::CmdSub | Delim::ParamSub { .. }) {
+                if parent_is_sub {
                     parent.sub_dv.merge(dv);
                 }
             }
             match cur.delim {
+                Delim::ParamSub { .. } if cur.param_assign_op && cur.param_name == b"IFS" => {
+                    if cur.sub_has_dyn_exp {
+                        parent.ifs_sep.join(DashVSub::UNKNOWN_IFS);
+                        parent.ifs_may_empty = true;
+                    } else {
+                        let sep = DashVSub {
+                            dash: cur.sub_dv.dash,
+                            v: cur.sub_dv.v,
+                            bracket: cur.sub_dv.bracket,
+                            ..DashVSub::default()
+                        };
+                        parent.ifs_sep.join(sep);
+                        if !cur.sub_seen_byte {
+                            parent.ifs_may_empty = true;
+                        }
+                    }
+                }
                 Delim::CaseBody | Delim::CasePattern => {
                     for (name, dv, idx) in cur.assign_vars {
                         parent.record_assign_var(&name, dv, idx, false);
                     }
+                    parent.ifs_sep.join(cur.ifs_sep);
+                    parent.ifs_may_empty |= cur.ifs_may_empty;
                 }
                 Delim::ArrayAssign => {
                     let arr_idx = cur.arr_indexed || cur.arr_append;
@@ -2058,11 +2195,18 @@ fn pop_frame(cur: Frame, stack: &mut Vec<Frame>) -> Frame {
                         };
                         parent.record_assign_var(&name, merged, idx || arr_idx || prev_idx, false);
                     }
+                    if cur.arr_name == b"IFS" {
+                        parent.ifs_may_empty = true;
+                    }
                 }
                 _ => {}
             }
             parent.in_word |= is_exp;
             parent.word_had_expansion |= is_exp;
+            parent.word_had_dyn_exp |= is_exp;
+            if is_exp && parent_is_sub {
+                parent.sub_has_dyn_exp = true;
+            }
             if is_exp {
                 parent.mark_arr_sub_other();
                 parent.mark_io_var_non_sub_bad();
@@ -2414,6 +2558,8 @@ fn is_opaque(bs: &[u8]) -> bool {
                                         && cur.param_seen_op);
                                 note_dollar_var(&mut cur, &stack, after, in_sub);
                                 cur.word_had_expansion = true;
+                                cur.word_had_dyn_exp = true;
+                                cur.sub_has_dyn_exp |= in_sub;
                                 cur.mark_arr_sub_other();
                             }
                             cur.add_word_byte(b'$', true);
@@ -2532,6 +2678,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                                 }
                                 [b'"', ..] => {
                                     cur.quote = Quote::Double;
+                                    cur.sub_has_dyn_exp |= cur.param_seen_op;
                                     i = bs.len() - after.len() + 1;
                                 }
                                 [b'(', ref rest2 @ ..] => {
@@ -2555,6 +2702,11 @@ fn is_opaque(bs: &[u8]) -> bool {
                                 _ => {
                                     let in_sub = cur.param_seen_op;
                                     note_dollar_var(&mut cur, &stack, after, in_sub);
+                                    if in_sub
+                                        && after.first().is_some_and(|&c| is_dollar_var_char(c))
+                                    {
+                                        cur.sub_has_dyn_exp = true;
+                                    }
                                     i += 1;
                                 }
                             }
@@ -2593,6 +2745,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                                 let Some(consumed) = is_safe_array_subscript(after) else {
                                     return true;
                                 };
+                                if after.first() == Some(&b'*') && !cur.param_is_len {
+                                    cur.param_star_sub = true;
+                                }
                                 i = bs.len() - after.len() + consumed;
                             } else {
                                 cur.param_expect_op_char = false;
@@ -2602,13 +2757,13 @@ fn is_opaque(bs: &[u8]) -> bool {
                         }
                         [b':', ref rest @ ..] => {
                             if !cur.param_seen_op {
-                                let has_op_char = matches!(
-                                    skip_cont(rest).first(),
-                                    Some(b'-' | b'=' | b'?' | b'+')
-                                );
+                                let next_ch = skip_cont(rest).first().copied();
+                                let has_op_char =
+                                    matches!(next_ch, Some(b'-' | b'=' | b'?' | b'+'));
                                 cur.param_seen_op = true;
                                 cur.param_arith = !has_op_char;
                                 cur.param_expect_op_char = has_op_char;
+                                cur.param_assign_op = next_ch == Some(b'=');
                             } else {
                                 cur.param_expect_op_char = false;
                                 cur.note_sub_byte(b':');
@@ -2634,6 +2789,17 @@ fn is_opaque(bs: &[u8]) -> bool {
                                 && is_ident_char_b(b)
                             {
                                 cur.param_name.push(b);
+                            }
+                            if enter_op && b == b'=' {
+                                cur.param_assign_op = true;
+                            }
+                            if !cur.param_seen_op
+                                && !enter_op
+                                && !cur.in_word
+                                && !cur.param_is_len
+                                && b == b'*'
+                            {
+                                cur.param_star_sub = true;
                             }
                             cur.param_seen_op |= enter_op;
                             cur.param_pattern |= enter_op && is_pat_op;
@@ -2729,6 +2895,8 @@ fn is_opaque(bs: &[u8]) -> bool {
                                 cur.in_word = true;
                                 cur.word_had_quotes = true;
                                 cur.word_had_expansion = true;
+                                cur.word_had_dyn_exp = true;
+                                cur.sub_has_dyn_exp |= cur.delim == Delim::CmdSub;
                                 i = bs.len() - after.len() + 1;
                             }
                             _ => {
@@ -2739,6 +2907,8 @@ fn is_opaque(bs: &[u8]) -> bool {
                                     let in_sub = cur.delim == Delim::CmdSub;
                                     note_dollar_var(&mut cur, &stack, after, in_sub);
                                     cur.word_had_expansion = true;
+                                    cur.word_had_dyn_exp = true;
+                                    cur.sub_has_dyn_exp |= in_sub;
                                     cur.mark_arr_sub_other();
                                     cur.mark_io_var_non_sub_bad();
                                 }
@@ -2754,6 +2924,9 @@ fn is_opaque(bs: &[u8]) -> bool {
                                 return true;
                             }
                             cur.word_had_expansion = true;
+                            cur.word_had_dyn_exp = true;
+                        } else if cur.is_assign_rhs && cur.word.last() == Some(&b'=') {
+                            cur.word_had_dyn_exp = true;
                         }
                         cur.add_word_byte(b'~', false);
                         i += 1;
@@ -5323,6 +5496,37 @@ mod tests {
             "opt=([0]='-'); opt[2]='a[0]'; opt[0]+='v'; printf \"${opt[@]}\" '%s' 1",
             "declare -a opt=([0]='-' [2]='a[0]' [1]='v'); IFS=''; printf \"${opt[*]}\" '%s' 1",
             "a='-xa[0]'; b='v'; printf \"${a/x/$b}\" '%s' 1",
+            // Round 8 must: IFS separator injection (${...[*]} 結合時の IFS 先頭バイト追跡)
+            "IFS='v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS='-'; opt=('' 'va[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS='['; opt=('-va' '0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS='v:'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS='-:'; opt=('' 'va[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS='[:'; opt=('-va' '0]'); printf \"${opt[*]}\" '%s' 1",
+            "sep='v'; IFS=\"$sep\"; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS=$(echo v); opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS=\"${x:-v}\"; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS='v'; opt=('-' '' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS='v'; opt=('-' 'a' '[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS='v'; opt[0]='-'; opt[1]='a[0]'; printf \"${opt[*]}\" '%s' 1",
+            "IFS='v'; opt[1]='a[0]'; opt[0]='-'; printf \"${opt[*]}\" '%s' 1",
+            "opt[0]='-'; opt[1]='a[0]'; IFS='v'; printf \"${opt[*]}\" '%s' 1",
+            "IFS=''; IFS+='v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "unset IFS; IFS+='v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "f(){ local IFS; IFS+='v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1; }; f",
+            ": \"${IFS:=v}\"; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS=''; : \"${IFS:=v}\"; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "read IFS; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "printf -v IFS 'v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "printf -vIFS 'v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "export IFS='v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "declare \"IFS=v\"; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS=$'\\x76'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
+            "IFS='v'; opt=('-' 'a'); printf \"${opt[*]}[0]\" '%s' 1",
+            "IFS='v'; opt=('-' 'a[0]'); printf \"${opt[*]:0}\" '%s' 1",
+            "IFS='v'; opt=('-' 'a[0]'); printf \"${opt[*]/x/y}\" '%s' 1",
+            "IFS='v'; opt=('-' 'a[0]'); printf ${opt[*]} '%s' 1",
+            "case x in x) IFS='v';; esac; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -5660,6 +5864,25 @@ mod tests {
         assert!(selected_names("opt=('-' 'a[0]'); opt=('v'); printf \"${opt[@]}\" '%s' 1").is_empty());
         assert!(selected_names("opt=([1]='foo[0]-bar'); opt[0]='v'; printf \"${opt[@]}\" '%s' 1").is_empty());
         assert!(selected_names("opt='-a[0]'; opt+='v'; printf \"$opt\" '%s' 1").is_empty());
+        // Round 8 controls & boundaries (IFS 既定/安全値・quoted/unquoted [@]・境界値)
+        assert!(selected_names("opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS=' '; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS=$' \\t\\n'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS=''; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS=':v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS=' '; IFS+='v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS='v'; opt=('-' 'a[0]'); printf \"${opt[@]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS='v'; opt=('-' 'a[0]'); printf ${opt[@]} '%s' 1").is_empty());
+        assert!(selected_names("IFS='v'; opt=(); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS='v'; opt=('a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS='-'; opt=('a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS='v'; opt=('hello' 'world'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS='v'; opt=('a' 'b' 'c'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("sep='v'; IFS=\"$sep\"; opt=('hello' 'world'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS='v'; opt=('-' 'a[0]'); printf \"${#opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS='v'; opt=('-' 'a[0]'); printf -- \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("unset IFS; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1").is_empty());
+        assert!(selected_names("IFS='v'; opt=('-' 'a[0]'); echo \"${opt[*]}\"").is_empty());
     }
 
     #[test]
@@ -5688,6 +5911,20 @@ mod tests {
                 }
             }
         }
+        for b in 0u8..=255 {
+            let s = DashVSub::from_single_byte(b);
+            assert!(!s.dash_v && !s.v_bracket && !s.dash_bracket && !s.dash_v_bracket);
+            if s.dash {
+                assert!(DashVSub::UNKNOWN_IFS.dash);
+            }
+            if s.v {
+                assert!(DashVSub::UNKNOWN_IFS.v);
+            }
+            if s.bracket {
+                assert!(DashVSub::UNKNOWN_IFS.bracket);
+            }
+        }
+        assert!(!DashVSub::combine_both(DashVSub::default(), DashVSub::UNKNOWN_IFS).dash_v_bracket);
     }
 
     // 素直な実装 (先頭の `[` で割る)。is_valid_assign_lhs を末尾走査にしても結果が変わらないことの基準

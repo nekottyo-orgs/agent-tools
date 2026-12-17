@@ -478,6 +478,12 @@ private def DashVSub.combineBoth (a b : DashVSub) : DashVSub :=
       (a.dash && b.vBracket) || (b.dash && a.vBracket) ||
       (a.dashBracket && b.v) || (b.dashBracket && a.v) }
 
+private def DashVSub.unknownIfs : DashVSub :=
+  { dash := true, v := true, bracket := true }
+
+private def DashVSub.fromSingleByte (b : UInt8) : DashVSub :=
+  DashVSub.empty.feedByte b
+
 structure Frame where
   delim : Delim
   quote : Quote
@@ -507,16 +513,23 @@ structure Frame where
   word : Bytes
   wordHadQuotes : Bool
   wordHadExpansion : Bool
+  wordHadDynExp : Bool
   isAssignRhs : Bool
   wordHasGlob : Bool
   wordHasBracket : Bool
   wordHasBrace : Bool
   wordDv : DashVSub
   subDv : DashVSub
+  subSeenByte : Bool
+  subHasDynExp : Bool
   paramName : Bytes
   paramSeenSub : Bool
   paramIsLen : Bool
   paramExpectOpChar : Bool
+  paramStarSub : Bool
+  paramAssignOp : Bool
+  ifsSep : DashVSub
+  ifsMayEmpty : Bool
   arrName : Bytes
   arrAppend : Bool
   arrSeenElem : Bool
@@ -538,19 +551,22 @@ private def Frame.fresh (d : Delim) : Frame :=
     skipRedirWord := false, skipWrapperArg := false,
     repl := [], replNext := false,
     expectFuncName := false, inWord := false, word := [],
-    wordHadQuotes := false, wordHadExpansion := false, isAssignRhs := false,
+    wordHadQuotes := false, wordHadExpansion := false, wordHadDynExp := false, isAssignRhs := false,
     wordHasGlob := false, wordHasBracket := false, wordHasBrace := false,
-    wordDv := .empty, subDv := .empty,
+    wordDv := .empty, subDv := .empty, subSeenByte := false, subHasDynExp := false,
     paramName := [], paramSeenSub := false, paramIsLen := false, paramExpectOpChar := false,
+    paramStarSub := false, paramAssignOp := false,
+    ifsSep := .empty, ifsMayEmpty := false,
     arrName := [], arrAppend := false, arrSeenElem := false, arrIndexed := false, assignVars := [],
     pendingHeredocs := [] }
 
 private def Frame.clearWord (f : Frame) : Frame :=
   { f with
-    arrSub := .none, ioVarSub := .none, inWord := false, word := [], wordHadQuotes := false, wordHadExpansion := false,
+    arrSub := .none, ioVarSub := .none, inWord := false, word := [], wordHadQuotes := false,
+    wordHadExpansion := false, wordHadDynExp := false,
     isAssignRhs := false, wordHasGlob := false, wordHasBracket := false, wordHasBrace := false,
     wordDv := .empty, paramName := [], paramSeenSub := false, paramIsLen := false,
-    paramExpectOpChar := false }
+    paramExpectOpChar := false, paramStarSub := false, paramAssignOp := false }
 
 private def Frame.resetCmd (f : Frame) : Frame :=
   let c := f.clearWord
@@ -652,7 +668,7 @@ private def nextIoVarSub (inWord : Bool) (b : UInt8) (quoted : Bool) : IoVarSub 
   | .closedBrace | .bad => .bad
 
 private def Frame.noteSubByte (f : Frame) (b : UInt8) : Frame :=
-  { f with subDv := f.subDv.feedByte b }
+  { f with subDv := f.subDv.feedByte b, subSeenByte := true }
 
 private def Frame.addWordByte (f : Frame) (b : UInt8) (quoted : Bool) : Frame :=
   let allowQuotedAssign := f.declArgs || f.argMode == .assign
@@ -666,6 +682,7 @@ private def Frame.addWordByte (f : Frame) (b : UInt8) (quoted : Bool) : Frame :=
   let nextWordDv := if resetDv then baseDv else baseDv.feedByte b
   { f with
     subDv := if inSub then f.subDv.feedByte b else f.subDv
+    subSeenByte := f.subSeenByte || inSub
     wordDv := nextWordDv
     arrSub := nextSub
     ioVarSub := nextIo
@@ -704,6 +721,21 @@ private def lookupAssignedVar (cur : Frame) (stack : List Frame) (name : Bytes) 
     | some (_, dv, i) => (acc.join dv, idx || i)
     | none => (acc, idx)) (DashVSub.empty, false)
 
+private def lookupIfs (cur : Frame) (stack : List Frame) : DashVSub × Bool :=
+  (stack.reverse ++ [cur]).foldl (fun (sep, mayEmpty) f =>
+    (sep.join f.ifsSep, mayEmpty || f.ifsMayEmpty)) (DashVSub.empty, false)
+
+private def Frame.recordIfsAssign (f : Frame) (stack : List Frame) (isPlus : Bool) (rhs : Bytes) : Frame :=
+  let (_, mayEmpty) := lookupIfs f stack
+  if !isPlus || mayEmpty then
+    if f.wordHadDynExp then
+      { f with ifsSep := f.ifsSep.join DashVSub.unknownIfs, ifsMayEmpty := true }
+    else
+      match rhs.head? with
+      | none | some 0 => { f with ifsMayEmpty := true }
+      | some first => { f with ifsSep := f.ifsSep.join (DashVSub.fromSingleByte first) }
+  else f
+
 private def Frame.recordAssign (f : Frame) (stack : List Frame) : Frame :=
   if !f.isAssignRhs then f
   else
@@ -714,13 +746,17 @@ private def Frame.recordAssign (f : Frame) (stack : List Frame) : Frame :=
       let isPlus := lhsRaw.getLast? == some 43
       let hasSubscript := lhsRaw.contains 91
       let lhs := extractAssignVarName lhsRaw
-      let (prev, prevIndexed) := lookupAssignedVar f stack lhs
+      let f1 :=
+        if lhs == asciiBytes "IFS" && !hasSubscript then
+          f.recordIfsAssign stack isPlus (f.word.drop (eq + 1))
+        else f
+      let (prev, prevIndexed) := lookupAssignedVar f1 stack lhs
       if hasSubscript || prevIndexed then
-        f.recordAssignVar lhs (DashVSub.combineBoth prev f.wordDv) true false
+        f1.recordAssignVar lhs (DashVSub.combineBoth prev f1.wordDv) true false
       else if isPlus then
-        f.recordAssignVar lhs (prev.merge f.wordDv) false false
+        f1.recordAssignVar lhs (prev.merge f1.wordDv) false false
       else
-        f.recordAssignVar lhs f.wordDv false false
+        f1.recordAssignVar lhs f1.wordDv false false
 
 private def popFrame (cur : Frame) (stack : List Frame) : Frame × List Frame :=
   match stack with
@@ -736,28 +772,48 @@ private def popFrame (cur : Frame) (stack : List Frame) : Frame × List Frame :=
         if cur.paramName.isEmpty then DashVSub.empty
         else (lookupAssignedVar parent outer cur.paramName).1
       | _ => DashVSub.empty
+    let ifsDv := match cur.delim with
+      | .paramSub _ =>
+        if cur.paramStarSub then (lookupIfs parent outer).1
+        else DashVSub.empty
+      | _ => DashVSub.empty
     let dv := match cur.delim with
-      | .paramSub _ => DashVSub.combineBoth varDv cur.subDv
+      | .paramSub _ => DashVSub.combineBoth (DashVSub.combineBoth varDv ifsDv) cur.subDv
       | _ => cur.subDv
     let parentIsSub := match parent.delim with
       | .cmdSub | .paramSub _ => true
       | _ => false
     let p0 :=
-      if cur.delim == .caseBody || cur.delim == .casePattern then
-        cur.assignVars.foldl (fun acc p => acc.recordAssignVar p.1 p.2.1 p.2.2 false) parent
-      else if cur.delim == .arrayAssign then
+      match cur.delim with
+      | .paramSub _ =>
+        if cur.paramAssignOp && cur.paramName == asciiBytes "IFS" then
+          if cur.subHasDynExp then
+            { parent with ifsSep := parent.ifsSep.join DashVSub.unknownIfs, ifsMayEmpty := true }
+          else
+            let sep : DashVSub := { dash := cur.subDv.dash, v := cur.subDv.v, bracket := cur.subDv.bracket }
+            { parent with
+              ifsSep := parent.ifsSep.join sep
+              ifsMayEmpty := parent.ifsMayEmpty || !cur.subSeenByte }
+        else parent
+      | .caseBody | .casePattern =>
+        let p : Frame := cur.assignVars.foldl (fun (acc : Frame) (p : Bytes × DashVSub × Bool) => acc.recordAssignVar p.1 p.2.1 p.2.2 false) parent
+        { p with ifsSep := p.ifsSep.join cur.ifsSep, ifsMayEmpty := p.ifsMayEmpty || cur.ifsMayEmpty }
+      | .arrayAssign =>
         let arrIdx := cur.arrIndexed || cur.arrAppend
-        cur.assignVars.foldl (fun acc p =>
+        let p : Frame := cur.assignVars.foldl (fun (acc : Frame) (p : Bytes × DashVSub × Bool) =>
           let (dv, prevIdx) :=
             if cur.arrAppend then
               let (prev, pidx) := lookupAssignedVar parent outer p.1
               (DashVSub.combineBoth prev p.2.1, pidx)
             else (p.2.1, false)
           acc.recordAssignVar p.1 dv (p.2.2 || arrIdx || prevIdx) false) parent
-      else parent
+        if cur.arrName == asciiBytes "IFS" then { p with ifsMayEmpty := true } else p
+      | _ => parent
     let p1 := { p0 with
       inWord := p0.inWord || isExp
       wordHadExpansion := p0.wordHadExpansion || isExp
+      wordHadDynExp := p0.wordHadDynExp || isExp
+      subHasDynExp := p0.subHasDynExp || (isExp && parentIsSub)
       wordDv := if isSub then p0.wordDv.merge dv else p0.wordDv
       subDv := if isSub && parentIsSub then p0.subDv.merge dv else p0.subDv
       pendingHeredocs := p0.pendingHeredocs ++ cur.pendingHeredocs }
@@ -929,7 +985,10 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
            (!hasGlobOrBracket &&
             (f.word == asciiBytes "--" || f.word.length ≤ 1 ||
              !(startsWithB f.word (asciiBytes "-") || startsWithB f.word (asciiBytes "+")))))
-        let f1 := { f with declCmd := if clearDeclCmd then false else f.declCmd, declInt := nextDeclInt }
+        let f1 := { f with
+          declCmd := if clearDeclCmd then false else f.declCmd,
+          declInt := nextDeclInt,
+          ifsMayEmpty := f.ifsMayEmpty || (f.declArgs && !f.isAssignRhs && f.word == asciiBytes "IFS") }
         let opDeclInt :=
           if f1.declArgs && f1.declInt then
             if f1.isAssignRhs then
@@ -949,7 +1008,10 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
             | .printfOpt =>
               match printfFlag f1.word f1.wordHadExpansion f1.wordHasGlob f1.wordHasBracket f1.braceMayExpand with
               | some (true, _) => (true, f1)
-              | some (false, next) => (false, { f1 with argMode := next })
+              | some (false, next) =>
+                let f1' := if f1.word == asciiBytes "-vIFS" then
+                  { f1 with ifsSep := f1.ifsSep.join DashVSub.unknownIfs, ifsMayEmpty := true } else f1
+                (false, { f1' with argMode := next })
               | none =>
                 if f1.wordHadExpansion || f1.wordHasGlob || f1.wordHasBracket || f1.braceMayExpand then
                   if f1.wordHasGlob || f1.wordDv.dashVBracket ||
@@ -960,11 +1022,17 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
                 else (false, { f1 with argMode := .none })
             | .printfVar =>
               if f1.varArgIsOpaque then (true, f1)
-              else (false, { f1 with argMode := .printfOpt })
+              else
+                let f1' := if f1.word == asciiBytes "IFS" then
+                  { f1 with ifsSep := f1.ifsSep.join DashVSub.unknownIfs, ifsMayEmpty := true } else f1
+                (false, { f1' with argMode := .printfOpt })
             | .printfMaybe =>
               match printfFlag f1.word f1.wordHadExpansion f1.wordHasGlob f1.wordHasBracket f1.braceMayExpand with
               | some (true, _) => (true, f1)
-              | some (false, next) => (false, { f1 with argMode := next })
+              | some (false, next) =>
+                let f1' := if f1.word == asciiBytes "-vIFS" then
+                  { f1 with ifsSep := f1.ifsSep.join DashVSub.unknownIfs, ifsMayEmpty := true } else f1
+                (false, { f1' with argMode := next })
               | none =>
                 if f1.varArgIsOpaque then (true, f1)
                 else (false, { f1 with argMode := .printfOpt })
@@ -978,14 +1046,22 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
                   | some false => (false, f1)
               else
                 if f1.varArgIsOpaque then (true, f1)
-                else (false, { f1 with argMode := .readVars })
+                else
+                  let f1' := if f1.word == asciiBytes "IFS" then
+                    { f1 with ifsSep := f1.ifsSep.join DashVSub.unknownIfs, ifsMayEmpty := true } else f1
+                  (false, { f1' with argMode := .readVars })
             | .readSkipArg =>
               if (!f1.wordHadQuotes && f1.wordHadExpansion) || f1.wordHasGlob || f1.wordHasBracket || f1.braceMayExpand then
                 (true, f1)
-              else (false, { f1 with argMode := .readOpt })
+              else
+                let f1' := if f1.word == asciiBytes "IFS" then { f1 with ifsMayEmpty := true } else f1
+                (false, { f1' with argMode := .readOpt })
             | .readVars =>
               if f1.varArgIsOpaque then (true, f1)
-              else (false, f1)
+              else
+                let f1' := if f1.word == asciiBytes "IFS" then
+                  { f1 with ifsSep := f1.ifsSep.join DashVSub.unknownIfs, ifsMayEmpty := true } else f1
+                (false, f1')
             | .unsetOpt =>
               if f1.word == asciiBytes "--" then (false, { f1 with argMode := .unsetVars })
               else if startsWithB f1.word (asciiBytes "-") && f1.word.length > 1 then
@@ -994,10 +1070,14 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
                 else (true, f1)
               else
                 if f1.varArgIsOpaque then (true, f1)
-                else (false, { f1 with argMode := .unsetVars })
+                else
+                  let f1' := if f1.word == asciiBytes "IFS" then { f1 with ifsMayEmpty := true } else f1
+                  (false, { f1' with argMode := .unsetVars })
             | .unsetVars =>
               if f1.varArgIsOpaque then (true, f1)
-              else (false, f1)
+              else
+                let f1' := if f1.word == asciiBytes "IFS" then { f1 with ifsMayEmpty := true } else f1
+                (false, f1')
             | .test =>
               if f1.word == asciiBytes "-v" then (false, { f1 with argMode := .testVar })
               else if f1.wordHadExpansion && !isTestBinop f1.word then (false, { f1 with argMode := .testMaybeOp })
@@ -1250,7 +1330,14 @@ private def readIdent (bs : Bytes) : Bytes :=
   | [] => []
 
 private def Frame.noteDollarVar (cur : Frame) (stack : List Frame) (after : Bytes) (inSubBody : Bool) : Frame :=
-  if !hasTrackedAssign cur stack then cur
+  if after.head? == some 42 then
+    let ifsDv := (lookupIfs cur stack).1
+    if ifsDv.isEmpty then cur
+    else
+      { cur with
+        wordDv := cur.wordDv.merge ifsDv
+        subDv := if inSubBody then cur.subDv.merge ifsDv else cur.subDv }
+  else if !hasTrackedAssign cur stack then cur
   else
     let name := readIdent after
     if name.isEmpty then cur
@@ -1309,7 +1396,7 @@ private def stepDouble (cur : Frame) (stack : List Frame) : Bytes → StepRes
           else
             let inSub := cur.delim == .cmdSub || match cur.delim with | .paramSub _ => cur.paramSeenOp | _ => false
             let c1 := (cur.addWordByte 36 true).noteDollarVar stack after' inSub
-            .inr ({ c1 with wordHadExpansion := true }.markArrSubOther, stack, rest)
+            .inr ({ c1 with wordHadExpansion := true, wordHadDynExp := true, subHasDynExp := cur.subHasDynExp || inSub }.markArrSubOther, stack, rest)
         else .inr (cur.addWordByte 36 true, stack, rest)
   | 96 :: _ => .inl true
   | b :: rest => .inr (cur.addWordByte b true, stack, rest)
@@ -1370,7 +1457,7 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
       | 39 :: rest2 =>
         if !inDouble || cur.paramPattern then .inr ({ cur with quote := .ansiC }, stack, rest2)
         else .inl true
-      | 34 :: rest2 => .inr ({ cur with quote := .double }, stack, rest2)
+      | 34 :: rest2 => .inr ({ cur with quote := .double, subHasDynExp := cur.subHasDynExp || cur.paramSeenOp }, stack, rest2)
       | 40 :: rest2 =>
         withSkipCont rest2 fun after2 =>
           match after2 with
@@ -1378,7 +1465,10 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
           | _ => .inr (Frame.fresh .cmdSub, cur :: stack, rest2)
       | 123 :: rest2 => .inr (Frame.fresh (.paramSub inDouble), cur :: stack, rest2)
       | 91 :: _ => .inl true
-      | after' => .inr (cur.noteDollarVar stack after' cur.paramSeenOp, stack, rest)
+      | after' =>
+        let c1 := cur.noteDollarVar stack after' cur.paramSeenOp
+        let dyn := optMatches isDollarVarChar after'.head? && cur.paramSeenOp
+        .inr ({ c1 with subHasDynExp := cur.subHasDynExp || dyn }, stack, rest)
   | 33 :: rest =>
     if !cur.inWord && !cur.paramSeenOp && !isSafeBangParam (skipCont rest) then .inl true
     else if !cur.inWord && !cur.paramSeenOp then .inr ({ cur with paramIsLen := true }, stack, rest)
@@ -1395,14 +1485,18 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
       withSkipCont rest fun after =>
         match isSafeArraySubscript after with
         | none => .inl true
-        | some consumed => .inr ({ cur with paramSeenSub := true }, stack, after.drop consumed)
+        | some consumed =>
+          let isStar := after.head? == some 42 && !cur.paramIsLen
+          .inr ({ cur with paramSeenSub := true, paramStarSub := cur.paramStarSub || isStar }, stack, after.drop consumed)
     else .inr (({ cur with paramExpectOpChar := false }).noteSubByte 91, stack, rest)
   | 58 :: rest =>
     if !cur.paramSeenOp then
-      let hasOpChar := match (skipCont rest).head? with
+      let nextCh := (skipCont rest).head?
+      let hasOpChar := match nextCh with
         | some 45 | some 61 | some 63 | some 43 => true
         | _ => false
-      .inr ({ cur with paramSeenOp := true, paramArith := !hasOpChar, paramExpectOpChar := hasOpChar }, stack, rest)
+      .inr ({ cur with paramSeenOp := true, paramArith := !hasOpChar, paramExpectOpChar := hasOpChar,
+                       paramAssignOp := nextCh == some 61 }, stack, rest)
     else .inr (({ cur with paramExpectOpChar := false }).noteSubByte 58, stack, rest)
   | b :: rest =>
     let isPatOp := b == 47 || b == 37 || b == 94 || b == 44 || b == 35
@@ -1411,6 +1505,8 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
     let enterOp := !cur.paramSeenOp && cur.inWord && isOp
     let seenOp := cur.paramSeenOp || enterOp
     let patOp := cur.paramPattern || (enterOp && isPatOp)
+    let assignOp := cur.paramAssignOp || (enterOp && b == 61)
+    let starSub := cur.paramStarSub || (!cur.paramSeenOp && !enterOp && !cur.inWord && !cur.paramIsLen && b == 42)
     let inW := cur.inWord || isIdentCharB b || isSpecialParam
     let c1 :=
       if cur.paramSeenOp then
@@ -1421,7 +1517,8 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
       else if !enterOp && !cur.paramSeenSub && !cur.paramIsLen && isIdentCharB b then
         { cur with paramName := cur.paramName ++ [b] }
       else cur
-    .inr ({ c1 with paramSeenOp := seenOp, paramPattern := patOp, inWord := inW }, stack, rest)
+    .inr ({ c1 with paramSeenOp := seenOp, paramPattern := patOp, paramAssignOp := assignOp,
+                     paramStarSub := starSub, inWord := inW }, stack, rest)
 
 private def stepOpenParen (cur : Frame) (stack : List Frame) (rest : Bytes) : StepRes :=
   if cur.inArrOrIoSub then
@@ -1483,19 +1580,22 @@ private def stepNone (cur : Frame) (stack : List Frame) : Bytes → StepRes
         else .inr ({ cur.markArrSubOther.markIoVarNonSubBad with quote := .ansiC, inWord := true, wordHadQuotes := true, wordHadExpansion := true }, stack, rest2)
       | 34 :: rest2 =>
         if headOrFind then .inl true
-        else .inr ({ cur.markArrSubOther.markIoVarNonSubBad with quote := .double, inWord := true, wordHadQuotes := true, wordHadExpansion := true }, stack, rest2)
+        else .inr ({ cur.markArrSubOther.markIoVarNonSubBad with quote := .double, inWord := true, wordHadQuotes := true, wordHadExpansion := true, wordHadDynExp := true, subHasDynExp := cur.subHasDynExp || (cur.delim == .cmdSub) }, stack, rest2)
       | after' =>
         if optMatches isDollarVarChar after'.head? then
           if headOrFind then .inl true
           else
-            let c1 := (cur.addWordByte 36 false).noteDollarVar stack after' (cur.delim == .cmdSub)
-            .inr ({ c1 with wordHadExpansion := true }.markArrSubOther.markIoVarNonSubBad, stack, rest)
+            let inSub := cur.delim == .cmdSub
+            let c1 := (cur.addWordByte 36 false).noteDollarVar stack after' inSub
+            .inr ({ c1 with wordHadExpansion := true, wordHadDynExp := true, subHasDynExp := cur.subHasDynExp || inSub }.markArrSubOther.markIoVarNonSubBad, stack, rest)
         else .inr (cur.addWordByte 36 false, stack, rest)
   | 96 :: _ => .inl true
   | 126 :: rest =>
     if !cur.inWord then
       if cur.expandsHead then .inl true
-      else .inr ({ cur.addWordByte 126 false with wordHadExpansion := true }, stack, rest)
+      else .inr ({ cur.addWordByte 126 false with wordHadExpansion := true, wordHadDynExp := true }, stack, rest)
+    else if cur.isAssignRhs && cur.word.getLast? == some 61 then
+      .inr ({ cur.addWordByte 126 false with wordHadDynExp := true }, stack, rest)
     else .inr (cur.addWordByte 126 false, stack, rest)
   | 35 :: rest =>
     if !cur.inWord && cur.delim != .cond then .inr ({ cur with quote := .comment }, stack, rest)
@@ -2009,6 +2109,81 @@ theorem isOpaque_printf_compound_overwrite_3step_ctrl :
     isOpaque (asciiBytes "opt=([1]='-'); opt=('a[0]'); opt+=('v'); printf \"${opt[@]}\" '%s' 1") = false := by
   decide
 
+/-- unknownIfs 単体および空配列との結合は dashVBracket を発火しない (制御形状で過検出しない) -/
+theorem DashVSub.combineBoth_empty_unknownIfs :
+    (DashVSub.combineBoth DashVSub.empty DashVSub.unknownIfs).dashVBracket = false := by
+  decide
+
+/-- 任意の 1 バイト IFS の DashVSub は unknownIfs に包含される (単調性の根拠) -/
+theorem DashVSub.fromSingleByte_le_unknownIfs (b : UInt8) :
+    let s := DashVSub.fromSingleByte b
+    (s.dash = true → DashVSub.unknownIfs.dash = true) ∧
+    (s.v = true → DashVSub.unknownIfs.v = true) ∧
+    (s.bracket = true → DashVSub.unknownIfs.bracket = true) ∧
+    s.dashV = false ∧ s.vBracket = false ∧ s.dashBracket = false ∧ s.dashVBracket = false := by
+  unfold DashVSub.fromSingleByte DashVSub.feedByte DashVSub.empty DashVSub.unknownIfs
+  by_cases h1 : b == 45 <;> by_cases h2 : b == 118 <;> by_cases h3 : b == 91 <;> simp_all
+
+/-- S-printf-ifs-sep-v: IFS='v' と '-' / 'a[0]' の [*] 結合は fail-closed (true) -/
+theorem isOpaque_printf_ifs_sep_v :
+    isOpaque (asciiBytes "IFS='v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-ifs-sep-dash: IFS='-' と '' / 'va[0]' の [*] 結合は fail-closed (true) -/
+theorem isOpaque_printf_ifs_sep_dash :
+    isOpaque (asciiBytes "IFS='-'; opt=('' 'va[0]'); printf \"${opt[*]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-ifs-sep-bracket: IFS='[' と '-va' / '0]' の [*] 結合は fail-closed (true) -/
+theorem isOpaque_printf_ifs_sep_bracket :
+    isOpaque (asciiBytes "IFS='['; opt=('-va' '0]'); printf \"${opt[*]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-ifs-sep-multibyte: 先頭バイトが 'v' の複数バイト IFS は fail-closed (true) -/
+theorem isOpaque_printf_ifs_sep_multibyte :
+    isOpaque (asciiBytes "IFS='v:'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-ifs-sep-dyn: 展開代入による未知 IFS と '-' / 'a[0]' の [*] 結合は fail-closed (true) -/
+theorem isOpaque_printf_ifs_sep_dyn :
+    isOpaque (asciiBytes "sep='v'; IFS=\"$sep\"; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-ifs-sep-3elem: 3 要素結合で IFS='v' が間に挟まる形は fail-closed (true) -/
+theorem isOpaque_printf_ifs_sep_3elem :
+    isOpaque (asciiBytes "IFS='v'; opt=('-' '' 'a[0]'); printf \"${opt[*]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-ifs-sep-indexed: 添字代入で作った配列の [*] 結合は fail-closed (true) -/
+theorem isOpaque_printf_ifs_sep_indexed :
+    isOpaque (asciiBytes "IFS='v'; opt[1]='a[0]'; opt[0]='-'; printf \"${opt[*]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-ifs-sep-at-ctrl: quoted ${opt[@]} は IFS 結合しないため透明 (false) -/
+theorem isOpaque_printf_ifs_sep_at_ctrl :
+    isOpaque (asciiBytes "IFS='v'; opt=('-' 'a[0]'); printf \"${opt[@]}\" '%s' 1") = false := by
+  decide
+
+/-- S-printf-ifs-sep-default-ctrl: IFS 未設定の ${opt[*]} は空白結合のため透明 (false) -/
+theorem isOpaque_printf_ifs_sep_default_ctrl :
+    isOpaque (asciiBytes "opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1") = false := by
+  decide
+
+/-- S-printf-ifs-sep-ansic-default-ctrl: IFS=$' \t\n' の ${opt[*]} は安全先頭バイトのため透明 (false) -/
+theorem isOpaque_printf_ifs_sep_ansic_default_ctrl :
+    isOpaque (asciiBytes "IFS=$' \\t\\n'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1") = false := by
+  decide
+
+/-- S-printf-ifs-sep-safe-first-ctrl: 先頭バイトが ':' の IFS=':v' は安全先頭バイトのため透明 (false) -/
+theorem isOpaque_printf_ifs_sep_safe_first_ctrl :
+    isOpaque (asciiBytes "IFS=':v'; opt=('-' 'a[0]'); printf \"${opt[*]}\" '%s' 1") = false := by
+  decide
+
+/-- S-printf-ifs-sep-dyn-benign-ctrl: 展開代入 IFS でも配列に - や v や [ が無ければ透明 (false) -/
+theorem isOpaque_printf_ifs_sep_dyn_benign_ctrl :
+    isOpaque (asciiBytes "sep='v'; IFS=\"$sep\"; opt=('hello' 'world'); printf \"${opt[*]}\" '%s' 1") = false := by
+  decide
+
 private theorem stepSingle_len (cur : Frame) (stack : List Frame) (bs : Bytes)
     {cur' stack' rest'} (h : stepSingle cur stack bs = .inr (cur', stack', rest')) :
     rest'.length < bs.length := by
@@ -2469,6 +2644,20 @@ end BashGates
 #print axioms BashGates.isOpaque_printf_3step_paramsub_insert
 #print axioms BashGates.isOpaque_printf_scalar_overwrite_3step_ctrl
 #print axioms BashGates.isOpaque_printf_compound_overwrite_3step_ctrl
+#print axioms BashGates.DashVSub.combineBoth_empty_unknownIfs
+#print axioms BashGates.DashVSub.fromSingleByte_le_unknownIfs
+#print axioms BashGates.isOpaque_printf_ifs_sep_v
+#print axioms BashGates.isOpaque_printf_ifs_sep_dash
+#print axioms BashGates.isOpaque_printf_ifs_sep_bracket
+#print axioms BashGates.isOpaque_printf_ifs_sep_multibyte
+#print axioms BashGates.isOpaque_printf_ifs_sep_dyn
+#print axioms BashGates.isOpaque_printf_ifs_sep_3elem
+#print axioms BashGates.isOpaque_printf_ifs_sep_indexed
+#print axioms BashGates.isOpaque_printf_ifs_sep_at_ctrl
+#print axioms BashGates.isOpaque_printf_ifs_sep_default_ctrl
+#print axioms BashGates.isOpaque_printf_ifs_sep_ansic_default_ctrl
+#print axioms BashGates.isOpaque_printf_ifs_sep_safe_first_ctrl
+#print axioms BashGates.isOpaque_printf_ifs_sep_dyn_benign_ctrl
 #print axioms BashGates.isOpaque_unclosed_single
 #print axioms BashGates.isOpaque_comment_line
 #print axioms BashGates.hasWord_spec
