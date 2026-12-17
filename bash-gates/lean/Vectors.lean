@@ -917,7 +917,26 @@ def vectors : List String := Id.run do
     "case x in x) opt='-va[x]';& y) :;; esac; printf \"$opt\" '%s' 1",
     "case x in x) opt='-va[x]'; esac; printf \"$opt\" '%s' 1",
     "case x in x) opt='-';; y) opt='va[0]';; esac; printf \"$opt\" '%s' 1",
-    "case x in x) opt='hello';; esac; printf \"$opt\" '%s' 1"
+    "case x in x) opt='hello';; esac; printf \"$opt\" '%s' 1",
+    -- round 6 must A: 添字逆順・連想配列・境界値・controls
+    "opt[1]='a[0]'; opt[0]='-v'; printf \"${opt[@]}\" '%s' 1",
+    "opt[10]='a[0]'; opt[2]='-v'; printf \"${opt[@]}\" '%s' 1",
+    "declare \"opt[1]=a[0]\"; declare \"opt[0]=-v\"; printf \"${opt[@]}\" '%s' 1",
+    "opt=([1]='a[0]' [0]='-v'); printf \"${opt[@]}\" '%s' 1",
+    "declare -a opt=([1]='a[0]' [0]='-v'); printf \"${opt[@]}\" '%s' 1",
+    "opt=([1]='a[0]'); opt+=([0]='-v'); printf \"${opt[@]}\" '%s' 1",
+    "opt=([1]='a[0]'); opt[0]='-v'; printf \"${opt[@]}\" '%s' 1",
+    "opt[1]='a[0]'; opt='-v'; printf \"${opt[@]}\" '%s' 1",
+    "opt[1]='a[0]'; opt+='-v'; printf \"${opt[@]}\" '%s' 1",
+    "opt=([1]='a[0]'); opt='-v'; printf \"${opt[@]}\" '%s' 1",
+    "declare -A opt=([0]='a[0]' [1]='-v'); printf \"${opt[@]}\" '%s' 1",
+    "opt[0]='a[0]'; opt[0]='-v'; printf \"${opt[@]}\" '%s' 1",
+    "opt=([1]='hello' [0]='world'); printf \"${opt[@]}\" '%s' 1",
+    "opt[1]='hello'; opt[0]='world'; printf \"${opt[@]}\" '%s' 1",
+    "opt=([1]='-v'); opt=('a[0]'); printf \"${opt[@]}\" '%s' 1",
+    "opt='va[0]'; opt+='-'; printf \"$opt\" '%s' 1",
+    "opt=([1]='a[0]'); printf \"${opt[@]}\" '%s' 1",
+    "opt[0]='-v'; printf \"${opt[@]}\" '%s' 1"
   ]
   for c in bgCmds do
     out := out.push (oLine (bytesOf c))

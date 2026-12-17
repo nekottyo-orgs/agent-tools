@@ -660,7 +660,19 @@ for c in \
   'opt='\''-'\''; case x in x) opt+='\''va[0]'\'';; esac; printf "$opt" '\''%s'\'' 1' \
   'case x in x) opt='\''-va[x]'\'';;& esac; printf "$opt" '\''%s'\'' 1' \
   'case x in x) opt='\''-va[x]'\'';& y) :;; esac; printf "$opt" '\''%s'\'' 1' \
-  'case x in x) opt='\''-va[x]'\''; esac; printf "$opt" '\''%s'\'' 1'
+  'case x in x) opt='\''-va[x]'\''; esac; printf "$opt" '\''%s'\'' 1' \
+  'opt[1]='\''a[0]'\''; opt[0]='\''-v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[10]='\''a[0]'\''; opt[2]='\''-v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'declare "opt[1]=a[0]"; declare "opt[0]=-v"; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''a[0]'\'' [0]='\''-v'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'declare -a opt=([1]='\''a[0]'\'' [0]='\''-v'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''a[0]'\''); opt+=([0]='\''-v'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''a[0]'\''); opt[0]='\''-v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[1]='\''a[0]'\''; opt='\''-v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[1]='\''a[0]'\''; opt+='\''-v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''a[0]'\''); opt='\''-v'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'declare -A opt=([0]='\''a[0]'\'' [1]='\''-v'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[0]='\''a[0]'\''; opt[0]='\''-v'\''; printf "${opt[@]}" '\''%s'\'' 1'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -884,7 +896,16 @@ for c in \
   'readonly '\''FMT=%s'\''; printf "$FMT" hello' \
   'declare "x=hello"; printf "$x" '\''%s'\'' 1' \
   'case x in x) opt='\''-'\'';; y) opt='\''va[0]'\'';; esac; printf "$opt" '\''%s'\'' 1' \
-  'case x in x) opt='\''hello'\'';; esac; printf "$opt" '\''%s'\'' 1'
+  'case x in x) opt='\''hello'\'';; esac; printf "$opt" '\''%s'\'' 1' \
+  'opt=([1]='\''hello'\'' [0]='\''world'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[1]='\''hello'\''; opt[0]='\''world'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[10]='\''hello'\''; opt[2]='\''world'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[0]='\''hello'\''; opt[0]='\''world'\''; printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt=([1]='\''-v'\''); opt=('\''a[0]'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[1]='\''-v'\''; opt=('\''a[0]'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt='\''va[0]'\''; opt+='\''-'\''; printf "$opt" '\''%s'\'' 1' \
+  'opt=([1]='\''a[0]'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'opt[0]='\''-v'\''; printf "${opt[@]}" '\''%s'\'' 1'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"

@@ -503,7 +503,9 @@ structure Frame where
   paramExpectOpChar : Bool
   arrName : Bytes
   arrAppend : Bool
-  assignVars : List (Bytes × DashVSub)
+  arrSeenElem : Bool
+  arrIndexed : Bool
+  assignVars : List (Bytes × DashVSub × Bool)
   pendingHeredocs : List Heredoc
 deriving Repr, DecidableEq
 
@@ -524,7 +526,7 @@ private def Frame.fresh (d : Delim) : Frame :=
     wordHasGlob := false, wordHasBracket := false, wordHasBrace := false,
     wordDv := .empty, subDv := .empty,
     paramName := [], paramSeenSub := false, paramIsLen := false, paramExpectOpChar := false,
-    arrName := [], arrAppend := false, assignVars := [],
+    arrName := [], arrAppend := false, arrSeenElem := false, arrIndexed := false, assignVars := [],
     pendingHeredocs := [] }
 
 private def Frame.clearWord (f : Frame) : Frame :=
@@ -661,26 +663,30 @@ private def extractAssignVarName (lhsRaw : Bytes) : Bytes :=
   let br := noPlus.findIdx (· == 91)
   noPlus.take br
 
-private def upsertAssignVar (vars : List (Bytes × DashVSub)) (name : Bytes) (dv : DashVSub) (useMerge : Bool) :
-    List (Bytes × DashVSub) :=
+private def upsertAssignVar (vars : List (Bytes × DashVSub × Bool)) (name : Bytes)
+    (dv : DashVSub) (indexed : Bool) (useCombineBoth : Bool) :
+    List (Bytes × DashVSub × Bool) :=
   match vars with
-  | [] => [(name, dv)]
-  | (k, v) :: rest =>
-    if k == name then (k, if useMerge then v.merge dv else v.join dv) :: rest
-    else (k, v) :: upsertAssignVar rest name dv useMerge
+  | [] => [(name, dv, indexed)]
+  | (k, v, idx) :: rest =>
+    if k == name then
+      let combined := if useCombineBoth then DashVSub.combineBoth v dv else v.join dv
+      (k, combined, idx || indexed) :: rest
+    else (k, v, idx) :: upsertAssignVar rest name dv indexed useCombineBoth
 
-private def Frame.recordAssignVar (f : Frame) (name : Bytes) (dv : DashVSub) (useMerge : Bool) : Frame :=
+private def Frame.recordAssignVar (f : Frame) (name : Bytes) (dv : DashVSub)
+    (indexed : Bool) (useCombineBoth : Bool) : Frame :=
   if name.isEmpty || dv.isEmpty then f
-  else { f with assignVars := upsertAssignVar f.assignVars name dv useMerge }
+  else { f with assignVars := upsertAssignVar f.assignVars name dv indexed useCombineBoth }
 
 private def hasTrackedAssign (cur : Frame) (stack : List Frame) : Bool :=
   !cur.assignVars.isEmpty || stack.any (fun f => !f.assignVars.isEmpty)
 
-private def lookupAssignedVar (cur : Frame) (stack : List Frame) (name : Bytes) : DashVSub :=
-  (stack.reverse ++ [cur]).foldl (fun acc f =>
+private def lookupAssignedVar (cur : Frame) (stack : List Frame) (name : Bytes) : DashVSub × Bool :=
+  (stack.reverse ++ [cur]).foldl (fun (acc, idx) f =>
     match f.assignVars.find? (fun p => p.1 == name) with
-    | some (_, dv) => acc.join dv
-    | none => acc) DashVSub.empty
+    | some (_, dv, i) => (acc.join dv, idx || i)
+    | none => (acc, idx)) (DashVSub.empty, false)
 
 private def Frame.recordAssign (f : Frame) (stack : List Frame) : Frame :=
   if !f.isAssignRhs then f
@@ -689,13 +695,16 @@ private def Frame.recordAssign (f : Frame) (stack : List Frame) : Frame :=
     if eq ≥ f.word.length then f
     else
       let lhsRaw := f.word.take eq
-      let isPlusOrIndexed := lhsRaw.getLast? == some 43 || lhsRaw.contains 91
+      let isPlus := lhsRaw.getLast? == some 43
+      let hasSubscript := lhsRaw.contains 91
       let lhs := extractAssignVarName lhsRaw
-      if isPlusOrIndexed then
-        let prev := lookupAssignedVar f stack lhs
-        f.recordAssignVar lhs (prev.merge f.wordDv) false
+      let (prev, prevIndexed) := lookupAssignedVar f stack lhs
+      if hasSubscript || prevIndexed then
+        f.recordAssignVar lhs (DashVSub.combineBoth prev f.wordDv) true false
+      else if isPlus then
+        f.recordAssignVar lhs (prev.merge f.wordDv) false false
       else
-        f.recordAssignVar lhs f.wordDv false
+        f.recordAssignVar lhs f.wordDv false false
 
 private def popFrame (cur : Frame) (stack : List Frame) : Frame × List Frame :=
   match stack with
@@ -709,7 +718,7 @@ private def popFrame (cur : Frame) (stack : List Frame) : Frame × List Frame :=
     let varDv := match cur.delim with
       | .paramSub _ =>
         if cur.paramName.isEmpty then DashVSub.empty
-        else lookupAssignedVar parent outer cur.paramName
+        else (lookupAssignedVar parent outer cur.paramName).1
       | _ => DashVSub.empty
     let dv := match cur.delim with
       | .paramSub _ => DashVSub.combineBoth varDv cur.subDv
@@ -719,11 +728,16 @@ private def popFrame (cur : Frame) (stack : List Frame) : Frame × List Frame :=
       | _ => false
     let p0 :=
       if cur.delim == .caseBody || cur.delim == .casePattern then
-        cur.assignVars.foldl (fun acc p => acc.recordAssignVar p.1 p.2 false) parent
+        cur.assignVars.foldl (fun acc p => acc.recordAssignVar p.1 p.2.1 p.2.2 false) parent
       else if cur.delim == .arrayAssign then
+        let arrIdx := cur.arrIndexed || cur.arrAppend
         cur.assignVars.foldl (fun acc p =>
-          let dv := if cur.arrAppend then (lookupAssignedVar parent outer p.1).merge p.2 else p.2
-          acc.recordAssignVar p.1 dv false) parent
+          let (dv, prevIdx) :=
+            if cur.arrAppend then
+              let (prev, pidx) := lookupAssignedVar parent outer p.1
+              (DashVSub.combineBoth prev p.2.1, pidx)
+            else (p.2.1, false)
+          acc.recordAssignVar p.1 dv (p.2.2 || arrIdx || prevIdx) false) parent
       else parent
     let p1 := { p0 with
       inWord := p0.inWord || isExp
@@ -1031,7 +1045,10 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
           else
             let f3 :=
               if (f2.declArgs || f2.argMode == .assign) && f2.isAssignRhs then f2.recordAssign stack
-              else if f2.delim == .arrayAssign && !f2.arrName.isEmpty then f2.recordAssignVar f2.arrName f2.wordDv true
+              else if f2.delim == .arrayAssign && !f2.arrName.isEmpty then
+                let nextIdx := f2.arrIndexed || f2.arrSub == .done || f2.arrSeenElem
+                let f2' := { f2 with arrSeenElem := true, arrIndexed := nextIdx }
+                f2'.recordAssignVar f2.arrName f2.wordDv nextIdx true
               else f2
             (false, f3.clearWord, stack)
 
@@ -1222,7 +1239,7 @@ private def Frame.noteDollarVar (cur : Frame) (stack : List Frame) (after : Byte
     let name := readIdent after
     if name.isEmpty then cur
     else
-      let dv := lookupAssignedVar cur stack name
+      let (dv, _) := lookupAssignedVar cur stack name
       if dv.isEmpty then cur
       else
         { cur with
@@ -1851,6 +1868,61 @@ theorem isOpaque_printf_export_quoted_ctrl :
     isOpaque (asciiBytes "export \"FOO=bar\"; printf \"$FOO\" hello") = false := by
   decide
 
+/-- S-printf-array-indexed-rev: 添字逆順の配列要素代入は fail-closed (true) -/
+theorem isOpaque_printf_array_indexed_rev :
+    isOpaque (asciiBytes "opt[1]='a[0]'; opt[0]='-v'; printf \"${opt[@]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-array-indexed-2digit-rev: 2桁添字逆順の配列要素代入は fail-closed (true) -/
+theorem isOpaque_printf_array_indexed_2digit_rev :
+    isOpaque (asciiBytes "opt[10]='a[0]'; opt[2]='-v'; printf \"${opt[@]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-declare-indexed-rev: クォート付き declare 添字逆順は fail-closed (true) -/
+theorem isOpaque_printf_declare_indexed_rev :
+    isOpaque (asciiBytes "declare \"opt[1]=a[0]\"; declare \"opt[0]=-v\"; printf \"${opt[@]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-compound-indexed-rev: 複合配列代入内の添字逆順は fail-closed (true) -/
+theorem isOpaque_printf_compound_indexed_rev :
+    isOpaque (asciiBytes "opt=([1]='a[0]' [0]='-v'); printf \"${opt[@]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-declare-compound-indexed-rev: declare -a 複合配列代入内の添字逆順は fail-closed (true) -/
+theorem isOpaque_printf_declare_compound_indexed_rev :
+    isOpaque (asciiBytes "declare -a opt=([1]='a[0]' [0]='-v'); printf \"${opt[@]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-compound-plus-indexed-rev: 複合配列代入への += 添字逆順は fail-closed (true) -/
+theorem isOpaque_printf_compound_plus_indexed_rev :
+    isOpaque (asciiBytes "opt=([1]='a[0]'); opt+=([0]='-v'); printf \"${opt[@]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-compound-elem-rev: 複合配列代入後の添字逆順代入は fail-closed (true) -/
+theorem isOpaque_printf_compound_elem_rev :
+    isOpaque (asciiBytes "opt=([1]='a[0]'); opt[0]='-v'; printf \"${opt[@]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-indexed-scalar-rev: 添字代入後のスカラー代入による index 0 上書きは fail-closed (true) -/
+theorem isOpaque_printf_indexed_scalar_rev :
+    isOpaque (asciiBytes "opt[1]='a[0]'; opt='-v'; printf \"${opt[@]}\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-indexed-benign-rev-ctrl: `-v`/`[` を含まない逆順配列代入は透明 (false) -/
+theorem isOpaque_printf_indexed_benign_rev_ctrl :
+    isOpaque (asciiBytes "opt=([1]='hello' [0]='world'); printf \"${opt[@]}\" '%s' 1") = false := by
+  decide
+
+/-- S-printf-indexed-overwrite-ctrl: 全体再代入で値が置き換わる形状は透明 (false) -/
+theorem isOpaque_printf_indexed_overwrite_ctrl :
+    isOpaque (asciiBytes "opt=([1]='-v'); opt=('a[0]'); printf \"${opt[@]}\" '%s' 1") = false := by
+  decide
+
+/-- S-printf-scalar-plus-safe-ctrl: 添字なしスカラー `+=` の安全順は透明 (false) -/
+theorem isOpaque_printf_scalar_plus_safe_ctrl :
+    isOpaque (asciiBytes "opt='va[0]'; opt+='-'; printf \"$opt\" '%s' 1") = false := by
+  decide
+
 private theorem stepSingle_len (cur : Frame) (stack : List Frame) (bs : Bytes)
     {cur' stack' rest'} (h : stepSingle cur stack bs = .inr (cur', stack', rest')) :
     rest'.length < bs.length := by
@@ -2287,6 +2359,17 @@ end BashGates
 #print axioms BashGates.isOpaque_printf_case_plus
 #print axioms BashGates.isOpaque_printf_case_overwrite_ctrl
 #print axioms BashGates.isOpaque_printf_export_quoted_ctrl
+#print axioms BashGates.isOpaque_printf_array_indexed_rev
+#print axioms BashGates.isOpaque_printf_array_indexed_2digit_rev
+#print axioms BashGates.isOpaque_printf_declare_indexed_rev
+#print axioms BashGates.isOpaque_printf_compound_indexed_rev
+#print axioms BashGates.isOpaque_printf_declare_compound_indexed_rev
+#print axioms BashGates.isOpaque_printf_compound_plus_indexed_rev
+#print axioms BashGates.isOpaque_printf_compound_elem_rev
+#print axioms BashGates.isOpaque_printf_indexed_scalar_rev
+#print axioms BashGates.isOpaque_printf_indexed_benign_rev_ctrl
+#print axioms BashGates.isOpaque_printf_indexed_overwrite_ctrl
+#print axioms BashGates.isOpaque_printf_scalar_plus_safe_ctrl
 #print axioms BashGates.isOpaque_unclosed_single
 #print axioms BashGates.isOpaque_comment_line
 #print axioms BashGates.hasWord_spec

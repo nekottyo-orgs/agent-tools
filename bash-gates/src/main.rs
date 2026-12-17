@@ -1158,7 +1158,9 @@ struct Frame {
     param_expect_op_char: bool,
     arr_name: Vec<u8>,
     arr_append: bool,
-    assign_vars: Vec<(Vec<u8>, DashVSub)>,
+    arr_seen_elem: bool,
+    arr_indexed: bool,
+    assign_vars: Vec<(Vec<u8>, DashVSub, bool)>,
     pending_heredocs: Vec<Heredoc>,
 }
 
@@ -1206,6 +1208,8 @@ impl Frame {
             param_expect_op_char: false,
             arr_name: Vec::new(),
             arr_append: false,
+            arr_seen_elem: false,
+            arr_indexed: false,
             assign_vars: Vec::new(),
             pending_heredocs: Vec::new(),
         }
@@ -1345,18 +1349,27 @@ impl Frame {
         self.is_assign_rhs |= is_eq;
     }
 
-    fn record_assign_var(&mut self, name: &[u8], dv: DashVSub, use_merge: bool) {
+    fn record_assign_var(
+        &mut self,
+        name: &[u8],
+        dv: DashVSub,
+        indexed: bool,
+        use_combine_both: bool,
+    ) {
         if name.is_empty() || dv.is_empty() {
             return;
         }
-        if let Some((_, existing)) = self.assign_vars.iter_mut().find(|(k, _)| k.as_slice() == name) {
-            if use_merge {
-                existing.merge(dv);
+        if let Some((_, existing, existing_indexed)) =
+            self.assign_vars.iter_mut().find(|(k, _, _)| k.as_slice() == name)
+        {
+            if use_combine_both {
+                *existing = DashVSub::combine_both(*existing, dv);
             } else {
                 existing.join(dv);
             }
+            *existing_indexed |= indexed;
         } else {
-            self.assign_vars.push((name.to_vec(), dv));
+            self.assign_vars.push((name.to_vec(), dv, indexed));
         }
     }
 
@@ -1368,14 +1381,19 @@ impl Frame {
             return;
         };
         let lhs_raw = &self.word[..eq];
-        let is_plus_or_indexed = lhs_raw.ends_with(b"+") || lhs_raw.contains(&b'[');
+        let is_plus = lhs_raw.ends_with(b"+");
+        let has_subscript = lhs_raw.contains(&b'[');
         let lhs = extract_assign_var_name(lhs_raw).to_vec();
-        if is_plus_or_indexed {
-            let mut combined = lookup_assigned_var(self, stack, &lhs);
+        let (prev, prev_indexed) = lookup_assigned_var(self, stack, &lhs);
+        if has_subscript || prev_indexed {
+            let combined = DashVSub::combine_both(prev, self.word_dv);
+            self.record_assign_var(&lhs, combined, true, false);
+        } else if is_plus {
+            let mut combined = prev;
             combined.merge(self.word_dv);
-            self.record_assign_var(&lhs, combined, false);
+            self.record_assign_var(&lhs, combined, false, false);
         } else {
-            self.record_assign_var(&lhs, self.word_dv, false);
+            self.record_assign_var(&lhs, self.word_dv, false, false);
         }
     }
 
@@ -1912,7 +1930,11 @@ impl Frame {
             self.record_assign(stack);
         } else if self.delim == Delim::ArrayAssign && !self.arr_name.is_empty() {
             let name = self.arr_name.clone();
-            self.record_assign_var(&name, self.word_dv, true);
+            let next_idx =
+                self.arr_indexed || self.arr_sub == ArrSub::Done || self.arr_seen_elem;
+            self.arr_seen_elem = true;
+            self.arr_indexed = next_idx;
+            self.record_assign_var(&name, self.word_dv, next_idx, true);
         }
         self.clear_word();
         false
@@ -1943,14 +1965,16 @@ fn extract_assign_var_name(lhs_raw: &[u8]) -> &[u8] {
     }
 }
 
-fn lookup_assigned_var(cur: &Frame, stack: &[Frame], name: &[u8]) -> DashVSub {
+fn lookup_assigned_var(cur: &Frame, stack: &[Frame], name: &[u8]) -> (DashVSub, bool) {
     let mut acc = DashVSub::default();
+    let mut indexed = false;
     for f in stack.iter().chain(std::iter::once(cur)) {
-        if let Some((_, dv)) = f.assign_vars.iter().find(|(k, _)| k.as_slice() == name) {
+        if let Some((_, dv, idx)) = f.assign_vars.iter().find(|(k, _, _)| k.as_slice() == name) {
             acc.join(*dv);
+            indexed |= *idx;
         }
     }
-    acc
+    (acc, indexed)
 }
 
 fn note_dollar_var(cur: &mut Frame, stack: &[Frame], after: &[u8], in_sub_body: bool) {
@@ -1961,7 +1985,7 @@ fn note_dollar_var(cur: &mut Frame, stack: &[Frame], after: &[u8], in_sub_body: 
     if name.is_empty() {
         return;
     }
-    let dv = lookup_assigned_var(cur, stack, &name);
+    let (dv, _) = lookup_assigned_var(cur, stack, &name);
     if dv.is_empty() {
         return;
     }
@@ -1983,7 +2007,7 @@ fn pop_frame(cur: Frame, stack: &mut Vec<Frame>) -> Frame {
                 let var_dv = if matches!(cur.delim, Delim::ParamSub { .. })
                     && !cur.param_name.is_empty()
                 {
-                    lookup_assigned_var(&parent, stack, &cur.param_name)
+                    lookup_assigned_var(&parent, stack, &cur.param_name).0
                 } else {
                     DashVSub::default()
                 };
@@ -1999,20 +2023,20 @@ fn pop_frame(cur: Frame, stack: &mut Vec<Frame>) -> Frame {
             }
             match cur.delim {
                 Delim::CaseBody | Delim::CasePattern => {
-                    for (name, dv) in cur.assign_vars {
-                        parent.record_assign_var(&name, dv, false);
+                    for (name, dv, idx) in cur.assign_vars {
+                        parent.record_assign_var(&name, dv, idx, false);
                     }
                 }
                 Delim::ArrayAssign => {
-                    for (name, dv) in cur.assign_vars {
-                        let merged = if cur.arr_append {
-                            let mut prev = lookup_assigned_var(&parent, stack, &name);
-                            prev.merge(dv);
-                            prev
+                    let arr_idx = cur.arr_indexed || cur.arr_append;
+                    for (name, dv, idx) in cur.assign_vars {
+                        let (merged, prev_idx) = if cur.arr_append {
+                            let (prev, pidx) = lookup_assigned_var(&parent, stack, &name);
+                            (DashVSub::combine_both(prev, dv), pidx)
                         } else {
-                            dv
+                            (dv, false)
                         };
-                        parent.record_assign_var(&name, merged, false);
+                        parent.record_assign_var(&name, merged, idx || arr_idx || prev_idx, false);
                     }
                 }
                 _ => {}
@@ -5248,6 +5272,19 @@ mod tests {
             "case x in x) opt='-va[x]';;& esac; printf \"$opt\" '%s' 1",
             "case x in x) opt='-va[x]';& y) :;; esac; printf \"$opt\" '%s' 1",
             "case x in x) opt='-va[x]'; esac; printf \"$opt\" '%s' 1",
+            // Round 6 must A: 添字数値順と記述順の逆転・連想配列・スカラー上書き
+            "opt[1]='a[0]'; opt[0]='-v'; printf \"${opt[@]}\" '%s' 1",
+            "opt[10]='a[0]'; opt[2]='-v'; printf \"${opt[@]}\" '%s' 1",
+            "declare \"opt[1]=a[0]\"; declare \"opt[0]=-v\"; printf \"${opt[@]}\" '%s' 1",
+            "opt=([1]='a[0]' [0]='-v'); printf \"${opt[@]}\" '%s' 1",
+            "declare -a opt=([1]='a[0]' [0]='-v'); printf \"${opt[@]}\" '%s' 1",
+            "opt=([1]='a[0]'); opt+=([0]='-v'); printf \"${opt[@]}\" '%s' 1",
+            "opt=([1]='a[0]'); opt[0]='-v'; printf \"${opt[@]}\" '%s' 1",
+            "opt[1]='a[0]'; opt='-v'; printf \"${opt[@]}\" '%s' 1",
+            "opt[1]='a[0]'; opt+='-v'; printf \"${opt[@]}\" '%s' 1",
+            "opt=([1]='a[0]'); opt='-v'; printf \"${opt[@]}\" '%s' 1",
+            "declare -A opt=([0]='a[0]' [1]='-v'); printf \"${opt[@]}\" '%s' 1",
+            "opt[0]='a[0]'; opt[0]='-v'; printf \"${opt[@]}\" '%s' 1",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -5565,6 +5602,16 @@ mod tests {
         assert!(selected_names("declare \"x=hello\"; printf \"$x\" '%s' 1").is_empty());
         assert!(selected_names("case x in x) opt='-';; y) opt='va[0]';; esac; printf \"$opt\" '%s' 1").is_empty());
         assert!(selected_names("case x in x) opt='hello';; esac; printf \"$opt\" '%s' 1").is_empty());
+        // Round 6 controls & boundaries
+        assert!(selected_names("opt=([1]='hello' [0]='world'); printf \"${opt[@]}\" '%s' 1").is_empty());
+        assert!(selected_names("opt[1]='hello'; opt[0]='world'; printf \"${opt[@]}\" '%s' 1").is_empty());
+        assert!(selected_names("opt[10]='hello'; opt[2]='world'; printf \"${opt[@]}\" '%s' 1").is_empty());
+        assert!(selected_names("opt[0]='hello'; opt[0]='world'; printf \"${opt[@]}\" '%s' 1").is_empty());
+        assert!(selected_names("opt=([1]='-v'); opt=('a[0]'); printf \"${opt[@]}\" '%s' 1").is_empty());
+        assert!(selected_names("opt[1]='-v'; opt=('a[0]'); printf \"${opt[@]}\" '%s' 1").is_empty());
+        assert!(selected_names("opt='va[0]'; opt+='-'; printf \"$opt\" '%s' 1").is_empty());
+        assert!(selected_names("opt=([1]='a[0]'); printf \"${opt[@]}\" '%s' 1").is_empty());
+        assert!(selected_names("opt[0]='-v'; printf \"${opt[@]}\" '%s' 1").is_empty());
     }
 
     // 素直な実装 (先頭の `[` で割る)。is_valid_assign_lhs を末尾走査にしても結果が変わらないことの基準
