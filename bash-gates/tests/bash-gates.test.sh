@@ -856,7 +856,31 @@ for c in \
   'HOME='\''-v'\''; opt=~/a[0]; printf "$opt" '\''%s'\'' 1' \
   'HOME='\''-va[0]'\''; opt=(~); printf "${opt[0]}" '\''%s'\'' 1' \
   'HOME='\''-va[0]'\''; opt=([0]=~); printf "${opt[0]}" '\''%s'\'' 1' \
-  'HOME='\''-va[0]'\''; opt=${x:-~}; printf "$opt" '\''%s'\'' 1'
+  'HOME='\''-va[0]'\''; opt=${x:-~}; printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; for opt in {~,x}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; opt=({~,x}); printf "${opt[0]}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; for opt in ~{,}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; opt=(~{,}); printf "${opt[0]}" '\''%s'\'' 1' \
+  'OLDPWD='\''-va[0]'\''; for opt in {~-,x}; do printf "$opt" '\''%s'\'' 1; done' \
+  'PWD='\''-va[0]'\''; opt=({~+,x}); printf "${opt[0]}" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; for opt in {x,~}; do printf "$opt" '\''%s'\'' 1; done' \
+  'OLDPWD='\''-va[0]'\''; for opt in ~{-,+}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; printf {~,x} '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; printf ~{,} '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt=${x/a/~}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt=${x//a/~}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt="${x/a/~}"; printf "$opt" '\''%s'\'' 1' \
+  'x=a; OLDPWD='\''-va[0]'\''; opt=${x/a/~-}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; PWD='\''-va[0]'\''; opt=${x//a/~+}; printf "$opt" '\''%s'\'' 1' \
+  'printf -v HOME '\''%s'\'' '\''-va[0]'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'printf -v OLDPWD '\''%s'\'' '\''-va[0]'\''; set -- ~-; printf "$1" '\''%s'\'' 1' \
+  'printf -v PWD '\''%s'\'' '\''-va[0]'\''; set -- ~+; printf "$1" '\''%s'\'' 1' \
+  'printf -vHOME '\''%s'\'' '\''-va[0]'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'read -r HOME <<< '\''-va[0]'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'read -r -a HOME <<< '\''-va[0]'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'unset OLDPWD; : ${OLDPWD:=-va[0]}; set -- ~-; printf "$1" '\''%s'\'' 1' \
+  'unset HOME; : ${HOME:=$x}; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'unset HOME; : "${x:-${HOME:=-va[0]}}"; set -- ~; printf "$1" '\''%s'\'' 1'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\r'/\\r}"
@@ -1184,7 +1208,22 @@ for c in \
   'PWD='\''hello'\''; set -- ~+; printf "$1" '\''%s'\'' 1' \
   'HOME='\''-va[0]'\''; set -- ~user; printf "$1" '\''%s'\'' 1' \
   'HOME='\''-va[0]'\''; set -- '\''~'\''; printf "$1" '\''%s'\'' 1' \
-  'HOME='\''-va[0]'\''; opt="${x:-~}"; printf "$opt" '\''%s'\'' 1'
+  'HOME='\''-va[0]'\''; opt="${x:-~}"; printf "$opt" '\''%s'\'' 1' \
+  'HOME='\''-va[0]'\''; for opt in {~}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; for opt in ~{a,b}; do printf "$opt" '\''%s'\'' 1; done' \
+  'OLDPWD='\''-va[0]'\''; for opt in ~{,}; do printf "$opt" '\''%s'\'' 1; done' \
+  'HOME='\''-va[0]'\''; opt=~{,}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt=${x/a/'\''~'\''}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt=${x/a/"~"}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt=${x/a/\~}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt=${x/a/b~}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt=${x/a/safe}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; opt=${x/a/~}; printf "$opt" '\''%s'\'' 1' \
+  'x=a; HOME='\''-va[0]'\''; opt=${x/a/~user}; printf "$opt" '\''%s'\'' 1' \
+  'read -r x <<< '\''hello'\''; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'unset HOME; : ${HOME:=hello}; set -- ~; printf "$1" '\''%s'\'' 1' \
+  'printf -v HOME '\''%s'\'' '\''hello'\''; echo ~' \
+  'printf "$fmt" hello; set -- ~; printf "$1" '\''%s'\'' 1'
 do
   reset; run "$c" >/dev/null
   label="${c//$'\n'/\\n}"; label="${label//$'\t'/\\t}"

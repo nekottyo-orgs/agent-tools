@@ -324,6 +324,10 @@ inductive IoVarSub where
   | none | openBrace | ident | inSub (depth : Nat) | closedBracket | closedBrace | bad
 deriving Repr, DecidableEq
 
+inductive ParamSlash where
+  | none | first | pat | replStart | replBody
+deriving Repr, DecidableEq
+
 private def printfFlag (word : Bytes) (hadExpansion hasGlob hasBracket braceMayExpand : Bool) :
     Option (Bool × ArgMode) :=
   let mayExpand := hadExpansion || hasGlob || hasBracket || braceMayExpand
@@ -510,6 +514,7 @@ structure Frame where
   paramSeenOp : Bool
   paramArith : Bool
   paramPattern : Bool
+  paramSlash : ParamSlash
   skipRedirWord : Bool
   skipWrapperArg : Bool
   repl : Bytes
@@ -559,7 +564,7 @@ private def Frame.fresh (d : Delim) : Frame :=
     findInExpr := false, findSkipArgs := 0,
     declCmd := false, declArgs := false, declInt := false, declLower := false, argMode := .none, arrSub := .none,
     ioVarSub := .none,
-    paramSeenOp := false, paramArith := false, paramPattern := false,
+    paramSeenOp := false, paramArith := false, paramPattern := false, paramSlash := .none,
     skipRedirWord := false, skipWrapperArg := false,
     repl := [], replNext := false,
     expectFuncName := false, inWord := false, word := [],
@@ -703,6 +708,37 @@ private def natToBytes (n : Nat) : Bytes :=
 private def Frame.noteSubByte (f : Frame) (b : UInt8) : Frame :=
   { f with subDv := f.subDv.feedByte b, subSeenByte := true }
 
+private def Frame.advanceParamSlashNonSlash (f : Frame) : Frame :=
+  let next := match f.paramSlash with
+    | .first => .pat
+    | .replStart => .replBody
+    | s => s
+  { f with paramSlash := next }
+
+private def Frame.advanceParamSlashByte (f : Frame) (b : UInt8) : Frame :=
+  if b == 47 then
+    let next := match f.paramSlash with
+      | .first => .pat
+      | .pat => .replStart
+      | .replStart => .replBody
+      | s => s
+    { f with paramSlash := next }
+  else f.advanceParamSlashNonSlash
+
+private def isTildeEnvVar (name : Bytes) : Bool :=
+  name == asciiBytes "HOME" || name == asciiBytes "OLDPWD" || name == asciiBytes "PWD"
+
+private def readAttachedArrVarGo : Bytes → Option Bytes
+  | [] => none
+  | b :: rest =>
+    if b == 101 || b == 114 || b == 115 then readAttachedArrVarGo rest
+    else if b == 97 then some rest
+    else none
+
+private def readAttachedArrVar (flag : Bytes) : Option Bytes :=
+  if startsWithB flag (asciiBytes "-") then readAttachedArrVarGo (flag.drop 1)
+  else none
+
 private def Frame.addWordByte (f : Frame) (b : UInt8) (quoted : Bool) : Frame :=
   let allowQuotedAssign := f.declArgs || f.argMode == .assign
   let inAssignCtx := f.cmdPos || f.declArgs || f.argMode == .assign
@@ -750,6 +786,14 @@ private def Frame.recordAssignVar (f : Frame) (name : Bytes) (dv : DashVSub)
     (indexed : Bool) (useCombineBoth : Bool) : Frame :=
   if name.isEmpty || dv.isEmpty then f
   else { f with assignVars := upsertAssignVar f.assignVars name dv indexed useCombineBoth }
+
+private def Frame.recordTildeEnvIfMatch (f : Frame) (name : Bytes) : Frame :=
+  if isTildeEnvVar name then f.recordAssignVar name DashVSub.all false false else f
+
+private def Frame.recordAllTildeEnvs (f : Frame) : Frame :=
+  ((f.recordAssignVar (asciiBytes "HOME") DashVSub.all false false).recordAssignVar
+    (asciiBytes "OLDPWD") DashVSub.all false false).recordAssignVar
+    (asciiBytes "PWD") DashVSub.all false false
 
 private def hasTrackedAssign (cur : Frame) (stack : List Frame) : Bool :=
   !cur.assignVars.isEmpty || stack.any (fun f => !f.assignVars.isEmpty)
@@ -887,18 +931,24 @@ private def popFrame (cur : Frame) (stack : List Frame) : Frame × List Frame :=
     let p0 :=
       match cur.delim with
       | .paramSub _ =>
-        let p : Frame := { parent with
-          ifsSep := parent.ifsSep.join cur.ifsSep
-          ifsMayEmpty := parent.ifsMayEmpty || cur.ifsMayEmpty }
-        if cur.paramAssignOp && cur.paramName == asciiBytes "IFS" then
-          if cur.subHasDynExp then
-            { p with ifsSep := p.ifsSep.join DashVSub.unknownIfs, ifsMayEmpty := true }
-          else
-            let sep : DashVSub := { dash := cur.subDv.dash, v := cur.subDv.v, bracket := cur.subDv.bracket }
-            { p with
-              ifsSep := p.ifsSep.join sep
-              ifsMayEmpty := p.ifsMayEmpty || !cur.subSeenByte }
-        else p
+        let p0a : Frame := cur.assignVars.foldl (fun (acc : Frame) (e : Bytes × DashVSub × Bool) => acc.recordAssignVar e.1 e.2.1 e.2.2 false) parent
+        let p : Frame := { p0a with
+          ifsSep := p0a.ifsSep.join cur.ifsSep
+          ifsMayEmpty := p0a.ifsMayEmpty || cur.ifsMayEmpty }
+        let p1 : Frame :=
+          if cur.paramAssignOp && cur.paramName == asciiBytes "IFS" then
+            if cur.subHasDynExp then
+              { p with ifsSep := p.ifsSep.join DashVSub.unknownIfs, ifsMayEmpty := true }
+            else
+              let sep : DashVSub := { dash := cur.subDv.dash, v := cur.subDv.v, bracket := cur.subDv.bracket }
+              { p with
+                ifsSep := p.ifsSep.join sep
+                ifsMayEmpty := p.ifsMayEmpty || !cur.subSeenByte }
+          else p
+        if cur.paramAssignOp && isTildeEnvVar cur.paramName then
+          let assignDv := if cur.subHasDynExp then DashVSub.all else cur.subDv
+          p1.recordAssignVar cur.paramName assignDv cur.paramSeenSub false
+        else p1
       | .caseBody | .casePattern =>
         let p : Frame := cur.assignVars.foldl (fun (acc : Frame) (p : Bytes × DashVSub × Bool) => acc.recordAssignVar p.1 p.2.1 p.2.2 false) parent
         { p with ifsSep := p.ifsSep.join cur.ifsSep, ifsMayEmpty := p.ifsMayEmpty || cur.ifsMayEmpty, posMayDyn := p.posMayDyn || cur.posMayDyn }
@@ -915,9 +965,10 @@ private def popFrame (cur : Frame) (stack : List Frame) : Frame × List Frame :=
           ifsSep := p.ifsSep.join cur.ifsSep
           ifsMayEmpty := p.ifsMayEmpty || cur.ifsMayEmpty || cur.arrName == asciiBytes "IFS" }
       | .cond =>
-        { parent with
-          ifsSep := parent.ifsSep.join cur.ifsSep
-          ifsMayEmpty := parent.ifsMayEmpty || cur.ifsMayEmpty }
+        let p0a : Frame := cur.assignVars.foldl (fun (acc : Frame) (e : Bytes × DashVSub × Bool) => acc.recordAssignVar e.1 e.2.1 e.2.2 false) parent
+        { p0a with
+          ifsSep := p0a.ifsSep.join cur.ifsSep
+          ifsMayEmpty := p0a.ifsMayEmpty || cur.ifsMayEmpty }
       | _ => parent
     let p1 := { p0 with
       inWord := p0.inWord || isExp
@@ -1139,16 +1190,20 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
               | some (false, next) =>
                 let f1' := if f1.word == asciiBytes "-vIFS" then
                   { f1 with ifsSep := f1.ifsSep.join DashVSub.unknownIfs, ifsMayEmpty := true } else f1
-                (false, { f1' with argMode := next })
+                let f1'' := if startsWithB f1'.word (asciiBytes "-v") then
+                  f1'.recordTildeEnvIfMatch (f1'.word.drop 2) else f1'
+                (false, { f1'' with argMode := next })
               | none =>
                 if f1.wordHadExpansion || f1.wordHasGlob || f1.wordHasBracket || f1.braceMayExpand then
-                  if f1.wordHasGlob || f1.wordDv.dashVBracket ||
+                  let dv := if f1.braceMayExpand then f1.wordDvBrace else f1.wordDv
+                  if f1.wordHasGlob || dv.dashVBracket ||
                       (f1.wordHasBracket && (f1.word.filter (· == 91)).length ≥ 2) ||
                       ((f1.wordHadExpansion || f1.braceMayExpand) && f1.word.contains 91) then
                     (true, f1)
                   else
-                    (false, { f1 with
-                      ifsSep := f1.ifsSep.join DashVSub.unknownIfs,
+                    let f1' := if dv.dashV then f1.recordAllTildeEnvs else f1
+                    (false, { f1' with
+                      ifsSep := f1'.ifsSep.join DashVSub.unknownIfs,
                       ifsMayEmpty := true,
                       argMode := .printfMaybe })
                 else (false, { f1 with argMode := .none })
@@ -1157,20 +1212,24 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
               else
                 let f1' := if f1.word == asciiBytes "IFS" then
                   { f1 with ifsSep := f1.ifsSep.join DashVSub.unknownIfs, ifsMayEmpty := true } else f1
-                (false, { f1' with argMode := .printfOpt })
+                let f1'' := f1'.recordTildeEnvIfMatch f1'.word
+                (false, { f1'' with argMode := .printfOpt })
             | .printfMaybe =>
               match printfFlag f1.word f1.wordHadExpansion f1.wordHasGlob f1.wordHasBracket f1.braceMayExpand with
               | some (true, _) => (true, f1)
               | some (false, next) =>
                 let f1' := if f1.word == asciiBytes "-vIFS" then
                   { f1 with ifsSep := f1.ifsSep.join DashVSub.unknownIfs, ifsMayEmpty := true } else f1
-                (false, { f1' with argMode := next })
+                let f1'' := if startsWithB f1'.word (asciiBytes "-v") then
+                  f1'.recordTildeEnvIfMatch (f1'.word.drop 2) else f1'
+                (false, { f1'' with argMode := next })
               | none =>
                 if f1.varArgIsOpaque then (true, f1)
                 else
                   let f1' := if f1.word == asciiBytes "IFS" then
                     { f1 with ifsSep := f1.ifsSep.join DashVSub.unknownIfs, ifsMayEmpty := true } else f1
-                  (false, { f1' with argMode := .printfOpt })
+                  let f1'' := f1'.recordTildeEnvIfMatch f1'.word
+                  (false, { f1'' with argMode := .printfOpt })
             | .readOpt =>
               if f1.word == asciiBytes "--" then (false, { f1 with argMode := .readVars })
               else if startsWithB f1.word (asciiBytes "-") && f1.word.length > 1 then
@@ -1178,25 +1237,32 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
                 else match checkReadFlag f1.word with
                   | none => (true, f1)
                   | some true => (false, { f1 with argMode := .readSkipArg })
-                  | some false => (false, f1)
+                  | some false =>
+                    let f1' := match readAttachedArrVar f1.word with
+                      | some name => f1.recordTildeEnvIfMatch name
+                      | none => f1
+                    (false, f1')
               else
                 if f1.varArgIsOpaque then (true, f1)
                 else
                   let f1' := if f1.word == asciiBytes "IFS" then
                     { f1 with ifsSep := f1.ifsSep.join DashVSub.unknownIfs, ifsMayEmpty := true } else f1
-                  (false, { f1' with argMode := .readVars })
+                  let f1'' := f1'.recordTildeEnvIfMatch f1'.word
+                  (false, { f1'' with argMode := .readVars })
             | .readSkipArg =>
               if (!f1.wordHadQuotes && f1.wordHadExpansion) || f1.wordHasGlob || f1.wordHasBracket || f1.braceMayExpand then
                 (true, f1)
               else
                 let f1' := if f1.word == asciiBytes "IFS" then { f1 with ifsMayEmpty := true } else f1
-                (false, { f1' with argMode := .readOpt })
+                let f1'' := f1'.recordTildeEnvIfMatch f1'.word
+                (false, { f1'' with argMode := .readOpt })
             | .readVars =>
               if f1.varArgIsOpaque then (true, f1)
               else
                 let f1' := if f1.word == asciiBytes "IFS" then
                   { f1 with ifsSep := f1.ifsSep.join DashVSub.unknownIfs, ifsMayEmpty := true } else f1
-                (false, f1')
+                let f1'' := f1'.recordTildeEnvIfMatch f1'.word
+                (false, f1'')
             | .unsetOpt =>
               if f1.word == asciiBytes "--" then (false, { f1 with argMode := .unsetVars })
               else if startsWithB f1.word (asciiBytes "-") && f1.word.length > 1 then
@@ -1455,18 +1521,62 @@ private def isSafeBangParam : Bytes → Bool
   | 35 :: 58 :: _ | 35 :: 125 :: _ | 63 :: 58 :: _ | 63 :: 125 :: _ => true
   | bs => (safeBangArraySub bs).isSome
 
-private def isTildeEnd (bs : Bytes) (inAssignRhs inParamSub : Bool) : Bool :=
+private def isTildeEnd (bs : Bytes) (inAssignRhs inParamSub inBrace : Bool) : Bool :=
   match (skipCont bs).head? with
   | none => true
   | some 47 => true
   | some b =>
-    isSpaceB b || isSepB b || (inAssignRhs && b == 58) || (inParamSub && b == 125)
+    isSpaceB b || isSepB b || (inAssignRhs && b == 58) ||
+    ((inParamSub || inBrace) && b == 125) || (inBrace && (b == 123 || b == 44))
 
-private def tildeVarName (bs : Bytes) (inAssignRhs inParamSub : Bool) : Option Bytes :=
+private def tildeVarName (bs : Bytes) (inAssignRhs inParamSub inBrace : Bool) : Option Bytes :=
   match skipCont bs with
-  | 45 :: rest => if isTildeEnd rest inAssignRhs inParamSub then some (asciiBytes "OLDPWD") else none
-  | 43 :: rest => if isTildeEnd rest inAssignRhs inParamSub then some (asciiBytes "PWD") else none
-  | after => if isTildeEnd after inAssignRhs inParamSub then some (asciiBytes "HOME") else none
+  | 45 :: rest => if isTildeEnd rest inAssignRhs inParamSub inBrace then some (asciiBytes "OLDPWD") else none
+  | 43 :: rest => if isTildeEnd rest inAssignRhs inParamSub inBrace then some (asciiBytes "PWD") else none
+  | after => if isTildeEnd after inAssignRhs inParamSub inBrace then some (asciiBytes "HOME") else none
+
+private def hasBracePrefixChar (target : UInt8) (depth : Nat) : Bytes → Bool
+  | [] => false
+  | 92 :: 13 :: 10 :: rest => hasBracePrefixChar target depth rest
+  | 92 :: 10 :: rest => hasBracePrefixChar target depth rest
+  | b :: rest =>
+    if isSpaceB b || isSepB b then false
+    else if b == 123 then hasBracePrefixChar target (depth + 1) rest
+    else if b == 125 then
+      if depth ≤ 1 then false else hasBracePrefixChar target (depth - 1) rest
+    else if b == target then true
+    else hasBracePrefixChar target depth rest
+
+private def hasBraceHomeGo (prev : UInt8) (depth : Nat) : Bytes → Bool
+  | [] => false
+  | 92 :: 13 :: 10 :: rest => hasBraceHomeGo prev depth rest
+  | 92 :: 10 :: rest => hasBraceHomeGo prev depth rest
+  | b :: rest =>
+    if isSpaceB b || isSepB b then false
+    else if b == 125 && depth ≤ 1 then false
+    else if (prev == 123 && (b == 44 || b == 47)) ||
+            (prev == 44 && (b == 125 || b == 44 || b == 47)) then true
+    else
+      let nextDepth := if b == 123 then depth + 1 else if b == 125 then depth - 1 else depth
+      hasBraceHomeGo b nextDepth rest
+
+private def mergeBraceTildeDv (cur : Frame) (stack : List Frame) (afterTilde : Bytes) : Frame :=
+  let after := skipCont afterTilde
+  if after.head? == some 123 then
+    let mergeIf (cond : Bool) (name : String) (f : Frame) : Frame :=
+      if cond then
+        let dv := (lookupAssignedVar f stack (asciiBytes name)).1
+        if dv.isEmpty then f else { f with wordDvBrace := f.wordDvBrace.merge dv }
+      else f
+    let f1 := mergeIf (hasBraceHomeGo 0 0 after) "HOME" cur
+    let f2 := mergeIf (hasBracePrefixChar 45 0 after) "OLDPWD" f1
+    mergeIf (hasBracePrefixChar 43 0 after) "PWD" f2
+  else
+    match tildeVarName afterTilde false false true with
+    | some vname =>
+      let dv := (lookupAssignedVar cur stack vname).1
+      if dv.isEmpty then cur else { cur with wordDvBrace := cur.wordDvBrace.merge dv }
+    | none => cur
 
 private abbrev StepRes := Sum Bool (Frame × List Frame × Bytes)
 
@@ -1669,45 +1779,53 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
   | 92 :: 10 :: rest => .inr (cur, stack, rest)
   | 92 :: b :: rest =>
     if cur.paramSeenOp then
-      .inr (({ cur with paramExpectOpChar := false }).noteSubByte b, stack, rest)
+      .inr ((({ cur with paramExpectOpChar := false }).noteSubByte b).advanceParamSlashNonSlash, stack, rest)
     else .inr (cur, stack, rest)
   | 92 :: [] => .inl true
-  | 34 :: rest => .inr ({ cur with quote := .double }, stack, rest)
+  | 34 :: rest =>
+    let c0 := if cur.paramSeenOp then cur.advanceParamSlashNonSlash else cur
+    .inr ({ c0 with quote := .double }, stack, rest)
   | 39 :: rest =>
-    if !inDouble || cur.paramPattern then .inr ({ cur with quote := .single }, stack, rest)
+    if !inDouble || cur.paramPattern then
+      let c0 := if cur.paramSeenOp then cur.advanceParamSlashNonSlash else cur
+      .inr ({ c0 with quote := .single }, stack, rest)
     else .inl true
   | 36 :: rest =>
+    let curAdv := if cur.paramSeenOp then cur.advanceParamSlashNonSlash else cur
     withSkipCont rest fun after =>
       match after with
       | 39 :: rest2 =>
-        if !inDouble || cur.paramPattern then .inr ({ cur with quote := .ansiC }, stack, rest2)
+        if !inDouble || cur.paramPattern then .inr ({ curAdv with quote := .ansiC }, stack, rest2)
         else .inl true
-      | 34 :: rest2 => .inr ({ cur with quote := .double, subHasDynExp := cur.subHasDynExp || cur.paramSeenOp }, stack, rest2)
+      | 34 :: rest2 => .inr ({ curAdv with quote := .double, subHasDynExp := curAdv.subHasDynExp || curAdv.paramSeenOp }, stack, rest2)
       | 40 :: rest2 =>
         withSkipCont rest2 fun after2 =>
           match after2 with
-          | 40 :: rest3 => .inr (Frame.fresh .arith, cur :: stack, rest3)
-          | _ => .inr (Frame.fresh .cmdSub, cur :: stack, rest2)
-      | 123 :: rest2 => .inr (Frame.fresh (.paramSub inDouble), cur :: stack, rest2)
+          | 40 :: rest3 => .inr (Frame.fresh .arith, curAdv :: stack, rest3)
+          | _ => .inr (Frame.fresh .cmdSub, curAdv :: stack, rest2)
+      | 123 :: rest2 => .inr (Frame.fresh (.paramSub inDouble), curAdv :: stack, rest2)
       | 91 :: _ => .inl true
       | after' =>
-        let c1 := cur.noteDollarVar stack after' cur.paramSeenOp
-        let dyn := optMatches isDollarVarChar after'.head? && cur.paramSeenOp
-        let atSub := cur.paramSeenOp && after'.head? == some 64
-        .inr ({ c1 with subHasDynExp := cur.subHasDynExp || dyn, paramAtSub := cur.paramAtSub || atSub }, stack, rest)
+        let c1 := curAdv.noteDollarVar stack after' curAdv.paramSeenOp
+        let dyn := optMatches isDollarVarChar after'.head? && curAdv.paramSeenOp
+        let atSub := curAdv.paramSeenOp && after'.head? == some 64
+        .inr ({ c1 with subHasDynExp := curAdv.subHasDynExp || dyn, paramAtSub := curAdv.paramAtSub || atSub }, stack, rest)
   | 33 :: rest =>
     if !cur.inWord && !cur.paramSeenOp && !isSafeBangParam (skipCont rest) then .inl true
     else if !cur.inWord && !cur.paramSeenOp then
       let bangAt := safeBangArraySub (skipCont rest) == some 64
       .inr ({ cur with paramIsLen := true, paramAtSub := cur.paramAtSub || bangAt }, stack, rest)
-    else .inr (cur, stack, rest)
+    else
+      let c0 := if cur.paramSeenOp then cur.advanceParamSlashNonSlash else cur
+      .inr (c0, stack, rest)
   | 96 :: _ => .inl true
   | 64 :: rest =>
     if optMatches (· == 80) (skipCont rest).head? then .inl true
     else
       let isBareAt := !cur.inWord && !cur.paramSeenOp && !cur.paramIsLen
       let pname := if isBareAt then cur.paramName ++ [42] else cur.paramName
-      .inr ({ cur with paramName := pname, inWord := true, paramSeenSub := true, paramAtSub := cur.paramAtSub || isBareAt }, stack, rest)
+      let c0 := if cur.paramSeenOp then cur.advanceParamSlashNonSlash else cur
+      .inr ({ c0 with paramName := pname, inWord := true, paramSeenSub := true, paramAtSub := cur.paramAtSub || isBareAt }, stack, rest)
   | 125 :: rest =>
     let (next, outer) := popFrame cur stack
     .inr (next, outer, rest)
@@ -1720,7 +1838,7 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
           let isStar := after.head? == some 42 && !cur.paramIsLen
           let isAt := after.head? == some 64 && !cur.paramIsLen
           .inr ({ cur with paramSeenSub := true, paramStarSub := cur.paramStarSub || isStar, paramAtSub := cur.paramAtSub || isAt }, stack, after.drop consumed)
-    else .inr (({ cur with paramExpectOpChar := false }).noteSubByte 91, stack, rest)
+    else .inr ((({ cur with paramExpectOpChar := false }).noteSubByte 91).advanceParamSlashNonSlash, stack, rest)
   | 58 :: rest =>
     if !cur.paramSeenOp then
       let nextCh := (skipCont rest).head?
@@ -1729,7 +1847,7 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
         | _ => false
       .inr ({ cur with paramSeenOp := true, paramArith := !hasOpChar, paramExpectOpChar := hasOpChar,
                        paramAssignOp := nextCh == some 61 }, stack, rest)
-    else .inr (({ cur with paramExpectOpChar := false }).noteSubByte 58, stack, rest)
+    else .inr ((({ cur with paramExpectOpChar := false }).noteSubByte 58).advanceParamSlashNonSlash, stack, rest)
   | b :: rest =>
     let isPatOp := b == 47 || b == 37 || b == 94 || b == 44 || b == 35
     let isOp := isPatOp || b == 45 || b == 43 || b == 61 || b == 63
@@ -1740,10 +1858,12 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
     let assignOp := cur.paramAssignOp || (enterOp && b == 61)
     let starSub := cur.paramStarSub || (!cur.paramSeenOp && !enterOp && !cur.inWord && !cur.paramIsLen && b == 42)
     let inW := cur.inWord || isIdentCharB b || isSpecialParam
-    let tildeDyn := cur.paramSeenOp && !cur.paramExpectOpChar && !inDouble && !cur.subSeenByte && b == 126
+    let isReplTilde := cur.paramSlash == .replStart
+    let isStartTilde := !inDouble && !cur.subSeenByte
+    let tildeDyn := cur.paramSeenOp && !cur.paramExpectOpChar && (isStartTilde || isReplTilde) && b == 126
     let c0 :=
       if tildeDyn then
-        match tildeVarName rest false true with
+        match tildeVarName rest false true false with
         | some vname =>
           let dv := (lookupAssignedVar cur stack vname).1
           if dv.isEmpty then cur else { cur with subDv := cur.subDv.merge dv }
@@ -1752,15 +1872,16 @@ private def stepParamSub (inDouble : Bool) (cur : Frame) (stack : List Frame) : 
     let c1 :=
       if c0.paramSeenOp then
         if c0.paramExpectOpChar then { c0 with paramExpectOpChar := false }
-        else c0.noteSubByte b
+        else (c0.noteSubByte b).advanceParamSlashByte b
       else if !c0.inWord && b == 35 then
         { c0 with paramIsLen := true }
       else if !enterOp && !c0.paramSeenSub && !c0.paramIsLen &&
           (isIdentCharB b || (!c0.inWord && b == 42)) then
         { c0 with paramName := c0.paramName ++ [b] }
       else c0
+    let nextSlash := if enterOp && b == 47 then ParamSlash.first else c1.paramSlash
     .inr ({ c1 with paramSeenOp := seenOp, paramPattern := patOp, paramAssignOp := assignOp,
-                     paramStarSub := starSub, inWord := inW,
+                     paramStarSub := starSub, inWord := inW, paramSlash := nextSlash,
                      subHasDynExp := c1.subHasDynExp || tildeDyn }, stack, rest)
 
 private def stepOpenParen (cur : Frame) (stack : List Frame) (rest : Bytes) : StepRes :=
@@ -1836,14 +1957,17 @@ private def stepNone (cur : Frame) (stack : List Frame) : Bytes → StepRes
   | 126 :: rest =>
     let inRhs := cur.isAssignRhs || (cur.delim == .arrayAssign && cur.arrSub == .done)
     let isRhsTilde := inRhs && (cur.word.getLast? == some 61 || cur.word.getLast? == some 58)
+    let braceTildeCtx := !cur.isAssignRhs && !cur.inArrSubBracket && !cur.skipRedirWord &&
+      (!cur.inWord || (cur.wordHasBrace && (cur.word.getLast? == some 123 || cur.word.getLast? == some 44 || cur.word.getLast? == some 125)))
     if !cur.inWord && cur.expandsHead then .inl true
     else
-      let cur0 :=
+      let cur0a :=
         if !cur.inWord || isRhsTilde then
-          match tildeVarName rest inRhs false with
+          match tildeVarName rest inRhs false false with
           | some vname => cur.mergeTrackedDv (lookupAssignedVar cur stack vname).1 (cur.delim == .cmdSub)
           | none => cur
         else cur
+      let cur0 := if braceTildeCtx then mergeBraceTildeDv cur0a stack rest else cur0a
       let cur1 := cur0.addWordByte 126 false
       if !cur.inWord then
         .inr ({ cur1 with wordHadExpansion := true, wordHadDynExp := true }, stack, rest)
@@ -2709,6 +2833,76 @@ theorem isOpaque_bang_star_at_ctrl :
     isOpaque (asciiBytes "arr=(a b); set -- \"${!arr[*]}\" 'user@example.com'") = false := by
   decide
 
+/-- S-for-brace-tilde-home: `for` リスト内のブレース展開 `{~,x}` で HOME のチルダ展開を捕捉 (true) -/
+theorem isOpaque_for_brace_tilde_home :
+    isOpaque (asciiBytes "HOME='-va[0]'; for opt in {~,x}; do printf \"$opt\" '%s' 1; done") = true := by
+  decide
+
+/-- S-array-brace-tilde-home: 配列要素内のブレース展開 `{~,x}` で HOME のチルダ展開を捕捉 (true) -/
+theorem isOpaque_array_brace_tilde_home :
+    isOpaque (asciiBytes "HOME='-va[0]'; opt=({~,x}); printf \"${opt[0]}\" '%s' 1") = true := by
+  decide
+
+/-- S-for-tilde-brace-home: `for` リスト内の `~{,}` で HOME のチルダ展開を捕捉 (true) -/
+theorem isOpaque_for_tilde_brace_home :
+    isOpaque (asciiBytes "HOME='-va[0]'; for opt in ~{,}; do printf \"$opt\" '%s' 1; done") = true := by
+  decide
+
+/-- S-array-tilde-brace-home: 配列要素内の `~{,}` で HOME のチルダ展開を捕捉 (true) -/
+theorem isOpaque_array_tilde_brace_home :
+    isOpaque (asciiBytes "HOME='-va[0]'; opt=(~{,}); printf \"${opt[0]}\" '%s' 1") = true := by
+  decide
+
+/-- S-for-brace-tilde-oldpwd: `for` リスト内の `{~-,x}` で OLDPWD のチルダ展開を捕捉 (true) -/
+theorem isOpaque_for_brace_tilde_oldpwd :
+    isOpaque (asciiBytes "OLDPWD='-va[0]'; for opt in {~-,x}; do printf \"$opt\" '%s' 1; done") = true := by
+  decide
+
+/-- S-array-brace-tilde-pwd: 配列要素内の `{~+,x}` で PWD のチルダ展開を捕捉 (true) -/
+theorem isOpaque_array_brace_tilde_pwd :
+    isOpaque (asciiBytes "PWD='-va[0]'; opt=({~+,x}); printf \"${opt[0]}\" '%s' 1") = true := by
+  decide
+
+/-- S-param-slash-tilde: `${var/pat/~}` の置換文字列先頭のチルダ展開を捕捉 (true) -/
+theorem isOpaque_param_slash_tilde :
+    isOpaque (asciiBytes "x=a; HOME='-va[0]'; opt=${x/a/~}; printf \"$opt\" '%s' 1") = true := by
+  decide
+
+/-- S-param-dslash-tilde: `${var//pat/~}` の置換文字列先頭のチルダ展開を捕捉 (true) -/
+theorem isOpaque_param_dslash_tilde :
+    isOpaque (asciiBytes "x=a; HOME='-va[0]'; opt=${x//a/~}; printf \"$opt\" '%s' 1") = true := by
+  decide
+
+/-- S-param-slash-tilde-quoted-ctrl: `${var/pat/'~'}` のクォート済みチルダは過検出しない (false) -/
+theorem isOpaque_param_slash_tilde_quoted_ctrl :
+    isOpaque (asciiBytes "x=a; HOME='-va[0]'; opt=${x/a/'~'}; printf \"$opt\" '%s' 1") = false := by
+  decide
+
+/-- S-printf-v-home-tilde: `printf -v HOME` による変更を後続の `~` に反映 (true) -/
+theorem isOpaque_printf_v_home_tilde :
+    isOpaque (asciiBytes "printf -v HOME '%s' '-va[0]'; set -- ~; printf \"$1\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-v-oldpwd-tilde: `printf -v OLDPWD` による変更を後続の `~-` に反映 (true) -/
+theorem isOpaque_printf_v_oldpwd_tilde :
+    isOpaque (asciiBytes "printf -v OLDPWD '%s' '-va[0]'; set -- ~-; printf \"$1\" '%s' 1") = true := by
+  decide
+
+/-- S-printf-v-pwd-tilde: `printf -v PWD` による変更を後続の `~+` に反映 (true) -/
+theorem isOpaque_printf_v_pwd_tilde :
+    isOpaque (asciiBytes "printf -v PWD '%s' '-va[0]'; set -- ~+; printf \"$1\" '%s' 1") = true := by
+  decide
+
+/-- S-read-home-tilde: `read -r HOME` による変更を後続の `~` に反映 (true) -/
+theorem isOpaque_read_home_tilde :
+    isOpaque (asciiBytes "read -r HOME <<< '-va[0]'; set -- ~; printf \"$1\" '%s' 1") = true := by
+  decide
+
+/-- S-param-assign-oldpwd-tilde: `${OLDPWD:=-va[0]}` による変更を後続の `~-` に反映 (true) -/
+theorem isOpaque_param_assign_oldpwd_tilde :
+    isOpaque (asciiBytes "unset OLDPWD; : ${OLDPWD:=-va[0]}; set -- ~-; printf \"$1\" '%s' 1") = true := by
+  decide
+
 private theorem stepSingle_len (cur : Frame) (stack : List Frame) (bs : Bytes)
     {cur' stack' rest'} (h : stepSingle cur stack bs = .inr (cur', stack', rest')) :
     rest'.length < bs.length := by
@@ -3240,6 +3434,20 @@ end BashGates
 #print axioms BashGates.isOpaque_tilde_oldpwd
 #print axioms BashGates.isOpaque_tilde_pwd
 #print axioms BashGates.isOpaque_bang_star_at_ctrl
+#print axioms BashGates.isOpaque_for_brace_tilde_home
+#print axioms BashGates.isOpaque_array_brace_tilde_home
+#print axioms BashGates.isOpaque_for_tilde_brace_home
+#print axioms BashGates.isOpaque_array_tilde_brace_home
+#print axioms BashGates.isOpaque_for_brace_tilde_oldpwd
+#print axioms BashGates.isOpaque_array_brace_tilde_pwd
+#print axioms BashGates.isOpaque_param_slash_tilde
+#print axioms BashGates.isOpaque_param_dslash_tilde
+#print axioms BashGates.isOpaque_param_slash_tilde_quoted_ctrl
+#print axioms BashGates.isOpaque_printf_v_home_tilde
+#print axioms BashGates.isOpaque_printf_v_oldpwd_tilde
+#print axioms BashGates.isOpaque_printf_v_pwd_tilde
+#print axioms BashGates.isOpaque_read_home_tilde
+#print axioms BashGates.isOpaque_param_assign_oldpwd_tilde
 #print axioms BashGates.isOpaque_unclosed_single
 #print axioms BashGates.isOpaque_comment_line
 #print axioms BashGates.hasWord_spec
