@@ -527,6 +527,7 @@ structure Frame where
   expectFuncName : Bool
   inWord : Bool
   word : Bytes
+  wordQuoted : List Bool
   wordHadQuotes : Bool
   wordHadExpansion : Bool
   wordHadDynExp : Bool
@@ -574,7 +575,7 @@ private def Frame.fresh (d : Delim) : Frame :=
     paramSeenOp := false, paramArith := false, paramPattern := false, paramSlash := .none,
     skipRedirWord := false, skipWrapperArg := false,
     repl := [], replNext := false,
-    expectFuncName := false, inWord := false, word := [],
+    expectFuncName := false, inWord := false, word := [], wordQuoted := [],
     wordHadQuotes := false, wordHadExpansion := false, wordHadDynExp := false, wordHadSplitExp := false, isAssignRhs := false,
     wordHasGlob := false, wordHasBracket := false, wordHasBrace := false,
     wordDv := .empty, wordDvBrace := .empty, wordDvBraceTilde := .empty, subDv := .empty, subSeenByte := false, subAfterColon := false, subHasDynExp := false,
@@ -586,7 +587,7 @@ private def Frame.fresh (d : Delim) : Frame :=
 
 private def Frame.clearWord (f : Frame) : Frame :=
   { f with
-    arrSub := .none, ioVarSub := .none, inWord := false, word := [], wordHadQuotes := false,
+    arrSub := .none, ioVarSub := .none, inWord := false, word := [], wordQuoted := [], wordHadQuotes := false,
     wordHadExpansion := false, wordHadDynExp := false, wordHadSplitExp := false,
     isAssignRhs := false, wordHasGlob := false, wordHasBracket := false, wordHasBrace := false,
     wordDv := .empty, wordDvBrace := .empty, wordDvBraceTilde := .empty, paramName := [], paramSeenSub := false, paramIsLen := false,
@@ -754,7 +755,7 @@ private def Frame.addWordByte (f : Frame) (b : UInt8) (quoted : Bool) : Frame :=
     (!f.wordHadQuotes || allowQuotedAssign) && !f.skipWrapperArg && isValidAssignLhs f.word
   let nextSub := if f.delim == .arrayAssign then nextArrSub f.inWord b quoted f.arrSub else f.arrSub
   let nextIo := nextIoVarSub f.inWord b quoted f.ioVarSub
-  let inSub := f.delim == .cmdSub || match f.delim with | .paramSub _ => f.paramSeenOp | _ => false
+  let inSub := f.delim == .cmdSub || f.delim == .caseBody || match f.delim with | .paramSub _ => f.paramSeenOp | _ => false
   let resetDv := (isEq && f.delim != .arrayAssign) || (f.delim == .arrayAssign && nextSub == .done && f.arrSub != .done)
   let baseDv := if resetDv then DashVSub.empty else f.wordDv
   let baseDvBrace := if resetDv then DashVSub.empty else f.wordDvBrace
@@ -774,6 +775,7 @@ private def Frame.addWordByte (f : Frame) (b : UInt8) (quoted : Bool) : Frame :=
     ioVarSub := nextIo
     inWord := true
     word := if f.keepWord then f.word ++ [b] else f.word
+    wordQuoted := if f.keepWord then f.wordQuoted ++ [quoted] else f.wordQuoted
     wordHadQuotes := f.wordHadQuotes || quoted
     isAssignRhs := f.isAssignRhs || isEq }
 
@@ -879,87 +881,122 @@ private def parseDecNat? (bs : Bytes) : Option Nat :=
   else if bs.length > 1 && bs.head? == some 48 then none
   else some (bs.foldl (fun acc b => acc * 10 + (b.toNat - 48)) 0)
 
-private def natRangeBytes (n1 n2 : Nat) : List Bytes :=
+private abbrev BraceTok := UInt8 × Bool
+
+private def natRangeBytesStep (n1 n2 step : Nat) : List (List BraceTok) :=
   if n1 ≤ n2 then
-    (List.range (n2 - n1 + 1)).map fun k => natToBytes (n1 + k)
+    (List.range ((n2 - n1) / step + 1)).map fun k =>
+      (natToBytes (n1 + k * step)).map (·, false)
   else
-    (List.range (n1 - n2 + 1)).map fun k => natToBytes (n1 - k)
+    (List.range ((n1 - n2) / step + 1)).map fun k =>
+      (natToBytes (n1 - k * step)).map (·, false)
 
-private def charRangeBytes (c1 c2 : UInt8) : List Bytes :=
+private def charRangeBytesStep (c1 c2 : UInt8) (step : Nat) : List (List BraceTok) :=
   if c1 ≤ c2 then
-    (List.range (c2.toNat - c1.toNat + 1)).map fun k => [(c1.toNat + k).toUInt8]
+    (List.range ((c2.toNat - c1.toNat) / step + 1)).map fun k =>
+      [((c1.toNat + k * step).toUInt8, false)]
   else
-    (List.range (c1.toNat - c2.toNat + 1)).map fun k => [(c1.toNat - k).toUInt8]
+    (List.range ((c1.toNat - c2.toNat) / step + 1)).map fun k =>
+      [((c1.toNat - k * step).toUInt8, false)]
 
-private def hasTopComma (depth : Nat) : Bytes → Bool
+private def hasTopCommaTok (depth : Nat) : List BraceTok → Bool
   | [] => false
-  | 123 :: rest => hasTopComma (depth + 1) rest
-  | 125 :: rest => hasTopComma (depth - 1) rest
-  | 44 :: rest => if depth == 0 then true else hasTopComma depth rest
-  | _ :: rest => hasTopComma depth rest
+  | (123, false) :: rest => hasTopCommaTok (depth + 1) rest
+  | (125, false) :: rest => hasTopCommaTok (depth - 1) rest
+  | (44, false) :: rest => if depth == 0 then true else hasTopCommaTok depth rest
+  | _ :: rest => hasTopCommaTok depth rest
 
-private def splitTopCommaGo (depth : Nat) (curRev : Bytes) (accRev : List Bytes) : Bytes → List Bytes
+private def splitTopCommaTokGo (depth : Nat) (curRev : List BraceTok) (accRev : List (List BraceTok)) :
+    List BraceTok → List (List BraceTok)
   | [] => (curRev.reverse :: accRev).reverse
-  | 123 :: rest => splitTopCommaGo (depth + 1) (123 :: curRev) accRev rest
-  | 125 :: rest => splitTopCommaGo (depth - 1) (125 :: curRev) accRev rest
-  | 44 :: rest =>
-    if depth == 0 then splitTopCommaGo 0 [] (curRev.reverse :: accRev) rest
-    else splitTopCommaGo depth (44 :: curRev) accRev rest
-  | b :: rest => splitTopCommaGo depth (b :: curRev) accRev rest
+  | (123, false) :: rest => splitTopCommaTokGo (depth + 1) ((123, false) :: curRev) accRev rest
+  | (125, false) :: rest => splitTopCommaTokGo (depth - 1) ((125, false) :: curRev) accRev rest
+  | (44, false) :: rest =>
+    if depth == 0 then splitTopCommaTokGo 0 [] (curRev.reverse :: accRev) rest
+    else splitTopCommaTokGo depth ((44, false) :: curRev) accRev rest
+  | t :: rest => splitTopCommaTokGo depth (t :: curRev) accRev rest
+
+private def splitCommaBranchesTok (inner : List BraceTok) : Option (List (List BraceTok)) :=
+  if hasTopCommaTok 0 inner then some (splitTopCommaTokGo 0 [] [] inner) else none
 
 private def splitDotDot? (pfxRev : Bytes) : Bytes → Option (Bytes × Bytes)
   | [] => none
   | 46 :: 46 :: rest => some (pfxRev.reverse, rest)
   | b :: rest => splitDotDot? (b :: pfxRev) rest
 
+private def parseRangeStep (bs : Bytes) : Option Nat :=
+  let digits := match bs with
+    | 43 :: rest => rest
+    | 45 :: rest => rest
+    | _ => bs
+  match parseDecNat? digits with
+  | some n => if digits.length ≤ 4 then some (Nat.max n 1) else none
+  | none => none
+
 private def isAsciiLowerB (b : UInt8) : Bool := 97 ≤ b && b ≤ 122
 private def isAsciiUpperB (b : UInt8) : Bool := 65 ≤ b && b ≤ 90
 
-private def splitBraceBranches (inner : Bytes) : Option (List Bytes) :=
-  if hasTopComma 0 inner then some (splitTopCommaGo 0 [] [] inner)
-  else
-    let tryNatRange := fun () =>
-      match splitDotDot? [] inner with
-      | some (lhs, rhs) =>
-        match parseDecNat? lhs, parseDecNat? rhs with
-        | some n1, some n2 =>
-          let diff := if n1 ≤ n2 then n2 - n1 else n1 - n2
-          if diff ≤ 32 then some (natRangeBytes n1 n2) else none
-        | _, _ => none
+private def splitBraceBranches (inner : List BraceTok) : Option (List (List BraceTok)) :=
+  match splitCommaBranchesTok inner with
+  | some branches => some branches
+  | none =>
+    if inner.any (·.2) then none
+    else
+      let raw := inner.map Prod.fst
+      match splitDotDot? [] raw with
       | none => none
-    match inner with
-    | [c1, 46, 46, c2] =>
-      if (isAsciiLowerB c1 && isAsciiLowerB c2) || (isAsciiUpperB c1 && isAsciiUpperB c2) then
-        some (charRangeBytes c1 c2)
-      else tryNatRange ()
-    | _ => tryNatRange ()
+      | some (lhs, after1) =>
+        let parsed := match splitDotDot? [] after1 with
+          | some (rhs, rest) =>
+            match splitDotDot? [] rest with
+            | some _ => none
+            | none => (parseRangeStep rest).map (rhs, ·)
+          | none => some (after1, 1)
+        match parsed with
+        | none => none
+        | some (rhs, step) =>
+          match lhs, rhs with
+          | [c1], [c2] =>
+            if (isAsciiLowerB c1 && isAsciiLowerB c2) || (isAsciiUpperB c1 && isAsciiUpperB c2) then
+              some (charRangeBytesStep c1 c2 step)
+            else none
+          | _, _ =>
+            match parseDecNat? lhs, parseDecNat? rhs with
+            | some n1, some n2 =>
+              let diff := if n1 ≤ n2 then n2 - n1 else n1 - n2
+              if diff / step ≤ 32 then some (natRangeBytesStep n1 n2 step) else none
+            | _, _ => none
 
-private def findCloseBraceGo (depth : Nat) (hasSep : Bool) (accRev : Bytes) : Bytes → Option (Bytes × Bytes)
+private def findCloseBraceGo (depth : Nat) (hasSep : Bool) (accRev : List BraceTok) :
+    List BraceTok → Option (List BraceTok × List BraceTok)
   | [] => none
-  | 123 :: rest => findCloseBraceGo (depth + 1) hasSep (123 :: accRev) rest
-  | 125 :: rest =>
+  | (123, false) :: rest => findCloseBraceGo (depth + 1) hasSep ((123, false) :: accRev) rest
+  | (125, false) :: rest =>
     if depth == 1 then
       if hasSep then some (accRev.reverse, rest) else none
-    else findCloseBraceGo (depth - 1) hasSep (125 :: accRev) rest
-  | 44 :: rest => findCloseBraceGo depth (hasSep || depth == 1) (44 :: accRev) rest
-  | 46 :: 46 :: rest => findCloseBraceGo depth (hasSep || depth == 1) (46 :: 46 :: accRev) rest
-  | b :: rest => findCloseBraceGo depth hasSep (b :: accRev) rest
+    else findCloseBraceGo (depth - 1) hasSep ((125, false) :: accRev) rest
+  | (44, false) :: rest => findCloseBraceGo depth (hasSep || depth == 1) ((44, false) :: accRev) rest
+  | (46, false) :: (46, false) :: rest =>
+    findCloseBraceGo depth (hasSep || depth == 1) ((46, false) :: (46, false) :: accRev) rest
+  | t :: rest => findCloseBraceGo depth hasSep (t :: accRev) rest
 
-private def findFirstBraceGroupGo (pfxRev : Bytes) : Bytes → Option (Bytes × Bytes × Bytes)
+private def findFirstBraceGroupGo (pfxRev : List BraceTok) :
+    List BraceTok → Option (List BraceTok × List BraceTok × List BraceTok)
   | [] => none
-  | 123 :: rest =>
+  | (123, false) :: rest =>
     match findCloseBraceGo 1 false [] rest with
     | some (inner, sfx) => some (pfxRev.reverse, inner, sfx)
-    | none => findFirstBraceGroupGo (123 :: pfxRev) rest
-  | b :: rest => findFirstBraceGroupGo (b :: pfxRev) rest
+    | none => findFirstBraceGroupGo ((123, false) :: pfxRev) rest
+  | t :: rest => findFirstBraceGroupGo (t :: pfxRev) rest
 
-private def expandBraceWordsGo : Nat → List Bytes → List Bytes → Option (List Bytes)
-  | 0, _, _ => none
-  | _ + 1, [], accRev => some accRev.reverse
-  | fuel + 1, w :: rest, accRev =>
+private def expandBraceWordsGo : Nat → Bool → List (List BraceTok) → List (List BraceTok) → Option (List Bytes)
+  | 0, _, _, _ => none
+  | _ + 1, expandedAny, [], accRev =>
+    if expandedAny then some (accRev.reverse.map (·.map Prod.fst)) else none
+  | fuel + 1, expandedAny, w :: rest, accRev =>
     if accRev.length ≥ 64 then none
     else match findFirstBraceGroupGo [] w with
-      | none => expandBraceWordsGo fuel rest (w :: accRev)
+      | none => expandBraceWordsGo fuel expandedAny rest (w :: accRev)
       | some (pfx, inner, sfx) =>
         match splitBraceBranches inner with
         | none => none
@@ -967,10 +1004,10 @@ private def expandBraceWordsGo : Nat → List Bytes → List Bytes → Option (L
           if accRev.length + rest.length + branches.length > 64 then none
           else
             let expanded := branches.map fun br => pfx ++ br ++ sfx
-            expandBraceWordsGo fuel (expanded ++ rest) accRev
+            expandBraceWordsGo fuel true (expanded ++ rest) accRev
 
-private def expandBraceWords (bs : Bytes) : Option (List Bytes) :=
-  expandBraceWordsGo 128 [bs] []
+private def expandBraceWords (toks : List BraceTok) : Option (List Bytes) :=
+  expandBraceWordsGo 128 false [toks] []
 
 private def splitFirstEq? (pfxRev : Bytes) : Bytes → Option (Bytes × Bytes)
   | [] => none
@@ -1003,11 +1040,12 @@ private def Frame.recordAssign (f : Frame) (stack : List Frame) : Frame :=
         if lhs == asciiBytes "IFS" && !hasSubscript then
           f.recordIfsAssign stack isPlus (f.word.drop (eq + 1))
         else f
-      f1.recordAssignLhsDv stack lhsRaw f1.wordDv
+      let dv := if (f1.declArgs || f1.argMode == .assign) && f1.braceMayExpand then f1.wordDvBrace else f1.wordDv
+      f1.recordAssignLhsDv stack lhsRaw dv
 
 private def Frame.recordBraceAssigns (f : Frame) (stack : List Frame) : Bool × Frame :=
   if !f.word.contains 61 then (false, f)
-  else match expandBraceWords f.word with
+  else match expandBraceWords (f.word.zip f.wordQuoted) with
     | none => (true, f)
     | some words =>
       let lowerRhs := f.declArgs && f.declLower
@@ -1019,7 +1057,7 @@ private def Frame.recordBraceAssigns (f : Frame) (stack : List Frame) : Bool × 
             if !isValidAssignLhs lhsRaw then
               if acc.2.wordHadExpansion then (true, acc.2) else acc
             else
-              let baseDv := if acc.2.wordHadQuotes || acc.2.wordHadExpansion then acc.2.wordDv else DashVSub.empty
+              let baseDv := if acc.2.wordHadExpansion then acc.2.wordDv else DashVSub.empty
               let dv := rhs.foldl (fun d b => d.feedByte (if lowerRhs then toAsciiLowerB b else b)) baseDv
               (false, acc.2.recordAssignLhsDv stack lhsRaw dv)
       ) (false, f)
@@ -1065,7 +1103,7 @@ private def popFrame (cur : Frame) (stack : List Frame) : Frame × List Frame :=
       | .paramSub _ => DashVSub.combineBoth (DashVSub.combineBoth varDv ifsDv) cur.subDv
       | _ => cur.subDv
     let parentIsSub := match parent.delim with
-      | .cmdSub | .paramSub _ => true
+      | .cmdSub | .paramSub _ | .caseBody => true
       | _ => false
     let p0 :=
       match cur.delim with
@@ -1084,13 +1122,22 @@ private def popFrame (cur : Frame) (stack : List Frame) : Frame × List Frame :=
                 ifsSep := p.ifsSep.join sep
                 ifsMayEmpty := p.ifsMayEmpty || !cur.subSeenByte }
           else p
-        if cur.paramAssignOp && isTildeEnvVar cur.paramName then
-          let assignDv := if cur.subHasDynExp then DashVSub.all else cur.subDv
-          p1.recordAssignVar cur.paramName assignDv cur.paramSeenSub false
+        if cur.paramAssignOp && isValidIdent cur.paramName then
+          let assignDv := if isTildeEnvVar cur.paramName && cur.subHasDynExp then DashVSub.all else cur.subDv
+          let (prev, prevIndexed) := lookupAssignedVar p1 outer cur.paramName
+          let indexed := cur.paramSeenSub || prevIndexed
+          let finalDv := if indexed then DashVSub.combineBoth prev assignDv else assignDv
+          p1.recordAssignVar cur.paramName finalDv indexed false
         else p1
       | .caseBody | .casePattern =>
         let p : Frame := cur.assignVars.foldl (fun (acc : Frame) (p : Bytes × DashVSub × Bool) => acc.recordAssignVar p.1 p.2.1 p.2.2 false) parent
-        { p with ifsSep := p.ifsSep.join cur.ifsSep, ifsMayEmpty := p.ifsMayEmpty || cur.ifsMayEmpty, posMayDyn := p.posMayDyn || cur.posMayDyn }
+        let mergeSub := parent.delim == Delim.cmdSub || parent.delim == Delim.caseBody
+        { p with
+          ifsSep := p.ifsSep.join cur.ifsSep
+          ifsMayEmpty := p.ifsMayEmpty || cur.ifsMayEmpty
+          posMayDyn := p.posMayDyn || cur.posMayDyn
+          subDv := if mergeSub then p.subDv.merge cur.subDv else p.subDv
+          subHasDynExp := p.subHasDynExp || (mergeSub && cur.subHasDynExp) }
       | .arrayAssign =>
         let arrIdx := cur.arrIndexed || cur.arrAppend
         let p : Frame := cur.assignVars.foldl (fun (acc : Frame) (p : Bytes × DashVSub × Bool) =>
@@ -1374,7 +1421,7 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
             | .readOpt =>
               if f1.word == asciiBytes "--" then (false, { f1 with argMode := .readVars })
               else if startsWithB f1.word (asciiBytes "-") && f1.word.length > 1 then
-                if f1.wordHadExpansion || f1.wordHasGlob || f1.braceMayExpand then (true, f1)
+                if f1.wordHadExpansion || f1.wordHasGlob || f1.wordHasBracket || f1.braceMayExpand then (true, f1)
                 else match checkReadFlag f1.word with
                   | none => (true, f1)
                   | some .skipArg => (false, { f1 with argMode := .readSkipArg })
@@ -1540,8 +1587,16 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
                 f2'.recordAssignVar f2.arrName dv nextIdx true
               else f2
             let f4 :=
-              if f3.delim == .cmdSub && f3.braceMayExpand && f3.argMode != .forList then
-                { f3 with subDv := f3.subDv.merge f3.wordDvBraceTilde }
+              if (f3.delim == .cmdSub || f3.delim == .caseBody) && f3.braceMayExpand && f3.argMode != .forList then
+                let s0 := f3.subDv.merge f3.wordDvBraceTilde
+                let s1 := match expandBraceWords (f3.word.zip f3.wordQuoted) with
+                  | none => s0
+                  | some words =>
+                    let joined := words.foldl (fun acc ew =>
+                      let wDv := ew.foldl (fun d b => d.feedByte b) DashVSub.empty
+                      acc.join wDv) DashVSub.empty
+                    s0.merge joined
+                { f3 with subDv := s1 }
               else f3
             (false, f4.clearWord, stack)
 
@@ -1675,12 +1730,12 @@ private def isSafeBangParam : Bytes → Bool
   | 35 :: 58 :: _ | 35 :: 125 :: _ | 63 :: 58 :: _ | 63 :: 125 :: _ => true
   | bs => (safeBangArraySub bs).isSome
 
-private def isTildeEnd (bs : Bytes) (inAssignRhs inParamSub inBrace : Bool) : Bool :=
+private def isTildeEnd (bs : Bytes) (_inAssignRhs inParamSub inBrace : Bool) : Bool :=
   match (skipCont bs).head? with
   | none => true
-  | some 47 => true
+  | some 47 | some 58 => true
   | some b =>
-    isSpaceB b || isSepB b || (inAssignRhs && b == 58) ||
+    isSpaceB b || isSepB b ||
     ((inParamSub || inBrace) && b == 125) || (inBrace && (b == 123 || b == 44))
 
 private def tildeVarName (bs : Bytes) (inAssignRhs inParamSub inBrace : Bool) : Option Bytes :=
@@ -1689,45 +1744,181 @@ private def tildeVarName (bs : Bytes) (inAssignRhs inParamSub inBrace : Bool) : 
   | 43 :: rest => if isTildeEnd rest inAssignRhs inParamSub inBrace then some (asciiBytes "PWD") else none
   | after => if isTildeEnd after inAssignRhs inParamSub inBrace then some (asciiBytes "HOME") else none
 
-private def hasBracePrefixChar (target : UInt8) (depth : Nat) : Bytes → Bool
-  | [] => false
-  | 92 :: 13 :: 10 :: rest => hasBracePrefixChar target depth rest
-  | 92 :: 10 :: rest => hasBracePrefixChar target depth rest
-  | b :: rest =>
-    if isSpaceB b || isSepB b then false
-    else if b == 123 then hasBracePrefixChar target (depth + 1) rest
-    else if b == 125 then
-      if depth ≤ 1 then
-        if (skipCont rest).head? == some 123 then hasBracePrefixChar target 0 rest else false
-      else hasBracePrefixChar target (depth - 1) rest
-    else if b == target then true
-    else hasBracePrefixChar target depth rest
+private inductive BraceQuote where
+  | none
+  | single
+  | double
+  | ansiC
+deriving Repr, DecidableEq
 
-private def hasBraceHomeGo (prev : UInt8) (depth : Nat) : Bytes → Bool
-  | [] => false
-  | 92 :: 13 :: 10 :: rest => hasBraceHomeGo prev depth rest
-  | 92 :: 10 :: rest => hasBraceHomeGo prev depth rest
-  | b :: rest =>
-    if isSpaceB b || isSepB b then false
-    else if (prev == 123 && (b == 44 || b == 47)) ||
-            (prev == 44 && (b == 125 || b == 44 || b == 47)) then true
-    else if b == 125 && depth ≤ 1 then false
-    else
-      let nextDepth := if b == 123 then depth + 1 else if b == 125 then depth - 1 else depth
-      hasBraceHomeGo b nextDepth rest
+private def scanBraceTokensGo (q : BraceQuote) (hadQuoteByte : Bool) (braceDepth : Nat)
+    (stopAtBraceEnd : Bool) (ctxStack : List (UInt8 × BraceQuote)) (accRev : List BraceTok) :
+    Bytes → List BraceTok
+  | [] => accRev.reverse
+  | bs =>
+    match q with
+    | .single =>
+      match bs with
+      | [] => accRev.reverse
+      | 39 :: rest =>
+        let acc1 := if ctxStack.isEmpty && !hadQuoteByte then (0, true) :: accRev else accRev
+        scanBraceTokensGo .none hadQuoteByte braceDepth stopAtBraceEnd ctxStack acc1 rest
+      | b :: rest =>
+        let acc1 := if ctxStack.isEmpty then (b, true) :: accRev else accRev
+        scanBraceTokensGo .single true braceDepth stopAtBraceEnd ctxStack acc1 rest
+    | .ansiC =>
+      match bs with
+      | [] => accRev.reverse
+      | 92 :: b :: rest =>
+        let acc1 := if ctxStack.isEmpty then (b, true) :: accRev else accRev
+        scanBraceTokensGo .ansiC true braceDepth stopAtBraceEnd ctxStack acc1 rest
+      | 39 :: rest =>
+        let acc1 := if ctxStack.isEmpty && !hadQuoteByte then (0, true) :: accRev else accRev
+        scanBraceTokensGo .none hadQuoteByte braceDepth stopAtBraceEnd ctxStack acc1 rest
+      | b :: rest =>
+        let acc1 := if ctxStack.isEmpty then (b, true) :: accRev else accRev
+        scanBraceTokensGo .ansiC true braceDepth stopAtBraceEnd ctxStack acc1 rest
+    | .double =>
+      match bs with
+      | [] => accRev.reverse
+      | 92 :: 13 :: 10 :: rest => scanBraceTokensGo .double hadQuoteByte braceDepth stopAtBraceEnd ctxStack accRev rest
+      | 92 :: 10 :: rest => scanBraceTokensGo .double hadQuoteByte braceDepth stopAtBraceEnd ctxStack accRev rest
+      | 92 :: b :: rest =>
+        let acc1 := if ctxStack.isEmpty then (b, true) :: accRev else accRev
+        scanBraceTokensGo .double true braceDepth stopAtBraceEnd ctxStack acc1 rest
+      | 34 :: rest =>
+        let acc1 := if ctxStack.isEmpty && !hadQuoteByte then (0, true) :: accRev else accRev
+        scanBraceTokensGo .none hadQuoteByte braceDepth stopAtBraceEnd ctxStack acc1 rest
+      | 36 :: 40 :: rest =>
+        let acc1 := if ctxStack.isEmpty then (36, true) :: accRev else accRev
+        scanBraceTokensGo .none true braceDepth stopAtBraceEnd ((41, .double) :: ctxStack) acc1 rest
+      | 36 :: 123 :: rest =>
+        let acc1 := if ctxStack.isEmpty then (36, true) :: accRev else accRev
+        scanBraceTokensGo .none true braceDepth stopAtBraceEnd ((125, .double) :: ctxStack) acc1 rest
+      | b :: rest =>
+        let acc1 := if ctxStack.isEmpty then (b, true) :: accRev else accRev
+        scanBraceTokensGo .double true braceDepth stopAtBraceEnd ctxStack acc1 rest
+    | .none =>
+      match ctxStack with
+      | (topClose, prevQ) :: restStack =>
+        match bs with
+        | [] => accRev.reverse
+        | 92 :: 13 :: 10 :: rest => scanBraceTokensGo .none hadQuoteByte braceDepth stopAtBraceEnd ctxStack accRev rest
+        | 92 :: 10 :: rest => scanBraceTokensGo .none hadQuoteByte braceDepth stopAtBraceEnd ctxStack accRev rest
+        | 92 :: _ :: rest => scanBraceTokensGo .none hadQuoteByte braceDepth stopAtBraceEnd ctxStack accRev rest
+        | 39 :: rest => scanBraceTokensGo .single true braceDepth stopAtBraceEnd ctxStack accRev rest
+        | 34 :: rest => scanBraceTokensGo .double true braceDepth stopAtBraceEnd ctxStack accRev rest
+        | 36 :: 39 :: rest => scanBraceTokensGo .ansiC true braceDepth stopAtBraceEnd ctxStack accRev rest
+        | 36 :: 34 :: rest => scanBraceTokensGo .double true braceDepth stopAtBraceEnd ctxStack accRev rest
+        | 36 :: 40 :: rest => scanBraceTokensGo .none hadQuoteByte braceDepth stopAtBraceEnd ((41, .none) :: ctxStack) accRev rest
+        | 36 :: 123 :: rest => scanBraceTokensGo .none hadQuoteByte braceDepth stopAtBraceEnd ((125, .none) :: ctxStack) accRev rest
+        | b :: rest =>
+          if b == 40 && topClose == 41 then
+            scanBraceTokensGo .none hadQuoteByte braceDepth stopAtBraceEnd ((41, .none) :: ctxStack) accRev rest
+          else if b == 123 && topClose == 125 then
+            scanBraceTokensGo .none hadQuoteByte braceDepth stopAtBraceEnd ((125, .none) :: ctxStack) accRev rest
+          else if b == topClose then
+            scanBraceTokensGo prevQ true braceDepth stopAtBraceEnd restStack accRev rest
+          else
+            scanBraceTokensGo .none hadQuoteByte braceDepth stopAtBraceEnd ctxStack accRev rest
+      | [] =>
+        match bs with
+        | [] => accRev.reverse
+        | 92 :: 13 :: 10 :: rest => scanBraceTokensGo .none hadQuoteByte braceDepth stopAtBraceEnd [] accRev rest
+        | 92 :: 10 :: rest => scanBraceTokensGo .none hadQuoteByte braceDepth stopAtBraceEnd [] accRev rest
+        | 92 :: b :: rest => scanBraceTokensGo .none hadQuoteByte braceDepth stopAtBraceEnd [] ((b, true) :: accRev) rest
+        | [92] => accRev.reverse
+        | 39 :: rest => scanBraceTokensGo .single false braceDepth stopAtBraceEnd [] accRev rest
+        | 34 :: rest => scanBraceTokensGo .double false braceDepth stopAtBraceEnd [] accRev rest
+        | 36 :: 39 :: rest => scanBraceTokensGo .ansiC false braceDepth stopAtBraceEnd [] accRev rest
+        | 36 :: 34 :: rest => scanBraceTokensGo .double false braceDepth stopAtBraceEnd [] accRev rest
+        | 36 :: 40 :: rest => scanBraceTokensGo .none hadQuoteByte braceDepth stopAtBraceEnd [(41, .none)] ((36, true) :: accRev) rest
+        | 36 :: 123 :: rest => scanBraceTokensGo .none hadQuoteByte braceDepth stopAtBraceEnd [(125, .none)] ((36, true) :: accRev) rest
+        | b :: rest =>
+          if isSpaceB b || isSepB b then accRev.reverse
+          else if stopAtBraceEnd && braceDepth == 0 && (b == 44 || b == 125) then accRev.reverse
+          else if b == 123 then scanBraceTokensGo .none hadQuoteByte (braceDepth + 1) stopAtBraceEnd [] ((123, false) :: accRev) rest
+          else if b == 125 then scanBraceTokensGo .none hadQuoteByte (braceDepth - 1) stopAtBraceEnd [] ((125, false) :: accRev) rest
+          else scanBraceTokensGo .none hadQuoteByte braceDepth stopAtBraceEnd [] ((b, false) :: accRev) rest
 
-private def mergeBraceTildeDv (cur : Frame) (stack : List Frame) (afterTilde : Bytes) : Frame :=
+private structure BraceTilde where
+  empty : Bool
+  slashOrColon : Bool
+  home : Bool
+  dash : Bool
+  oldpwd : Bool
+  plus : Bool
+  pwd : Bool
+deriving Repr, DecidableEq
+
+private def BraceTilde.btEmpty : BraceTilde :=
+  { empty := true, slashOrColon := false, home := false, dash := false, oldpwd := false, plus := false, pwd := false }
+
+private def BraceTilde.btOther : BraceTilde :=
+  { empty := false, slashOrColon := false, home := false, dash := false, oldpwd := false, plus := false, pwd := false }
+
+private def BraceTilde.btAll : BraceTilde :=
+  { empty := true, slashOrColon := true, home := true, dash := true, oldpwd := true, plus := true, pwd := true }
+
+private def BraceTilde.seq (a b : BraceTilde) : BraceTilde :=
+  { empty := a.empty && b.empty
+    slashOrColon := a.slashOrColon || (a.empty && b.slashOrColon)
+    home := a.home || (a.empty && b.home)
+    dash := (a.dash && b.empty) || (a.empty && b.dash)
+    oldpwd := a.oldpwd || (a.empty && b.oldpwd) || (a.dash && b.slashOrColon)
+    plus := (a.plus && b.empty) || (a.empty && b.plus)
+    pwd := a.pwd || (a.empty && b.pwd) || (a.plus && b.slashOrColon) }
+
+private def BraceTilde.join (a b : BraceTilde) : BraceTilde :=
+  { empty := a.empty || b.empty
+    slashOrColon := a.slashOrColon || b.slashOrColon
+    home := a.home || b.home
+    dash := a.dash || b.dash
+    oldpwd := a.oldpwd || b.oldpwd
+    plus := a.plus || b.plus
+    pwd := a.pwd || b.pwd }
+
+private def evalBraceLit : List BraceTok → BraceTilde
+  | [] => BraceTilde.btEmpty
+  | (_, true) :: _ => BraceTilde.btOther
+  | (47, false) :: _ | (58, false) :: _ => { BraceTilde.btOther with slashOrColon := true }
+  | [(45, false)] => { BraceTilde.btOther with dash := true }
+  | (45, false) :: (47, false) :: _ | (45, false) :: (58, false) :: _ => { BraceTilde.btOther with oldpwd := true }
+  | [(43, false)] => { BraceTilde.btOther with plus := true }
+  | (43, false) :: (47, false) :: _ | (43, false) :: (58, false) :: _ => { BraceTilde.btOther with pwd := true }
+  | _ => BraceTilde.btOther
+
+private def evalBraceSeq : Nat → List BraceTok → BraceTilde
+  | 0, _ => BraceTilde.btAll
+  | fuel + 1, toks =>
+    match findFirstBraceGroupGo [] toks with
+    | none => evalBraceLit toks
+    | some (pfx, inner, sfx) =>
+      let pfxSt := evalBraceLit pfx
+      let grpSt := match splitCommaBranchesTok inner with
+        | some branches => branches.foldl (fun acc br => acc.join (evalBraceSeq fuel br)) BraceTilde.btOther
+        | none => BraceTilde.btOther
+      let sfxSt := evalBraceSeq fuel sfx
+      (pfxSt.seq grpSt).seq sfxSt
+
+private def braceTildeVars (bs : Bytes) (inOuterBrace : Bool) : Bool × Bool × Bool :=
+  let toks := scanBraceTokensGo .none false 0 inOuterBrace [] [] bs
+  let res := evalBraceSeq 64 toks
+  (res.empty || res.slashOrColon || res.home, res.dash || res.oldpwd, res.plus || res.pwd)
+
+private def mergeBraceTildeDv (cur : Frame) (stack : List Frame) (afterTilde : Bytes) (inOuterBrace : Bool) : Frame :=
   let after := skipCont afterTilde
   if after.head? == some 123 then
+    let (hasHome, hasOldpwd, hasPwd) := braceTildeVars after inOuterBrace
     let mergeIf (cond : Bool) (name : String) (f : Frame) : Frame :=
       if cond then
         let dv := (lookupAssignedVar f stack (asciiBytes name)).1
         if dv.isEmpty then f
         else { f with wordDvBrace := f.wordDvBrace.merge dv, wordDvBraceTilde := f.wordDvBraceTilde.merge dv }
       else f
-    let f1 := mergeIf (hasBraceHomeGo 0 0 after) "HOME" cur
-    let f2 := mergeIf (hasBracePrefixChar 45 0 after) "OLDPWD" f1
-    mergeIf (hasBracePrefixChar 43 0 after) "PWD" f2
+    let f1 := mergeIf hasHome "HOME" cur
+    let f2 := mergeIf hasOldpwd "OLDPWD" f1
+    mergeIf hasPwd "PWD" f2
   else
     match tildeVarName afterTilde false false true with
     | some vname =>
@@ -1736,12 +1927,19 @@ private def mergeBraceTildeDv (cur : Frame) (stack : List Frame) (afterTilde : B
       else { cur with wordDvBrace := cur.wordDvBrace.merge dv, wordDvBraceTilde := cur.wordDvBraceTilde.merge dv }
     | none => cur
 
+private def hasUnquotedAssignPrefix (word : Bytes) (wordQuoted : List Bool) : Bool :=
+  let eq := word.findIdx (· == 61)
+  if eq ≥ word.length then false
+  else
+    let pfxQuoted := wordQuoted.take (eq + 1)
+    pfxQuoted.length == eq + 1 && !pfxQuoted.any id && isValidAssignLhs (word.take eq)
+
 private def paramInAssignRhs : List Frame → Bool
   | [] => false
   | f :: rest =>
     match f.delim with
     | .paramSub _ => paramInAssignRhs rest
-    | _ => f.isAssignRhs
+    | _ => f.isAssignRhs || (f.delim == .arrayAssign && f.arrSub == .done)
 
 private abbrev StepRes := Sum Bool (Frame × List Frame × Bytes)
 
@@ -1888,7 +2086,7 @@ private def stepDouble (cur : Frame) (stack : List Frame) : Bytes → StepRes
         if optMatches isDollarVarChar after'.head? then
           if cur.expandsHead then .inl true
           else
-            let inSub := cur.delim == .cmdSub || match cur.delim with | .paramSub _ => cur.paramSeenOp | _ => false
+            let inSub := cur.delim == .cmdSub || cur.delim == .caseBody || match cur.delim with | .paramSub _ => cur.paramSeenOp | _ => false
             let isAt := after'.head? == some 64
             let isParamSub := match cur.delim with | .paramSub _ => true | _ => false
             let c1 := (cur.addWordByte 36 true).noteDollarVar stack after' inSub
@@ -2111,30 +2309,34 @@ private def stepNone (cur : Frame) (stack : List Frame) : Bytes → StepRes
         else .inr ({ cur.markArrSubOther.markIoVarNonSubBad with quote := .ansiC, inWord := true, wordHadQuotes := true, wordHadExpansion := true }, stack, rest2)
       | 34 :: rest2 =>
         if headOrFind then .inl true
-        else .inr ({ cur.markArrSubOther.markIoVarNonSubBad with quote := .double, inWord := true, wordHadQuotes := true, wordHadExpansion := true, wordHadDynExp := true, subHasDynExp := cur.subHasDynExp || (cur.delim == .cmdSub) }, stack, rest2)
+        else .inr ({ cur.markArrSubOther.markIoVarNonSubBad with quote := .double, inWord := true, wordHadQuotes := true, wordHadExpansion := true, wordHadDynExp := true, subHasDynExp := cur.subHasDynExp || cur.delim == .cmdSub || cur.delim == .caseBody }, stack, rest2)
       | after' =>
         if optMatches isDollarVarChar after'.head? then
           if headOrFind then .inl true
           else
-            let inSub := cur.delim == .cmdSub
+            let inSub := cur.delim == .cmdSub || cur.delim == .caseBody
             let c1 := (cur.addWordByte 36 false).noteDollarVar stack after' inSub
             .inr ({ c1 with wordHadExpansion := true, wordHadDynExp := true, wordHadSplitExp := true, subHasDynExp := cur.subHasDynExp || inSub }.markArrSubOther.markIoVarNonSubBad, stack, rest)
         else .inr (cur.addWordByte 36 false, stack, rest)
   | 96 :: _ => .inl true
   | 126 :: rest =>
     let inRhs := cur.isAssignRhs || (cur.delim == .arrayAssign && cur.arrSub == .done)
-    let isRhsTilde := inRhs && (cur.word.getLast? == some 61 || cur.word.getLast? == some 58)
+    let isArgAssignLike := cur.delim != .arrayAssign && !cur.inArrSubBracket &&
+      hasUnquotedAssignPrefix cur.word cur.wordQuoted
+    let rhsTildeCtx := inRhs || isArgAssignLike
+    let lastUnquoted := cur.wordQuoted.getLast? == some false
+    let isRhsTilde := rhsTildeCtx && (cur.word.getLast? == some 61 || cur.word.getLast? == some 58) && lastUnquoted
     let braceTildeCtx := !cur.isAssignRhs && !cur.inArrSubBracket && !cur.skipRedirWord &&
-      (!cur.inWord || (cur.wordHasBrace && (cur.word.getLast? == some 123 || cur.word.getLast? == some 44 || cur.word.getLast? == some 125)))
+      (!cur.inWord || (cur.wordHasBrace && (cur.word.getLast? == some 123 || cur.word.getLast? == some 44 || cur.word.getLast? == some 125) && lastUnquoted))
     if !cur.inWord && cur.expandsHead then .inl true
     else
       let cur0a :=
         if !cur.inWord || isRhsTilde then
-          match tildeVarName rest inRhs false false with
-          | some vname => cur.mergeTrackedDv (lookupAssignedVar cur stack vname).1 (cur.delim == .cmdSub)
+          match tildeVarName rest rhsTildeCtx false false with
+          | some vname => cur.mergeTrackedDv (lookupAssignedVar cur stack vname).1 (cur.delim == .cmdSub || cur.delim == .caseBody)
           | none => cur
         else cur
-      let cur0 := if braceTildeCtx then mergeBraceTildeDv cur0a stack rest else cur0a
+      let cur0 := if braceTildeCtx then mergeBraceTildeDv cur0a stack rest cur.inWord else cur0a
       let cur1 := cur0.addWordByte 126 false
       if !cur.inWord then
         .inr ({ cur1 with wordHadExpansion := true, wordHadDynExp := true }, stack, rest)
@@ -2313,7 +2515,7 @@ private def stepNone (cur : Frame) (stack : List Frame) : Bytes → StepRes
         .inr (cur'.resetCmd, stack, rest)
       else
         let cur0 := cur.addWordByte 123 false
-        let braceDv := if cur0.argMode == .forList || cur0.delim == .arrayAssign then cur0.wordDvBrace.merge DashVSub.unknownIfs else cur0.wordDvBrace
+        let braceDv := if cur0.argMode == .forList || cur0.delim == .arrayAssign || cur0.declArgs || cur0.argMode == .assign then cur0.wordDvBrace.merge DashVSub.unknownIfs else cur0.wordDvBrace
         .inr ({ cur0 with wordHasGlob := cur0.wordHasGlob || (cur0.cmdPos && !cur0.isAssignRhs), wordHasBrace := true, wordDvBrace := braceDv }, stack, rest)
   | 125 :: rest =>
     if cur.inArrSubBracket then .inr (cur.addWordByte 125 false, stack, rest)
