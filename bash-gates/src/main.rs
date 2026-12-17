@@ -60,7 +60,9 @@ enum FailMode {
 struct Entry {
     command: String,
     via: String,
+    #[serde(default, deserialize_with = "notice_list")]
     events: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "notice_list")]
     targets: Option<Vec<String>>,
     #[serde(default = "default_timeout")]
     timeout: u64,
@@ -72,6 +74,11 @@ struct Entry {
     fail_mode: FailMode,
     #[serde(default)]
     fail_mode_reason: Option<String>,
+}
+
+// 未指定と明示的な null を区別し、通知用のキーを gate に書いたら拒否する。
+fn notice_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(d).map(Some)
 }
 
 fn default_timeout() -> u64 {
@@ -4968,6 +4975,11 @@ mod tests {
         let mut gate = make_entry("a.sh", FailMode::FailClose, None);
         gate.events = Some(vec!["SessionStart".into()]);
         assert!(validate_entries(&[gate], Path::new("m.json")).is_err());
+
+        let mut gate = make_entry("a.sh", FailMode::FailClose, None);
+        gate.targets = Some(vec![]);
+        assert!(validate_entries(&[gate], Path::new("m.json")).is_err());
+        assert!(serde_json::from_str::<Manifest>(&base.replace(r#"["claude"]"#, "null")).is_err());
 
         let unknown_field = r#"{"dispatched":[{"command":"a.sh","via":"bash-gates.sh","word":["git"]}]}"#;
         assert!(serde_json::from_str::<Manifest>(unknown_field).is_err());
