@@ -1,9 +1,11 @@
 //! dispatcher 内部モジュールの抽象と、module 単位の timeout / panic / fail-mode 隔離実行。
 
+use crate::common::parse_jsonl_objects;
 use crate::json::JsonValue;
 use crate::matcher::{HookEvent, Matcher};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{mpsc, Arc};
+use std::path::Path;
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// 登録 timeout (既定 10s) より前に確定・出力できるよう、種別ごとの既定 timeout と全体上限を短く保つ。
@@ -86,6 +88,7 @@ pub struct HookInput {
     pub agent_type: Option<String>,
     pub session_id: Option<String>,
     pub cwd: Option<String>,
+    transcript: Arc<OnceLock<Vec<JsonValue>>>,
 }
 
 impl HookInput {
@@ -111,6 +114,18 @@ impl HookInput {
             agent_type,
             session_id,
             cwd,
+            transcript: Arc::default(),
+        })
+    }
+
+    /// `transcript_path` の全 record。module ごとに読み直すと数百 MB の parse が module 数だけ
+    /// 並列に走るため、最初の呼び出し元が読んで全 module で共有する。
+    pub fn transcript_records(&self) -> &[JsonValue] {
+        self.transcript.get_or_init(|| {
+            self.raw
+                .get_str("transcript_path")
+                .map(|p| parse_jsonl_objects(Path::new(p)))
+                .unwrap_or_default()
         })
     }
 
