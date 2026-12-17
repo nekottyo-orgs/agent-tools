@@ -636,6 +636,33 @@ fn check_read_flag(flag: &[u8]) -> Option<bool> {
     Some(false)
 }
 
+// printf のフラグ語の解釈 (PrintfOpt / PrintfMaybe 共用)。フラグ語でなければ None、
+// フラグ語なら (opaque か, 次のモード) を返す
+fn printf_flag(
+    word: &[u8],
+    had_expansion: bool,
+    has_glob: bool,
+    has_bracket: bool,
+    brace_may_expand: bool,
+) -> Option<(bool, ArgMode)> {
+    if word == b"--" {
+        return Some((false, ArgMode::None));
+    }
+    if !word.starts_with(b"-") || word.len() <= 1 {
+        return None;
+    }
+    if had_expansion || has_glob || has_bracket || brace_may_expand {
+        return Some((true, ArgMode::PrintfOpt));
+    }
+    if word == b"-v" {
+        Some((false, ArgMode::PrintfVar))
+    } else if let Some(name) = word.strip_prefix(b"-v") {
+        Some((name.contains(&b'['), ArgMode::PrintfOpt))
+    } else {
+        Some((false, ArgMode::None))
+    }
+}
+
 // wait のフラグ語の解釈 (WaitOpt / WaitMaybe 共用)。フラグ語でなければ None、
 // フラグ語なら (opaque か, 次のモード) を返す。-p の変数名は添字が算術評価されるため追跡する
 fn wait_flag(
@@ -725,6 +752,7 @@ enum ArgMode {
     None,
     PrintfOpt,
     PrintfVar,
+    PrintfMaybe,
     ReadOpt,
     ReadSkipArg,
     ReadVars,
@@ -1383,25 +1411,30 @@ impl Frame {
         match self.arg_mode {
             ArgMode::None => {}
             ArgMode::PrintfOpt => {
-                if self.word == b"--" {
-                    self.arg_mode = ArgMode::None;
-                } else if self.word.starts_with(b"-") && self.word.len() > 1 {
-                    if self.word_had_expansion
+                if let Some((opaque, next)) = printf_flag(
+                    &self.word,
+                    self.word_had_expansion,
+                    self.word_has_glob,
+                    self.word_has_bracket,
+                    self.brace_may_expand(),
+                ) {
+                    if opaque {
+                        return true;
+                    }
+                    self.arg_mode = next;
+                } else if self.word_had_expansion
+                    || self.word_has_glob
+                    || self.word_has_bracket
+                    || self.brace_may_expand()
+                {
+                    if (self.word_had_expansion
                         || self.word_has_glob
-                        || self.word_has_bracket
-                        || self.brace_may_expand()
+                        || self.brace_may_expand())
+                        && self.word.contains(&b'[')
                     {
                         return true;
-                    } else if self.word == b"-v" {
-                        self.arg_mode = ArgMode::PrintfVar;
-                    } else if self.word.starts_with(b"-v") {
-                        if self.word[2..].contains(&b'[') {
-                            return true;
-                        }
-                        self.arg_mode = ArgMode::PrintfOpt;
-                    } else {
-                        self.arg_mode = ArgMode::None;
                     }
+                    self.arg_mode = ArgMode::PrintfMaybe;
                 } else {
                     self.arg_mode = ArgMode::None;
                 }
@@ -1411,6 +1444,25 @@ impl Frame {
                     return true;
                 }
                 self.arg_mode = ArgMode::PrintfOpt;
+            }
+            ArgMode::PrintfMaybe => {
+                if let Some((opaque, next)) = printf_flag(
+                    &self.word,
+                    self.word_had_expansion,
+                    self.word_has_glob,
+                    self.word_has_bracket,
+                    self.brace_may_expand(),
+                ) {
+                    if opaque {
+                        return true;
+                    }
+                    self.arg_mode = next;
+                } else {
+                    if self.var_arg_is_opaque() {
+                        return true;
+                    }
+                    self.arg_mode = ArgMode::PrintfOpt;
+                }
             }
             ArgMode::ReadOpt => {
                 if self.word == b"--" {
@@ -4702,6 +4754,14 @@ mod tests {
             "printf -v a -{v,v}b[0] '%s' 1",
             "printf -? 'a[0]' '%s' 1",
             "printf -[v] 'a[0]' '%s' 1",
+            "printf {-va,-v} 'a[x]' '%s' 1",
+            "printf {,-v} 'a[x]' '%s' 1",
+            "opt=-v; printf $opt 'a[x]' '%s' 1",
+            "opt=-v; printf \"$opt\" 'a[x]' '%s' 1",
+            "printf $(echo -v) 'a[x]' '%s' 1",
+            "printf [-]? 'a[x]' '%s' 1",
+            "printf {,-va[0]} '%s' 1",
+            "opt=-v; printf $opt var -v 'a[x]' '%s' 1",
             // RC4: redirection {var}> fd variable with array subscript at non-command position
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : {a[x]}>/dev/null",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : {a[x]}</dev/null",
@@ -5003,6 +5063,9 @@ mod tests {
         assert!(selected_names("printf -v d '%s' x").is_empty());
         assert!(selected_names("printf -v d -- -v 'a[0]'").is_empty());
         assert!(selected_names("printf -v a '%s' -{v,v}b[0]").is_empty());
+        assert!(selected_names("printf '%s' hello").is_empty());
+        assert!(selected_names("printf 'a[x]' '%s' 1").is_empty());
+        assert!(selected_names("printf $opt -- -v 'a[0]'").is_empty());
         assert!(selected_names(": {fd}>/dev/null").is_empty());
         assert!(selected_names(": {a,b}>/dev/null").is_empty());
         assert!(selected_names(": {a[x]} >/dev/null").is_empty());

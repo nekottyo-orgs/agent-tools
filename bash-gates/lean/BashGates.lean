@@ -310,7 +310,7 @@ inductive Delim where
 deriving Repr, DecidableEq
 
 inductive ArgMode where
-  | none | printfOpt | printfVar | readOpt | readSkipArg | readVars
+  | none | printfOpt | printfVar | printfMaybe | readOpt | readSkipArg | readVars
   | unsetOpt | unsetVars | test | testVar | testMaybeOp | waitOpt | waitVar | waitMaybe
 deriving Repr, DecidableEq
 
@@ -322,6 +322,15 @@ deriving Repr, DecidableEq
 inductive IoVarSub where
   | none | openBrace | ident | inSub (depth : Nat) | closedBracket | closedBrace | bad
 deriving Repr, DecidableEq
+
+private def printfFlag (word : Bytes) (hadExpansion hasGlob hasBracket braceMayExpand : Bool) :
+    Option (Bool × ArgMode) :=
+  if word == asciiBytes "--" then some (false, .none)
+  else if !startsWithB word (asciiBytes "-") || word.length ≤ 1 then none
+  else if hadExpansion || hasGlob || hasBracket || braceMayExpand then some (true, .printfOpt)
+  else if word == asciiBytes "-v" then some (false, .printfVar)
+  else if startsWithB word (asciiBytes "-v") then some ((word.drop 2).contains 91, .printfOpt)
+  else some (false, .none)
 
 private def waitFlag (word : Bytes) (hadExpansion hasGlob braceMayExpand : Bool) :
     Option (Bool × ArgMode) :=
@@ -701,19 +710,25 @@ private def finishWord (f : Frame) (stack : List Frame) : Bool × Frame × List 
           let (opArg, f2) := match f1.argMode with
             | .none => (false, f1)
             | .printfOpt =>
-              if f1.word == asciiBytes "--" then (false, { f1 with argMode := .none })
-              else if startsWithB f1.word (asciiBytes "-") && f1.word.length > 1 then
+              match printfFlag f1.word f1.wordHadExpansion f1.wordHasGlob f1.wordHasBracket f1.braceMayExpand with
+              | some (true, _) => (true, f1)
+              | some (false, next) => (false, { f1 with argMode := next })
+              | none =>
                 if f1.wordHadExpansion || f1.wordHasGlob || f1.wordHasBracket || f1.braceMayExpand then
-                  (true, f1)
-                else if f1.word == asciiBytes "-v" then (false, { f1 with argMode := .printfVar })
-                else if startsWithB f1.word (asciiBytes "-v") then
-                  if (f1.word.drop 2).contains 91 then (true, f1)
-                  else (false, { f1 with argMode := .printfOpt })
+                  if (f1.wordHadExpansion || f1.wordHasGlob || f1.braceMayExpand) && f1.word.contains 91 then
+                    (true, f1)
+                  else (false, { f1 with argMode := .printfMaybe })
                 else (false, { f1 with argMode := .none })
-              else (false, { f1 with argMode := .none })
             | .printfVar =>
               if f1.varArgIsOpaque then (true, f1)
               else (false, { f1 with argMode := .printfOpt })
+            | .printfMaybe =>
+              match printfFlag f1.word f1.wordHadExpansion f1.wordHasGlob f1.wordHasBracket f1.braceMayExpand with
+              | some (true, _) => (true, f1)
+              | some (false, next) => (false, { f1 with argMode := next })
+              | none =>
+                if f1.varArgIsOpaque then (true, f1)
+                else (false, { f1 with argMode := .printfOpt })
             | .readOpt =>
               if f1.word == asciiBytes "--" then (false, { f1 with argMode := .readVars })
               else if startsWithB f1.word (asciiBytes "-") && f1.word.length > 1 then
