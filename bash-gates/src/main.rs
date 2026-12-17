@@ -621,19 +621,37 @@ fn is_test_binop(w: &[u8]) -> bool {
     ) || is_cond_arith_op(w)
 }
 
-fn check_read_flag(flag: &[u8]) -> Option<bool> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadFlagArg {
+    None,
+    SkipArg,
+    ArrVar,
+}
+
+fn check_read_flag(flag: &[u8]) -> Option<ReadFlagArg> {
     let rest = flag.strip_prefix(b"-").filter(|r| !r.is_empty())?;
     for (idx, &b) in rest.iter().enumerate() {
         match b {
             b'e' | b'r' | b's' => {}
-            b'a' | b'd' | b'i' | b'n' | b'N' | b'p' | b't' | b'u' => {
+            b'a' => {
+                return Some(if idx + 1 == rest.len() {
+                    ReadFlagArg::ArrVar
+                } else {
+                    ReadFlagArg::None
+                });
+            }
+            b'd' | b'i' | b'n' | b'N' | b'p' | b't' | b'u' => {
                 // 後続文字があればこの語に引数が連結されている (-n1, -pPrompt 等)
-                return Some(idx + 1 == rest.len());
+                return Some(if idx + 1 == rest.len() {
+                    ReadFlagArg::SkipArg
+                } else {
+                    ReadFlagArg::None
+                });
             }
             _ => return None,
         }
     }
-    Some(false)
+    Some(ReadFlagArg::None)
 }
 
 // printf のフラグ語の解釈 (PrintfOpt / PrintfMaybe 共用)。フラグ語でなければ None、
@@ -885,6 +903,7 @@ enum ArgMode {
     PrintfMaybe,
     ReadOpt,
     ReadSkipArg,
+    ReadArrVar,
     ReadVars,
     UnsetOpt,
     UnsetVars,
@@ -999,6 +1018,7 @@ fn next_arr_sub(in_word: bool, b: u8, quoted: bool, state: ArrSub) -> ArrSub {
 enum ParamSlash {
     None,
     First,
+    PatStart,
     Pat,
     ReplStart,
     ReplBody,
@@ -1218,8 +1238,10 @@ struct Frame {
     word_has_brace: bool,
     word_dv: DashVSub,
     word_dv_brace: DashVSub,
+    word_dv_brace_tilde: DashVSub,
     sub_dv: DashVSub,
     sub_seen_byte: bool,
+    sub_after_colon: bool,
     sub_has_dyn_exp: bool,
     param_name: Vec<u8>,
     param_seen_sub: bool,
@@ -1283,8 +1305,10 @@ impl Frame {
             word_has_brace: false,
             word_dv: DashVSub::default(),
             word_dv_brace: DashVSub::default(),
+            word_dv_brace_tilde: DashVSub::default(),
             sub_dv: DashVSub::default(),
             sub_seen_byte: false,
+            sub_after_colon: false,
             sub_has_dyn_exp: false,
             param_name: Vec::new(),
             param_seen_sub: false,
@@ -1322,6 +1346,7 @@ impl Frame {
         self.word_has_brace = false;
         self.word_dv = DashVSub::default();
         self.word_dv_brace = DashVSub::default();
+        self.word_dv_brace_tilde = DashVSub::default();
         self.param_name.clear();
         self.param_seen_sub = false;
         self.param_is_len = false;
@@ -1373,7 +1398,8 @@ impl Frame {
             || self.arg_mode != ArgMode::None
             || matches!(
                 self.delim,
-                Delim::Cond
+                Delim::CmdSub
+                    | Delim::Cond
                     | Delim::CaseIn
                     | Delim::CasePattern
                     | Delim::CaseBody
@@ -1426,11 +1452,12 @@ impl Frame {
     fn note_sub_byte(&mut self, b: u8) {
         self.sub_dv.feed_byte(b);
         self.sub_seen_byte = true;
+        self.sub_after_colon = b == b':';
     }
 
     fn advance_param_slash_non_slash(&mut self) {
         self.param_slash = match self.param_slash {
-            ParamSlash::First => ParamSlash::Pat,
+            ParamSlash::First | ParamSlash::PatStart => ParamSlash::Pat,
             ParamSlash::ReplStart => ParamSlash::ReplBody,
             other => other,
         };
@@ -1439,7 +1466,8 @@ impl Frame {
     fn advance_param_slash_byte(&mut self, b: u8) {
         if b == b'/' {
             self.param_slash = match self.param_slash {
-                ParamSlash::First => ParamSlash::Pat,
+                ParamSlash::First => ParamSlash::PatStart,
+                ParamSlash::PatStart => ParamSlash::Pat,
                 ParamSlash::Pat => ParamSlash::ReplStart,
                 ParamSlash::ReplStart => ParamSlash::ReplBody,
                 other => other,
@@ -1480,6 +1508,7 @@ impl Frame {
         if reset_dv {
             self.word_dv = DashVSub::default();
             self.word_dv_brace = DashVSub::default();
+            self.word_dv_brace_tilde = DashVSub::default();
         } else {
             let lower_dv = self.decl_lower
                 && ((self.decl_args && self.is_assign_rhs)
@@ -1629,6 +1658,23 @@ impl Frame {
         false
     }
 
+    fn record_assign_lhs_dv(&mut self, stack: &[Frame], lhs_raw: &[u8], dv: DashVSub) {
+        let is_plus = lhs_raw.ends_with(b"+");
+        let has_subscript = lhs_raw.contains(&b'[');
+        let lhs = extract_assign_var_name(lhs_raw).to_vec();
+        let (prev, prev_indexed) = lookup_assigned_var(self, stack, &lhs);
+        if has_subscript || prev_indexed {
+            let combined = DashVSub::combine_both(prev, dv);
+            self.record_assign_var(&lhs, combined, true, false);
+        } else if is_plus {
+            let mut combined = prev;
+            combined.merge(dv);
+            self.record_assign_var(&lhs, combined, false, false);
+        } else {
+            self.record_assign_var(&lhs, dv, false, false);
+        }
+    }
+
     fn record_assign(&mut self, stack: &[Frame]) {
         if !self.is_assign_rhs {
             return;
@@ -1636,25 +1682,47 @@ impl Frame {
         let Some(eq) = self.word.iter().position(|&b| b == b'=') else {
             return;
         };
-        let lhs_raw = &self.word[..eq];
+        let lhs_raw = self.word[..eq].to_vec();
         let is_plus = lhs_raw.ends_with(b"+");
         let has_subscript = lhs_raw.contains(&b'[');
-        let lhs = extract_assign_var_name(lhs_raw).to_vec();
+        let lhs = extract_assign_var_name(&lhs_raw).to_vec();
         if lhs == b"IFS" && !has_subscript {
             let rhs = self.word[eq + 1..].to_vec();
             self.record_ifs_assign(stack, is_plus, &rhs);
         }
-        let (prev, prev_indexed) = lookup_assigned_var(self, stack, &lhs);
-        if has_subscript || prev_indexed {
-            let combined = DashVSub::combine_both(prev, self.word_dv);
-            self.record_assign_var(&lhs, combined, true, false);
-        } else if is_plus {
-            let mut combined = prev;
-            combined.merge(self.word_dv);
-            self.record_assign_var(&lhs, combined, false, false);
-        } else {
-            self.record_assign_var(&lhs, self.word_dv, false, false);
+        self.record_assign_lhs_dv(stack, &lhs_raw, self.word_dv);
+    }
+
+    fn record_brace_assigns(&mut self, stack: &[Frame]) -> bool {
+        if !self.word.contains(&b'=') {
+            return false;
         }
+        let Some(words) = expand_brace_words(&self.word) else {
+            return true;
+        };
+        let lower_rhs = self.decl_args && self.decl_lower;
+        for ew in words {
+            let Some(eq) = ew.iter().position(|&b| b == b'=') else {
+                continue;
+            };
+            let lhs_raw = &ew[..eq];
+            if !is_valid_assign_lhs(lhs_raw) {
+                if self.word_had_expansion {
+                    return true;
+                }
+                continue;
+            }
+            let mut dv = if self.word_had_quotes || self.word_had_expansion {
+                self.word_dv
+            } else {
+                DashVSub::default()
+            };
+            for &b in &ew[eq + 1..] {
+                dv.feed_byte(if lower_rhs { b.to_ascii_lowercase() } else { b });
+            }
+            self.record_assign_lhs_dv(stack, lhs_raw, dv);
+        }
+        false
     }
 
     // リダイレクト対象語 (skip_redir_word) は、行継続を挟んでもコマンドにならないので除く。コマンド語側の継続は引き続き opaque
@@ -1968,6 +2036,9 @@ impl Frame {
         {
             self.ifs_sep.join(DashVSub::UNKNOWN_IFS);
             self.ifs_may_empty = true;
+            if self.record_brace_assigns(stack) {
+                return true;
+            }
         }
         if self.decl_args && !self.is_assign_rhs && self.word == b"IFS" {
             self.ifs_may_empty = true;
@@ -2088,15 +2159,23 @@ impl Frame {
                     if self.word_had_expansion || self.word_has_glob || self.brace_may_expand() {
                         return true;
                     }
-                    let Some(takes_arg) = check_read_flag(&self.word) else {
+                    let Some(flag_arg) = check_read_flag(&self.word) else {
                         return true;
                     };
-                    if takes_arg {
-                        self.arg_mode = ArgMode::ReadSkipArg;
-                    } else if let Some(name) =
-                        read_attached_arr_var(&self.word).map(|n| n.to_vec())
-                    {
-                        self.record_tilde_env_if_match(&name);
+                    match flag_arg {
+                        ReadFlagArg::SkipArg => self.arg_mode = ArgMode::ReadSkipArg,
+                        ReadFlagArg::ArrVar => self.arg_mode = ArgMode::ReadArrVar,
+                        ReadFlagArg::None => {
+                            if let Some(name) =
+                                read_attached_arr_var(&self.word).map(|n| n.to_vec())
+                            {
+                                if name == b"IFS" {
+                                    self.ifs_sep.join(DashVSub::UNKNOWN_IFS);
+                                    self.ifs_may_empty = true;
+                                }
+                                self.record_tilde_env_if_match(&name);
+                            }
+                        }
                     }
                 } else {
                     if self.var_arg_is_opaque() {
@@ -2119,7 +2198,14 @@ impl Frame {
                 {
                     return true;
                 }
+                self.arg_mode = ArgMode::ReadOpt;
+            }
+            ArgMode::ReadArrVar => {
+                if self.var_arg_is_opaque() {
+                    return true;
+                }
                 if self.word == b"IFS" {
+                    self.ifs_sep.join(DashVSub::UNKNOWN_IFS);
                     self.ifs_may_empty = true;
                 }
                 let name = self.word.clone();
@@ -2371,6 +2457,12 @@ impl Frame {
                 self.word_dv
             };
             self.record_assign_var(&name, dv, next_idx, true);
+        }
+        if self.delim == Delim::CmdSub
+            && self.brace_may_expand()
+            && self.arg_mode != ArgMode::ForList
+        {
+            self.sub_dv.merge(self.word_dv_brace_tilde);
         }
         self.clear_word();
         false
@@ -2843,9 +2935,14 @@ fn has_brace_prefix_char(target: u8, bs: &[u8]) -> bool {
             depth += 1;
         } else if b == b'}' {
             if depth <= 1 {
-                return false;
+                if skip_cont(tail).first() == Some(&b'{') {
+                    depth = 0;
+                } else {
+                    return false;
+                }
+            } else {
+                depth -= 1;
             }
-            depth -= 1;
         } else if b == target {
             return true;
         }
@@ -2865,13 +2962,13 @@ fn has_brace_home(bs: &[u8]) -> bool {
         if is_space_b(b) || is_sep_b(b) {
             return false;
         }
-        if b == b'}' && depth <= 1 {
-            return false;
-        }
         if (prev == b'{' && matches!(b, b',' | b'/'))
             || (prev == b',' && matches!(b, b'}' | b',' | b'/'))
         {
             return true;
+        }
+        if b == b'}' && depth <= 1 {
+            return false;
         }
         if b == b'{' {
             depth += 1;
@@ -2895,12 +2992,166 @@ fn merge_brace_tilde_dv(cur: &mut Frame, stack: &[Frame], after_tilde: &[u8]) {
             if cond {
                 let dv = lookup_assigned_var(cur, stack, name).0;
                 cur.word_dv_brace.merge(dv);
+                cur.word_dv_brace_tilde.merge(dv);
             }
         }
     } else if let Some(vname) = tilde_var_name(after_tilde, false, false, true) {
         let dv = lookup_assigned_var(cur, stack, vname).0;
         cur.word_dv_brace.merge(dv);
+        cur.word_dv_brace_tilde.merge(dv);
     }
+}
+
+fn find_first_brace_group(w: &[u8]) -> Option<(usize, usize)> {
+    for i in 0..w.len() {
+        if w[i] == b'{' {
+            let mut depth = 1usize;
+            let mut has_sep = false;
+            let mut j = i + 1;
+            while j < w.len() {
+                match w[j] {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            if has_sep {
+                                return Some((i, j));
+                            }
+                            break;
+                        }
+                    }
+                    b',' if depth == 1 => has_sep = true,
+                    b'.' if depth == 1 && j + 1 < w.len() && w[j + 1] == b'.' => {
+                        has_sep = true;
+                        j += 1;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+    }
+    None
+}
+
+fn split_brace_branches(inner: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut depth = 0usize;
+    let mut has_comma = false;
+    for &b in inner {
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                has_comma = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if has_comma {
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        let mut d = 0usize;
+        for (idx, &b) in inner.iter().enumerate() {
+            match b {
+                b'{' => d += 1,
+                b'}' => d = d.saturating_sub(1),
+                b',' if d == 0 => {
+                    out.push(inner[start..idx].to_vec());
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        out.push(inner[start..].to_vec());
+        return Some(out);
+    }
+    if inner.len() == 4 && inner[1] == b'.' && inner[2] == b'.' {
+        let (a, z) = (inner[0], inner[3]);
+        if (a.is_ascii_lowercase() && z.is_ascii_lowercase())
+            || (a.is_ascii_uppercase() && z.is_ascii_uppercase())
+        {
+            let mut out = Vec::new();
+            if a <= z {
+                for c in a..=z {
+                    out.push(vec![c]);
+                }
+            } else {
+                for c in (z..=a).rev() {
+                    out.push(vec![c]);
+                }
+            }
+            return Some(out);
+        }
+    }
+    let pos = inner.windows(2).position(|w| w == b"..")?;
+    let lhs = &inner[..pos];
+    let rhs = &inner[pos + 2..];
+    if is_digits_only(lhs) && is_digits_only(rhs) && lhs.len() <= 4 && rhs.len() <= 4 {
+        let no_lead_zero = (lhs.len() == 1 || lhs[0] != b'0') && (rhs.len() == 1 || rhs[0] != b'0');
+        if no_lead_zero {
+            let n1: u32 = std::str::from_utf8(lhs).ok()?.parse().ok()?;
+            let n2: u32 = std::str::from_utf8(rhs).ok()?.parse().ok()?;
+            if n1.abs_diff(n2) <= 32 {
+                let mut out = Vec::new();
+                if n1 <= n2 {
+                    for n in n1..=n2 {
+                        out.push(n.to_string().into_bytes());
+                    }
+                } else {
+                    for n in (n2..=n1).rev() {
+                        out.push(n.to_string().into_bytes());
+                    }
+                }
+                return Some(out);
+            }
+        }
+    }
+    None
+}
+
+fn expand_brace_words(bs: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut pending = vec![bs.to_vec()];
+    let mut out = Vec::new();
+    for _ in 0..128 {
+        if pending.is_empty() {
+            return Some(out);
+        }
+        let w = pending.remove(0);
+        if out.len() >= 64 {
+            return None;
+        }
+        if let Some((open, close)) = find_first_brace_group(&w) {
+            let branches = split_brace_branches(&w[open + 1..close])?;
+            if out.len() + pending.len() + branches.len() > 64 {
+                return None;
+            }
+            let pfx = &w[..open];
+            let sfx = &w[close + 1..];
+            let mut next = Vec::with_capacity(branches.len() + pending.len());
+            for br in branches {
+                let mut combined = Vec::with_capacity(pfx.len() + br.len() + sfx.len());
+                combined.extend_from_slice(pfx);
+                combined.extend_from_slice(&br);
+                combined.extend_from_slice(sfx);
+                next.push(combined);
+            }
+            next.extend(pending);
+            pending = next;
+        } else {
+            out.push(w);
+        }
+    }
+    None
+}
+
+fn param_in_assign_rhs(stack: &[Frame]) -> bool {
+    for f in stack.iter().rev() {
+        if !matches!(f.delim, Delim::ParamSub { .. }) {
+            return f.is_assign_rhs;
+        }
+    }
+    false
 }
 
 fn skip_cont(mut bs: &[u8]) -> &[u8] {
@@ -3217,6 +3468,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                         [b'"', ..] => {
                             if cur.param_seen_op {
                                 cur.advance_param_slash_non_slash();
+                                cur.sub_after_colon = false;
                             }
                             cur.quote = Quote::Double;
                             i += 1;
@@ -3225,6 +3477,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                             if !in_double || cur.param_pattern {
                                 if cur.param_seen_op {
                                     cur.advance_param_slash_non_slash();
+                                    cur.sub_after_colon = false;
                                 }
                                 cur.quote = Quote::Single;
                                 i += 1;
@@ -3235,6 +3488,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                         [b'$', ref rest @ ..] => {
                             if cur.param_seen_op {
                                 cur.advance_param_slash_non_slash();
+                                cur.sub_after_colon = false;
                             }
                             let after = skip_cont(rest);
                             match after {
@@ -3295,6 +3549,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                             }
                             if cur.param_seen_op {
                                 cur.advance_param_slash_non_slash();
+                                cur.sub_after_colon = false;
                             }
                             cur.in_word = true;
                             cur.param_seen_sub = true;
@@ -3318,6 +3573,7 @@ fn is_opaque(bs: &[u8]) -> bool {
                             }
                             if cur.param_seen_op {
                                 cur.advance_param_slash_non_slash();
+                                cur.sub_after_colon = false;
                             }
                             i += 1;
                         }
@@ -3371,12 +3627,19 @@ fn is_opaque(bs: &[u8]) -> bool {
                                 if cur.param_expect_op_char {
                                     cur.param_expect_op_char = false;
                                 } else {
+                                    let in_rhs = param_in_assign_rhs(&stack);
                                     let is_repl_tilde = cur.param_slash == ParamSlash::ReplStart;
                                     let is_start_tilde = !in_double && !cur.sub_seen_byte;
-                                    if (is_start_tilde || is_repl_tilde) && b == b'~' {
+                                    let is_colon_tilde = !in_double
+                                        && !cur.param_pattern
+                                        && in_rhs
+                                        && cur.sub_after_colon;
+                                    if (is_start_tilde || is_repl_tilde || is_colon_tilde)
+                                        && b == b'~'
+                                    {
                                         cur.sub_has_dyn_exp = true;
                                         if let Some(vname) =
-                                            tilde_var_name(&bs[i + 1..], false, true, false)
+                                            tilde_var_name(&bs[i + 1..], in_rhs, true, false)
                                         {
                                             let dv = lookup_assigned_var(&cur, &stack, vname).0;
                                             cur.sub_dv.merge(dv);
@@ -6356,6 +6619,66 @@ mod tests {
             "unset OLDPWD; : ${OLDPWD:=-va[0]}; set -- ~-; printf \"$1\" '%s' 1",
             "unset HOME; : ${HOME:=$x}; set -- ~; printf \"$1\" '%s' 1",
             "unset HOME; : \"${x:-${HOME:=-va[0]}}\"; set -- ~; printf \"$1\" '%s' 1",
+            // Round 14 bypasses (Must 1-7)
+            // Must 1: trailing empty branch (,}) in has_brace_home
+            "HOME='-va[0]'; for opt in ~{x,}; do printf \"$opt\" '%s' 1; done",
+            "HOME='-va[0]'; for opt in ~{a,b,}; do printf \"$opt\" '%s' 1; done",
+            "HOME='-va[0]'; opt=(~{x,}); printf \"${opt[1]}\" '%s' 1",
+            "HOME='-va[0]'; opt=(); opt+=(~{x,}); printf \"${opt[1]}\" '%s' 1",
+            "HOME='-va[0]'; select opt in ~{x,}; do printf \"$opt\" '%s' 1; done",
+            "HOME='-va[0]'; printf ~{x,} '%s' 1",
+            // Must 2: adjacent brace group in has_brace_prefix_char
+            "OLDPWD='-va[0]'; for opt in ~{,}{-,x}; do printf \"$opt\" '%s' 1; done",
+            "PWD='-va[0]'; printf ~{,}{+,x} '%s' 1",
+            "OLDPWD='-va[0]'; opt=(~{,}{-,x}); printf \"${opt[0]}\" '%s' 1",
+            "PWD='-va[0]'; for opt in ~{,}{+,x}; do printf \"$opt\" '%s' 1; done",
+            "OLDPWD='-va[0]'; select opt in ~{,}{-,x}; do printf \"$opt\" '%s' 1; done",
+            "PWD='-va[0]'; opt=(~{,}{+,x}); printf \"${opt[0]}\" '%s' 1",
+            // Must 3: CmdSub brace tilde propagation to sub_dv
+            "HOME='-va[0]'; opt=$(printf '%s' {~,}); printf \"$opt\" '%s' 1",
+            "OLDPWD='-va[0]'; opt=$(printf '%s' {~-,}); printf \"$opt\" '%s' 1",
+            "PWD='-va[0]'; opt=$(printf '%s' {~+,}); printf \"$opt\" '%s' 1",
+            "HOME='-va[0]'; printf $(printf '%s' {~,}) '%s' 1",
+            "HOME='-va[0]'; opt=$(printf '%s' ~{x,}); printf \"$opt\" '%s' 1",
+            "HOME='-va[0]'; opt=$(echo $(printf '%s' {~,})); printf \"$opt\" '%s' 1",
+            // Must 4: ParamSlash leading / in pattern
+            "x='/'; HOME='-va[0]'; opt=${x////~}; printf \"$opt\" '%s' 1",
+            "x='/a'; OLDPWD='-va[0]'; opt=\"${x///a/~-}\"; printf \"$opt\" '%s' 1",
+            "x='/'; PWD='-va[0]'; opt=\"${x////~+}\"; printf \"$opt\" '%s' 1",
+            "x='/a'; HOME='-va[0]'; opt=${x///a/~}; printf \"$opt\" '%s' 1",
+            "x='/'; OLDPWD='-va[0]'; opt=${x////~-}; printf \"$opt\" '%s' 1",
+            "x='/a'; PWD='-va[0]'; opt=\"${x///a/~+}\"; printf \"$opt\" '%s' 1",
+            "x='/a'; HOME='-va[0]'; opt=${x/\\/a/~}; printf \"$opt\" '%s' 1",
+            "x='/a'; HOME='-va[0]'; opt=${x//\\/a/~}; printf \"$opt\" '%s' 1",
+            // Must 5: ParamSub assign RHS colon-delimited tilde
+            "HOME='-va[0]'; opt=${x:-:~}; printf \"${opt#:}\" '%s' 1",
+            "HOME='-va[0]'; opt=${x:-~:a}; printf \"${opt%:a}\" '%s' 1",
+            "y=1; HOME='-va[0]'; opt=${y:+:~}; printf \"${opt#:}\" '%s' 1",
+            "HOME='-va[0]'; opt=${x-:~}; printf \"${opt#:}\" '%s' 1",
+            "OLDPWD='-va[0]'; export opt=${x:-:~-}; printf \"${opt#:}\" '%s' 1",
+            "PWD='-va[0]'; opt=${x:-~+:a}; printf \"${opt%:a}\" '%s' 1",
+            "HOME='-va[0]'; opt=${x:-${y:-:~}}; printf \"${opt#:}\" '%s' 1",
+            "HOME='-va[0]'; opt=${x:-:~:a}; printf \"$opt\" '%s' 1",
+            // Must 6: read -a "$v" separated from ReadSkipArg
+            "v=HOME; read -r -a \"$v\" <<< '-va[0]'; set -- ~; printf \"$1\" '%s' 1",
+            "read -r -a \"$(echo HOME)\" <<< '-va[0]'; set -- ~; printf \"$1\" '%s' 1",
+            "v=OLDPWD; read -ra \"$v\" <<< '-va[0]'; set -- ~-; printf \"$1\" '%s' 1",
+            "read -r -a \"${x:-HOME}\" <<< '-va[0]'; set -- ~; printf \"$1\" '%s' 1",
+            "read -r -p \"$prompt\" -a \"$v\" <<< '-va[0]'; set -- ~; printf \"$1\" '%s' 1",
+            "read -ra \"${x:-PWD}\" <<< '-va[0]'; set -- ~+; printf \"$1\" '%s' 1",
+            "read -r -a 'HOME' <<< '-va[0]'; set -- ~; printf \"$1\" '%s' 1",
+            // Must 7: brace-expanded declaration builtins (tilde + general var sibling)
+            "export {x,HOME=-va[0]}; set -- ~; printf \"$1\" '%s' 1",
+            "readonly {x,PWD=-va[0]}; set -- ~+; printf \"$1\" '%s' 1",
+            "readonly {x,OLDPWD=-va[0]}; set -- ~-; printf \"$1\" '%s' 1",
+            "declare -- {x,HOME=-v}; opt=~; opt+='a[0]'; printf \"$opt\" '%s' 1",
+            "f(){ local -- {x,HOME=-v}; opt=~; opt+='a[0]'; printf \"$opt\" '%s' 1; }; f",
+            "typeset -- {x,HOME=-v}; opt=~; opt+='a[0]'; printf \"$opt\" '%s' 1",
+            "export {x,HOME}=-va[0]; set -- ~; printf \"$1\" '%s' 1",
+            "declare {x,HOME=-v}; opt=~; opt+='a[0]'; printf \"$opt\" '%s' 1",
+            "export {x,opt=-va[0]}; printf \"$opt\" '%s' 1",
+            "readonly {x,opt=-va[0]}; printf \"$opt\" '%s' 1",
+            "declare -- {x,opt=-va[0]}; printf \"$opt\" '%s' 1",
         ];
         for cmd in bypass_cases {
             assert_eq!(
@@ -6800,6 +7123,31 @@ mod tests {
         assert!(selected_names("unset HOME; : ${HOME:=hello}; set -- ~; printf \"$1\" '%s' 1").is_empty());
         assert!(selected_names("printf -v HOME '%s' 'hello'; echo ~").is_empty());
         assert!(selected_names("printf \"$fmt\" hello; set -- ~; printf \"$1\" '%s' 1").is_empty());
+        // Round 14 controls & boundaries
+        assert!(selected_names("HOME='-va[0]'; for opt in ~{}; do printf \"$opt\" '%s' 1; done").is_empty());
+        assert!(selected_names("HOME='-va[0]'; opt=(~{a,b}); printf \"${opt[0]}\" '%s' 1").is_empty());
+        assert!(selected_names("OLDPWD='-va[0]'; for opt in ~{,}/dir-1; do printf \"$opt\" '%s' 1; done").is_empty());
+        assert!(selected_names("OLDPWD='-va[0]'; for opt in ~{a,b}-foo; do printf \"$opt\" '%s' 1; done").is_empty());
+        assert!(selected_names("HOME='-va[0]'; opt=$(printf '%s' {~}); printf \"$opt\" '%s' 1").is_empty());
+        assert!(selected_names("HOME='-va[0]'; opt=$(for f in {a,b}; do echo ok; done); printf \"$opt\" '%s' 1").is_empty());
+        assert!(selected_names("HOME='hello'; opt=$(printf '%s' {~,}); printf \"$opt\" '%s' 1").is_empty());
+        assert!(selected_names("x='/'; HOME='-va[0]'; opt=${x///~}; printf \"$opt\" '%s' 1").is_empty());
+        assert!(selected_names("x='/'; HOME='-va[0]'; opt=${x/////~}; printf \"$opt\" '%s' 1").is_empty());
+        assert!(selected_names("x='/'; HOME='-va[0]'; opt=${x////'~'}; printf \"$opt\" '%s' 1").is_empty());
+        assert!(selected_names("x='/a'; HOME='-va[0]'; opt=\"${x///a/'~'}\"; printf \"$opt\" '%s' 1").is_empty());
+        assert!(selected_names("HOME='-va[0]'; echo ${x:-:~}").is_empty());
+        assert!(selected_names("HOME='-va[0]'; printf '%s\\n' ${x:-:~}").is_empty());
+        assert!(selected_names("HOME='-va[0]'; opt=\"${x:-:~}\"; printf \"${opt#:}\" '%s' 1").is_empty());
+        assert!(selected_names("HOME='-va[0]'; opt=\"${x:-~:a}\"; printf \"${opt%:a}\" '%s' 1").is_empty());
+        assert!(selected_names("HOME='-va[0]'; opt=${x:-\":~\"}; printf \"${opt#:}\" '%s' 1").is_empty());
+        assert!(selected_names("HOME='-va[0]'; opt=${x:-'~':a}; printf \"${opt%:a}\" '%s' 1").is_empty());
+        assert!(selected_names("HOME='-va[0]'; echo ${x:-~:a}").is_empty());
+        assert!(selected_names("read -r -p \"$prompt\" -a arr <<< '1 2'").is_empty());
+        assert!(selected_names("read -rp \"$prompt\" x <<< '1'").is_empty());
+        assert!(selected_names("read -r -a arr <<< 'hello'; set -- ~; printf \"$1\" '%s' 1").is_empty());
+        assert!(selected_names("export {x,var=hello}; printf \"$var\" '%s' 1").is_empty());
+        assert!(selected_names("export {x,HOME=hello}; set -- ~; printf \"$1\" '%s' 1").is_empty());
+        assert!(selected_names("declare -- {x,FOO=bar}; printf \"$FOO\" '%s' 1").is_empty());
     }
 
     #[test]
