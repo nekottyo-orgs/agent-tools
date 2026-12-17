@@ -645,14 +645,18 @@ fn printf_flag(
     has_bracket: bool,
     brace_may_expand: bool,
 ) -> Option<(bool, ArgMode)> {
-    if word == b"--" {
+    let may_expand = had_expansion || has_glob || has_bracket || brace_may_expand;
+    if word == b"--" && !may_expand {
         return Some((false, ArgMode::None));
     }
-    if !word.starts_with(b"-") || word.len() <= 1 {
+    if !word.starts_with(b"-") {
         return None;
     }
-    if had_expansion || has_glob || has_bracket || brace_may_expand {
+    if may_expand {
         return Some((true, ArgMode::PrintfOpt));
+    }
+    if word.len() <= 1 {
+        return None;
     }
     if word == b"-v" {
         Some((false, ArgMode::PrintfVar))
@@ -874,6 +878,7 @@ enum Delim {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArgMode {
     None,
+    Assign,
     PrintfOpt,
     PrintfVar,
     PrintfMaybe,
@@ -1045,6 +1050,67 @@ fn next_io_var_sub(in_word: bool, b: u8, quoted: bool, state: IoVarSub) -> IoVar
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct DashVSub {
+    dash: bool,
+    v: bool,
+    bracket: bool,
+    dash_v: bool,
+    v_bracket: bool,
+    dash_v_bracket: bool,
+}
+
+impl DashVSub {
+    fn is_empty(self) -> bool {
+        !self.dash && !self.v && !self.bracket
+    }
+
+    fn feed_byte(&mut self, b: u8) {
+        match b {
+            b'-' => self.dash = true,
+            b'v' => {
+                self.dash_v |= self.dash;
+                self.v = true;
+            }
+            b'[' => {
+                self.dash_v_bracket |= self.dash_v;
+                self.v_bracket |= self.v;
+                self.bracket = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.dash_v_bracket |= other.dash_v_bracket
+            || (self.dash_v && other.bracket)
+            || (self.dash && other.v_bracket);
+        self.dash_v |= other.dash_v || (self.dash && other.v);
+        self.v_bracket |= other.v_bracket || (self.v && other.bracket);
+        self.dash |= other.dash;
+        self.v |= other.v;
+        self.bracket |= other.bracket;
+    }
+
+    fn join(&mut self, other: Self) {
+        self.dash |= other.dash;
+        self.v |= other.v;
+        self.bracket |= other.bracket;
+        self.dash_v |= other.dash_v;
+        self.v_bracket |= other.v_bracket;
+        self.dash_v_bracket |= other.dash_v_bracket;
+    }
+
+    fn combine_both(a: Self, b: Self) -> Self {
+        let mut ab = a;
+        ab.merge(b);
+        let mut ba = b;
+        ba.merge(a);
+        ab.join(ba);
+        ab
+    }
+}
+
 struct Frame {
     delim: Delim,
     quote: Quote,
@@ -1084,17 +1150,14 @@ struct Frame {
     word_has_glob: bool,
     word_has_bracket: bool,
     word_has_brace: bool,
-    word_exp_dash_v: bool,
-    word_exp_bracket: bool,
-    sub_last_dash: bool,
-    sub_has_dash_v: bool,
-    sub_has_bracket: bool,
+    word_dv: DashVSub,
+    sub_dv: DashVSub,
     param_name: Vec<u8>,
     param_seen_sub: bool,
     param_is_len: bool,
     param_expect_op_char: bool,
-    assign_dash_v: Vec<Vec<u8>>,
-    assign_bracket: Vec<Vec<u8>>,
+    arr_name: Vec<u8>,
+    assign_vars: Vec<(Vec<u8>, DashVSub)>,
     pending_heredocs: Vec<Heredoc>,
 }
 
@@ -1134,17 +1197,14 @@ impl Frame {
             word_has_glob: false,
             word_has_bracket: false,
             word_has_brace: false,
-            word_exp_dash_v: false,
-            word_exp_bracket: false,
-            sub_last_dash: false,
-            sub_has_dash_v: false,
-            sub_has_bracket: false,
+            word_dv: DashVSub::default(),
+            sub_dv: DashVSub::default(),
             param_name: Vec::new(),
             param_seen_sub: false,
             param_is_len: false,
             param_expect_op_char: false,
-            assign_dash_v: Vec::new(),
-            assign_bracket: Vec::new(),
+            arr_name: Vec::new(),
+            assign_vars: Vec::new(),
             pending_heredocs: Vec::new(),
         }
     }
@@ -1160,9 +1220,7 @@ impl Frame {
         self.word_has_glob = false;
         self.word_has_bracket = false;
         self.word_has_brace = false;
-        self.word_exp_dash_v = false;
-        self.word_exp_bracket = false;
-        self.sub_last_dash = false;
+        self.word_dv = DashVSub::default();
         self.param_name.clear();
         self.param_seen_sub = false;
         self.param_is_len = false;
@@ -1243,13 +1301,7 @@ impl Frame {
     }
 
     fn note_sub_byte(&mut self, b: u8) {
-        if b == b'v' && self.sub_last_dash {
-            self.sub_has_dash_v = true;
-        }
-        if b == b'[' {
-            self.sub_has_bracket = true;
-        }
-        self.sub_last_dash = b == b'-';
+        self.sub_dv.feed_byte(b);
     }
 
     fn add_word_byte(&mut self, b: u8, quoted: bool) {
@@ -1260,14 +1312,26 @@ impl Frame {
             // wrapper のオプション引数は代入語ではない (`env -u A=$(…)` は引数位置の展開で語分割される)
             && !self.skip_wrapper_arg
             && is_valid_assign_lhs(&self.word);
-        if self.delim == Delim::ArrayAssign {
-            self.arr_sub = next_arr_sub(self.in_word, b, quoted, self.arr_sub);
-        }
+        let next_sub = if self.delim == Delim::ArrayAssign {
+            next_arr_sub(self.in_word, b, quoted, self.arr_sub)
+        } else {
+            self.arr_sub
+        };
+        let reset_dv = (is_eq && self.delim != Delim::ArrayAssign)
+            || (self.delim == Delim::ArrayAssign
+                && next_sub == ArrSub::Done
+                && self.arr_sub != ArrSub::Done);
+        self.arr_sub = next_sub;
         self.io_var_sub = next_io_var_sub(self.in_word, b, quoted, self.io_var_sub);
         if matches!(self.delim, Delim::CmdSub)
             || (matches!(self.delim, Delim::ParamSub { .. }) && self.param_seen_op)
         {
             self.note_sub_byte(b);
+        }
+        if reset_dv {
+            self.word_dv = DashVSub::default();
+        } else {
+            self.word_dv.feed_byte(b);
         }
         let keep_word = self.keep_word();
         self.in_word = true;
@@ -1278,7 +1342,22 @@ impl Frame {
         self.is_assign_rhs |= is_eq;
     }
 
-    fn record_assign(&mut self) {
+    fn record_assign_var(&mut self, name: &[u8], dv: DashVSub, use_merge: bool) {
+        if name.is_empty() || dv.is_empty() {
+            return;
+        }
+        if let Some((_, existing)) = self.assign_vars.iter_mut().find(|(k, _)| k.as_slice() == name) {
+            if use_merge {
+                existing.merge(dv);
+            } else {
+                existing.join(dv);
+            }
+        } else {
+            self.assign_vars.push((name.to_vec(), dv));
+        }
+    }
+
+    fn record_assign(&mut self, stack: &[Frame]) {
         if !self.is_assign_rhs {
             return;
         }
@@ -1286,15 +1365,14 @@ impl Frame {
             return;
         };
         let lhs_raw = &self.word[..eq];
-        let lhs = lhs_raw.strip_suffix(b"+").unwrap_or(lhs_raw);
-        let rhs = &self.word[eq + 1..];
-        let has_dash_v = self.word_exp_dash_v || rhs.windows(2).any(|w| w == b"-v");
-        let has_bracket = self.word_exp_bracket || rhs.contains(&b'[');
-        if has_dash_v && !self.assign_dash_v.iter().any(|v| v.as_slice() == lhs) {
-            self.assign_dash_v.push(lhs.to_vec());
-        }
-        if has_bracket && !self.assign_bracket.iter().any(|v| v.as_slice() == lhs) {
-            self.assign_bracket.push(lhs.to_vec());
+        let is_plus = lhs_raw.ends_with(b"+");
+        let lhs = extract_assign_var_name(lhs_raw).to_vec();
+        if is_plus {
+            let mut combined = lookup_assigned_var(self, stack, &lhs);
+            combined.merge(self.word_dv);
+            self.record_assign_var(&lhs, combined, false);
+        } else {
+            self.record_assign_var(&lhs, self.word_dv, false);
         }
     }
 
@@ -1404,7 +1482,7 @@ impl Frame {
                         return true;
                     }
                 }
-                self.record_assign();
+                self.record_assign(stack);
                 self.clear_word();
                 return false;
             }
@@ -1518,6 +1596,7 @@ impl Frame {
                 b"unset" => ArgMode::UnsetOpt,
                 b"test" | b"[" => ArgMode::Test,
                 b"wait" => ArgMode::WaitOpt,
+                b"export" | b"readonly" => ArgMode::Assign,
                 _ => ArgMode::None,
             };
             self.clear_word();
@@ -1598,7 +1677,7 @@ impl Frame {
             }
         }
         match self.arg_mode {
-            ArgMode::None => {}
+            ArgMode::None | ArgMode::Assign => {}
             ArgMode::PrintfOpt => {
                 if let Some((opaque, next)) = printf_flag(
                     &self.word,
@@ -1617,7 +1696,9 @@ impl Frame {
                     || self.brace_may_expand()
                 {
                     if self.word_has_glob
-                        || (self.word_exp_dash_v && self.word_exp_bracket)
+                        || self.word_dv.dash_v_bracket
+                        || (self.word_has_bracket
+                            && self.word.iter().filter(|&&b| b == b'[').count() >= 2)
                         || ((self.word_had_expansion || self.brace_may_expand())
                             && self.word.contains(&b'['))
                     {
@@ -1824,8 +1905,11 @@ impl Frame {
                 self.find_skip_args = find_value_args(&self.word);
             }
         }
-        if self.decl_args && self.is_assign_rhs {
-            self.record_assign();
+        if (self.decl_args || self.arg_mode == ArgMode::Assign) && self.is_assign_rhs {
+            self.record_assign(stack);
+        } else if self.delim == Delim::ArrayAssign && !self.arr_name.is_empty() {
+            let name = self.arr_name.clone();
+            self.record_assign_var(&name, self.word_dv, true);
         }
         self.clear_word();
         false
@@ -1848,41 +1932,39 @@ impl Frame {
     }
 }
 
-fn lookup_assigned_var(cur: &Frame, stack: &[Frame], name: &[u8]) -> (bool, bool) {
-    let mut dash_v = false;
-    let mut bracket = false;
-    for f in std::iter::once(cur).chain(stack.iter()) {
-        dash_v |= f.assign_dash_v.iter().any(|v| v.as_slice() == name);
-        bracket |= f.assign_bracket.iter().any(|v| v.as_slice() == name);
+fn extract_assign_var_name(lhs_raw: &[u8]) -> &[u8] {
+    let no_plus = lhs_raw.strip_suffix(b"+").unwrap_or(lhs_raw);
+    match no_plus.iter().position(|&b| b == b'[') {
+        Some(pos) => &no_plus[..pos],
+        None => no_plus,
     }
-    (dash_v, bracket)
+}
+
+fn lookup_assigned_var(cur: &Frame, stack: &[Frame], name: &[u8]) -> DashVSub {
+    let mut acc = DashVSub::default();
+    for f in stack.iter().chain(std::iter::once(cur)) {
+        if let Some((_, dv)) = f.assign_vars.iter().find(|(k, _)| k.as_slice() == name) {
+            acc.join(*dv);
+        }
+    }
+    acc
 }
 
 fn note_dollar_var(cur: &mut Frame, stack: &[Frame], after: &[u8], in_sub_body: bool) {
-    if cur.assign_dash_v.is_empty()
-        && cur.assign_bracket.is_empty()
-        && stack
-            .iter()
-            .all(|f| f.assign_dash_v.is_empty() && f.assign_bracket.is_empty())
-    {
+    if cur.assign_vars.is_empty() && stack.iter().all(|f| f.assign_vars.is_empty()) {
         return;
     }
     let name = read_ident(after);
     if name.is_empty() {
         return;
     }
-    let (dv, br) = lookup_assigned_var(cur, stack, &name);
-    if dv {
-        cur.word_exp_dash_v = true;
-        if in_sub_body {
-            cur.sub_has_dash_v = true;
-        }
+    let dv = lookup_assigned_var(cur, stack, &name);
+    if dv.is_empty() {
+        return;
     }
-    if br {
-        cur.word_exp_bracket = true;
-        if in_sub_body {
-            cur.sub_has_bracket = true;
-        }
+    cur.word_dv.merge(dv);
+    if in_sub_body {
+        cur.sub_dv.merge(dv);
     }
 }
 
@@ -1895,32 +1977,26 @@ fn pop_frame(cur: Frame, stack: &mut Vec<Frame>) -> Frame {
             );
             let is_sub = matches!(cur.delim, Delim::CmdSub | Delim::ParamSub { .. });
             if is_sub {
-                let (var_dv, var_br) = if matches!(cur.delim, Delim::ParamSub { .. })
+                let var_dv = if matches!(cur.delim, Delim::ParamSub { .. })
                     && !cur.param_name.is_empty()
                 {
                     lookup_assigned_var(&parent, stack, &cur.param_name)
                 } else {
-                    (false, false)
+                    DashVSub::default()
                 };
-                let dv = cur.sub_has_dash_v || var_dv;
-                let br = cur.sub_has_bracket || var_br;
-                parent.word_exp_dash_v |= dv;
-                parent.word_exp_bracket |= br;
+                let dv = if matches!(cur.delim, Delim::ParamSub { .. }) {
+                    DashVSub::combine_both(var_dv, cur.sub_dv)
+                } else {
+                    cur.sub_dv
+                };
+                parent.word_dv.merge(dv);
                 if matches!(parent.delim, Delim::CmdSub | Delim::ParamSub { .. }) {
-                    parent.sub_has_dash_v |= dv;
-                    parent.sub_has_bracket |= br;
+                    parent.sub_dv.merge(dv);
                 }
             }
-            if cur.delim == Delim::CaseBody {
-                for v in cur.assign_dash_v {
-                    if !parent.assign_dash_v.iter().any(|x| x == &v) {
-                        parent.assign_dash_v.push(v);
-                    }
-                }
-                for v in cur.assign_bracket {
-                    if !parent.assign_bracket.iter().any(|x| x == &v) {
-                        parent.assign_bracket.push(v);
-                    }
+            if cur.delim == Delim::CaseBody || cur.delim == Delim::ArrayAssign {
+                for (name, dv) in cur.assign_vars {
+                    parent.record_assign_var(&name, dv, false);
                 }
             }
             parent.in_word |= is_exp;
@@ -2119,9 +2195,11 @@ fn handle_open_paren(cur: &mut Frame, stack: &mut Vec<Frame>) -> bool {
         if cur.decl_int {
             return true;
         }
+        let arr_name = extract_assign_var_name(cur.word.strip_suffix(b"=").unwrap_or(&cur.word)).to_vec();
         cur.clear_word();
         cur.decl_cmd = false;
         cur.push_frame_carry_heredocs(stack, Delim::ArrayAssign);
+        cur.arr_name = arr_name;
         return false;
     }
     if cur.delim == Delim::CasePattern {
@@ -5085,6 +5163,31 @@ mod tests {
             "printf {-va*,x} '%s' 1",
             "printf $'-va[0]' '%s' 1",
             "printf $'\\x2dva[0]' '%s' 1",
+            // Round 4 must 1: `-` + 展開断片
+            "printf -$(echo va[0]) '%s' 1",
+            "printf -${opt:-va[0]} '%s' 1",
+            "x='va[0]'; printf -${x} '%s' 1",
+            "x='va[0]'; printf -\"${x}\" '%s' 1",
+            "printf '-'${opt:-va[0]} '%s' 1",
+            "printf $'-'$(echo va[0]) '%s' 1",
+            "printf -${x} '%s' 1",
+            "printf --$(echo va[0]) '%s' 1",
+            // Round 4 must 2: 分割代入・+=・別断片・ArrayAssign・export・readonly・bracket-only glob
+            "a='-'; b='va[0]'; printf \"$a$b\" '%s' 1",
+            "opt='-'; opt+='va[0]'; printf \"$opt\" '%s' 1",
+            "printf $(echo -)$(echo va[0]) '%s' 1",
+            "printf ${x:--}${y:-va[0]} '%s' 1",
+            "printf \"$(printf -; printf va[0])\" '%s' 1",
+            "opt=('-va[x]'); printf \"$opt\" '%s' 1",
+            "export opt='-va[x]'; printf \"$opt\" '%s' 1",
+            "readonly opt='-va[x]'; printf \"$opt\" '%s' 1",
+            "printf [-v]a[[]0] '%s' 1",
+            "printf [-]va[[]0] '%s' 1",
+            "printf [!a]va[[]0] '%s' 1",
+            "a='va[0]'; b='-'; printf \"$b$a\" '%s' 1",
+            "a='-'; b='v'; c='a[0]'; printf \"$a$b$c\" '%s' 1",
+            "opt=('-v' 'a[x]'); printf \"${opt[@]}\" '%s' 1",
+            "a[0]='-va[x]'; printf \"$a\" '%s' 1",
             // RC4: redirection {var}> fd variable with array subscript at non-command position
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : {a[x]}>/dev/null",
             "x='a[$(e$()cho GATE_AUDIT_MARKER)]'; : {a[x]}</dev/null",
@@ -5397,6 +5500,14 @@ mod tests {
         assert!(selected_names("printf -x 'a[x]' '%s' 1").is_empty());
         assert!(selected_names("printf \"$fmt\" hello").is_empty());
         assert!(selected_names("printf [v] '%s' 1").is_empty());
+        assert!(selected_names("printf - '%s' 1").is_empty());
+        assert!(selected_names("printf '-' '%s' 1").is_empty());
+        assert!(selected_names("tag='[v1.0-rc1]'; printf \"$tag %s\" ok").is_empty());
+        assert!(selected_names("a='va[0]'; b='-'; printf \"$a$b\" '%s' 1").is_empty());
+        assert!(selected_names("if true; then opt='-'; else opt='va[0]'; fi; printf \"$opt\" '%s' 1").is_empty());
+        assert!(selected_names("export FOO=bar; printf \"$FOO\" hello").is_empty());
+        assert!(selected_names("readonly FMT='%s'; printf \"$FMT\" hello").is_empty());
+        assert!(selected_names("arr=(hello world); printf \"$arr\" '%s' 1").is_empty());
         assert!(selected_names(": {fd}>/dev/null").is_empty());
         assert!(selected_names(": {a,b}>/dev/null").is_empty());
         assert!(selected_names(": {a[x]} >/dev/null").is_empty());

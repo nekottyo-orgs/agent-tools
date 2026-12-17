@@ -606,6 +606,29 @@ for c in \
   'printf {-va*,x} '\''%s'\'' 1' \
   'printf $'\''-va[0]'\'' '\''%s'\'' 1' \
   'printf $'\''\x2dva[0]'\'' '\''%s'\'' 1' \
+  'printf -$(echo va[0]) '\''%s'\'' 1' \
+  'printf -${opt:-va[0]} '\''%s'\'' 1' \
+  'x='\''va[0]'\''; printf -${x} '\''%s'\'' 1' \
+  'x='\''va[0]'\''; printf -"${x}" '\''%s'\'' 1' \
+  'printf '\''-'\''${opt:-va[0]} '\''%s'\'' 1' \
+  'printf $'\''-'\''$(echo va[0]) '\''%s'\'' 1' \
+  'printf -${x} '\''%s'\'' 1' \
+  'printf --$(echo va[0]) '\''%s'\'' 1' \
+  'a='\''-'\''; b='\''va[0]'\''; printf "$a$b" '\''%s'\'' 1' \
+  'opt='\''-'\''; opt+='\''va[0]'\''; printf "$opt" '\''%s'\'' 1' \
+  'printf $(echo -)$(echo va[0]) '\''%s'\'' 1' \
+  'printf ${x:--}${y:-va[0]} '\''%s'\'' 1' \
+  'printf "$(printf -; printf va[0])" '\''%s'\'' 1' \
+  'opt=('\''-va[x]'\''); printf "$opt" '\''%s'\'' 1' \
+  'export opt='\''-va[x]'\''; printf "$opt" '\''%s'\'' 1' \
+  'readonly opt='\''-va[x]'\''; printf "$opt" '\''%s'\'' 1' \
+  'printf [-v]a[[]0] '\''%s'\'' 1' \
+  'printf [-]va[[]0] '\''%s'\'' 1' \
+  'printf [!a]va[[]0] '\''%s'\'' 1' \
+  'a='\''va[0]'\''; b='\''-'\''; printf "$b$a" '\''%s'\'' 1' \
+  'a='\''-'\''; b='\''v'\''; c='\''a[0]'\''; printf "$a$b$c" '\''%s'\'' 1' \
+  'opt=('\''-v'\'' '\''a[x]'\''); printf "${opt[@]}" '\''%s'\'' 1' \
+  'a[0]='\''-va[x]'\''; printf "$a" '\''%s'\'' 1' \
   'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : {a[x]}>/dev/null' \
   'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : {a["x"]}>/dev/null' \
   'x='\''a[$(e$()cho GATE_AUDIT_MARKER)]'\''; : {a[b[0]]}>/dev/null' \
@@ -822,6 +845,14 @@ for c in \
   'printf -x '\''a[x]'\'' '\''%s'\'' 1' \
   'printf "$fmt" hello' \
   'printf [v] '\''%s'\'' 1' \
+  'printf - '\''%s'\'' 1' \
+  'printf '\''-'\'' '\''%s'\'' 1' \
+  'tag='\''[v1.0-rc1]'\''; printf "$tag %s" ok' \
+  'a='\''va[0]'\''; b='\''-'\''; printf "$a$b" '\''%s'\'' 1' \
+  'if true; then opt='\''-'\''; else opt='\''va[0]'\''; fi; printf "$opt" '\''%s'\'' 1' \
+  'export FOO=bar; printf "$FOO" hello' \
+  'readonly FMT='\''%s'\''; printf "$FMT" hello' \
+  'arr=(hello world); printf "$arr" '\''%s'\'' 1' \
   ': {fd}>/dev/null' \
   ': {a,b}>/dev/null' \
   ': {a[x]} >/dev/null' \
