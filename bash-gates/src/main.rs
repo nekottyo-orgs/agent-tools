@@ -102,7 +102,14 @@ fn main() {
         let _ = Command::new(hooks.join(PARENT)).exec();
     }
     let mut input = Vec::new();
-    let _ = std::io::stdin().read_to_end(&mut input);
+    if std::io::stdin().read_to_end(&mut input).is_err() {
+        // 読めなかった入力は判定できない。欠けたコマンドを素通ししないよう deny で返す (BG-7)
+        let out = deny("bash-gates: stdin の読み取りに失敗したため gate の結果を合成できなかった".into());
+        if let Some(out) = out {
+            let _ = std::io::stdout().write_all(out.as_bytes());
+        }
+        return;
+    }
     // 子を起動した後に panic で非 0 にすると退避側が子を二重に走らせるので、何があっても 0 で抜ける
     let out = std::panic::catch_unwind(|| run(&hooks, &input))
         .unwrap_or_else(|_| deny("bash-gates: 内部エラー (panic) で gate の結果を合成できなかった。stderr を確認すること".into()));

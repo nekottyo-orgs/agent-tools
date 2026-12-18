@@ -288,7 +288,13 @@ fn emit_ast(ast: &Ast, prog: &mut Vec<Instr>) -> Result<(), String> {
         }
         Ast::Repeat { inner, min, max } => {
             for _ in 0..*min {
+                let before = prog.len();
                 emit_ast(inner, prog)?;
+                // inner が命令を出さないなら残りの繰り返しも出さない (命令数は Ast だけで決まる)。
+                // 入れ子の空 Repeat が min の積で膨らむ compile 時ハングを断つ (#1662)
+                if prog.len() == before {
+                    break;
+                }
             }
             match max {
                 None => {
@@ -562,6 +568,14 @@ impl<'a> RegexParser<'a> {
                     }
                     _ => return Err("量指定子 '{...}' が不正です".to_string()),
                 };
+                // inner が命令を出さない Ast (Empty 等) では emit 側の MAX_NFA_INSTRS 検査に
+                // 触れず巨大な min/max が素通りする。parse 側でも上限を掛け、Nfa::compile
+                // 単体で閉じる (#1662)
+                if min > MAX_NFA_INSTRS || matches!(max, Some(m) if m > MAX_NFA_INSTRS) {
+                    return Err(format!(
+                        "量指定子の値が上限 ({MAX_NFA_INSTRS}) を超えています"
+                    ));
+                }
                 Ok(Ast::Repeat {
                     inner: Box::new(atom),
                     min,
@@ -615,6 +629,20 @@ mod tests {
         assert!(m_combo.matches("NotebookEdit"));
         assert!(m_combo.matches("mcp__foo__bar"));
         assert!(!m_combo.matches("Bash"));
+    }
+
+    #[test]
+    fn rejects_quantifier_above_nfa_limit() {
+        assert!(Matcher::compile("a{4097}").is_err());
+        assert!(Matcher::compile("(){1000000000}").is_err());
+        assert!(Matcher::compile("a{0,4097}").is_err());
+        assert!(Matcher::compile("a{4097,}").is_err());
+        assert!(Matcher::compile("(){4097,}").is_err());
+        // 入れ子の空 Repeat は min の積で膨らまずにコンパイルできる
+        assert!(Matcher::compile("(((){4096}){4096}){4096}").is_ok());
+        assert!(Matcher::compile("((a{2}){2})").unwrap().matches("aaaa"));
+        assert!(Matcher::compile("a{100}").is_ok());
+        assert!(Matcher::compile("a{2,5}").is_ok());
     }
 
     #[test]
