@@ -5,7 +5,17 @@
 #
 # Alloy は 6.2.0 に固定し、配布 jar の sha256 を検証してから実行する。
 # Alloy の exec は期待と異なる結果でも終了コード 0 を返すため、commands で定義された
-# コマンド総数と out/receipt.json の各結果・expect を突き合わせて判定する (fail-closed)。
+# コマンドと out/receipt.json の各結果・expect を突き合わせて判定する (fail-closed)。
+# Alloy 6.2 の receipt.json は、解を持つコマンドにだけ expects と solution を書く。
+# UNSAT のコマンド (expect 0 を書いていても) は両方とも書かないため、「expects が無いから
+# expect 0・解 0 件」とみなすと、UNSAT/SAT を取り違えても通ってしまう。期待値はモデルの
+# `commands` 出力の `expect N` から取り、receipt 側は次のすべてを要求する:
+#   - コマンド名の集合がモデルのコマンドと一致し、重複がない
+#   - expect の無いコマンドが無い (期待値を判定できないため失敗)
+#   - expects と solution は両方あるか両方無いか
+#   - あるときは expects が期待値と一致し、solution が配列で件数も期待値と一致する
+#   - 無いときは期待値が 0 のときだけ許す
+# この判定の自己検査を jar を取る前に実行する。
 set -uo pipefail
 
 ALLOY_VERSION=6.2.0
@@ -78,6 +88,88 @@ fetch_alloy() { # 標準出力に jar の path を返す
   printf '%s\n' "$jar"
 }
 
+# モデルの `commands` 出力から名前 -> expect の JSON オブジェクトを作る。
+# expect を書いていないコマンドは null になる (してはいけない状態として判定側で弾く)。
+receipt_expectations() { # $1=commands.tsv
+  jq -Rn --rawfile tsv "$1" '
+    [$tsv | split("\n")[] | select(length > 0) | split("\t")
+     | {key: .[0],
+        value: (if (.[1] // "") == "" then null else (.[1] | tonumber) end)}]
+    | from_entries
+  '
+}
+
+# shellcheck disable=SC2016 # jq の式なのでシェルの変数展開はさせない
+RECEIPT_FILTER='
+  def ok($cmd; $e):
+    if ($cmd | type) != "object" then false
+    elif $e == null then false
+    elif ($cmd | has("expects")) != ($cmd | has("solution")) then false
+    elif ($cmd | has("expects")) then
+      ($cmd.expects | type) == "number" and $cmd.expects == $e
+      and ($cmd.solution | type) == "array" and ($cmd.solution | length) == $e
+    else
+      $e == 0
+    end;
+  . as $root
+  | if ($root.commands | type) != "object" then false
+    else
+      (($root.commands | keys) == ($expect | keys))
+      and (($expect | length) == $count)
+      and all($expect | to_entries[]; ok($root.commands[.key]; .value))
+    end
+'
+
+# $1=receipt.json $2=expect の JSON $3=コマンド数。一致すれば 0。
+receipt_matches() {
+  jq -e --argjson expect "$2" --argjson count "$3" "$RECEIPT_FILTER" "$1" >/dev/null 2>&1
+}
+
+# receipt_matches が fail-closed であることを固定の receipt で確かめる。
+receipt_selftest() {
+  local dir="$work/selftest" n=0
+  mkdir -p "$dir" || return 1
+
+  # 正常: expect 1 は expects=1 と 1 件の解、expect 0 は expects / solution なし。
+  printf 'checkOk\t1\ncheckUnsat\t0\n' >"$dir/commands.tsv"
+  printf '%s\n' '{"commands":{"checkOk":{"expects":1,"solution":[{"instances":[]}]},"checkUnsat":{}}}' \
+    >"$dir/receipt.json"
+  if ! receipt_matches "$dir/receipt.json" \
+    "$(receipt_expectations "$dir/commands.tsv")" 2; then
+    echo "自己検査に失敗: 正常な receipt を拒否した" >&2
+    return 1
+  fi
+
+  # 異常: いずれも受理してはいけない receipt。
+  # expects だけ / solution だけ / 宣言 expect 1 で両方なし / 宣言 expect 0 で解あり /
+  # expect 未記載 / コマンド集合の不一致 / solution が配列でない。
+  while IFS='|' read -r name tsv json; do
+    printf '%b' "$tsv" >"$dir/commands.tsv"
+    printf '%s\n' "$json" >"$dir/receipt.json"
+    local count
+    count="$(wc -l <"$dir/commands.tsv" | tr -d '[:space:]')"
+    if receipt_matches "$dir/receipt.json" \
+      "$(receipt_expectations "$dir/commands.tsv")" "$count"; then
+      echo "自己検査に失敗: 不正な receipt を受理した ($name)" >&2
+      return 1
+    fi
+    n=$((n + 1))
+  done <<'CASES'
+expects_without_solution|checkOk\t1\n|{"commands":{"checkOk":{"expects":1}}}
+solution_without_expects|checkOk\t1\n|{"commands":{"checkOk":{"solution":[{}]}}}
+expected_sat_without_fields|checkOk\t1\n|{"commands":{"checkOk":{}}}
+expected_unsat_with_solution|checkUnsat\t0\n|{"commands":{"checkUnsat":{"expects":0,"solution":[{}]}}}
+unsat_solution_without_expects|checkUnsat\t0\n|{"commands":{"checkUnsat":{"solution":[]}}}
+unsat_expects_without_solution|checkUnsat\t0\n|{"commands":{"checkUnsat":{"expects":0}}}
+no_expect_in_model|checkNoExpect\t\n|{"commands":{"checkNoExpect":{}}}
+command_set_mismatch|checkOk\t1\ncheckOther\t0\n|{"commands":{"checkOk":{"expects":1,"solution":[{}]}}}
+solution_not_array|checkOk\t1\n|{"commands":{"checkOk":{"expects":1,"solution":{}}}}
+expects_mismatch|checkOk\t1\n|{"commands":{"checkOk":{"expects":0,"solution":[]}}}
+CASES
+
+  printf 'receipt 検査の自己検査: %d 件 OK\n' "$n"
+}
+
 if [ ! -f "$MODEL" ]; then
   echo "モデルが無い: $MODEL" >&2
   exit 1
@@ -95,6 +187,14 @@ fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/hook-dispatcher-alloy.XXXXXX")" || exit 1
 trap 'rm -rf "$work"' EXIT
 
+if ! receipt_selftest; then
+  exit 1
+fi
+
+if ! jar="$(fetch_alloy)"; then
+  exit 1
+fi
+
 "$java_bin" -version >&2
 
 if ! "$java_bin" -jar "$jar" commands "$MODEL" >"$work/commands.out" 2>"$work/commands.err"; then
@@ -103,21 +203,27 @@ if ! "$java_bin" -jar "$jar" commands "$MODEL" >"$work/commands.out" 2>"$work/co
   exit 1
 fi
 
-count="$(awk '
+# 名前<TAB>expect (未記載なら空) の一覧。receipt の照合と件数の両方に使う。
+awk '
   /^[0-9]+[[:space:]]*\./ {
     line = $0
     sub(/^[0-9]+[[:space:]]*\.[[:space:]]+(Check|Run)[[:space:]]+/, "", line)
-    sub(/[[:space:]].*/, "", line)
-    if (line != "") n++
+    n = split(line, w, /[[:space:]]+/)
+    name = w[1]
+    expected = ""
+    for (i = 2; i < n; i++)
+      if (w[i] == "expect" && (w[i + 1] == "0" || w[i + 1] == "1")) expected = w[i + 1]
+    if (name != "") print name "\t" expected
   }
-  END { print n + 0 }
-' "$work/commands.out")"
+' "$work/commands.out" >"$work/commands.tsv"
+count="$(wc -l <"$work/commands.tsv" | tr -d '[:space:]')"
 
-if [ "$count" -le 0 ]; then
+if [ "${count:-0}" -le 0 ]; then
   echo "モデルに実行対象コマンドが見つからない: $MODEL" >&2
   cat "$work/commands.out" "$work/commands.err" >&2
   exit 1
 fi
+expect_json="$(receipt_expectations "$work/commands.tsv")" || exit 1
 
 if ! "$java_bin" -jar "$jar" exec -c '*' -s minisat -t none -o "$work/out" "$MODEL" \
   >"$work/exec.log" 2>&1; then
@@ -133,17 +239,17 @@ if [ ! -f "$receipt" ]; then
   exit 1
 fi
 
-if ! jq -e --argjson count "$count" '
-  .commands | type == "object" and $count > 0 and length == $count
-  and all(.[]; ((.expects // 0) as $e |
-    ($e == 0 or $e == 1) and ((.solution // []) | length) == $e))
-' "$receipt" >/dev/null 2>&1; then
-  echo "Alloy モデル検査: expect と一致しない結果または件数不一致 ($count コマンド想定)" >&2
-  jq -r '.commands | to_entries[] | "  \(.key): expect \(.value.expects // 0), 解 \((.value.solution // []) | length)"' \
-    "$receipt" >&2 || cat "$work/exec.log" >&2
+if ! receipt_matches "$receipt" "$expect_json" "$count"; then
+  echo "Alloy モデル検査: expect と一致しない結果・欠落した結果・件数不一致 ($count コマンド想定)" >&2
+  jq -r --argjson expect "$expect_json" '
+    .commands | to_entries[] | .key as $k
+    | "  \($k): model expect \($expect[$k] // "未記載"), receipt expects \(if (.value | has("expects")) then (.value.expects | tostring) else "なし" end), 解 \(if ((.value.solution? // null) | type) == "array" then ((.value.solution | length) | tostring) else "なし" end)"
+  ' "$receipt" >&2 || cat "$work/exec.log" >&2
   exit 1
 fi
 
-jq -r '.commands | to_entries[] | "OK   \(.key): expect \(.value.expects // 0), 解 \((.value.solution // []) | length)"' \
-  "$receipt"
+jq -r --argjson expect "$expect_json" '
+  .commands | to_entries[] | .key as $k
+  | "OK   \($k): expect \($expect[$k]), 解 \(if (.value | has("solution")) then (.value.solution | length) else 0 end)"
+' "$receipt"
 printf 'Alloy モデル検査: %d コマンドすべて期待どおり (%s)\n' "$count" "$MODEL"

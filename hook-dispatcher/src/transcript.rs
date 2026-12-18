@@ -958,6 +958,16 @@ mod tests {
     }
 
     #[test]
+    fn open_in_は空の保存先を受け付けない() {
+        let input = HookInput::from_json(parse_json(br#"{"session_id":"s"}"#).unwrap()).unwrap();
+        let cfg = cfg();
+        assert!(
+            Store::open_in(&input, "/t.jsonl", &cfg, Path::new("")).is_none(),
+            "空の dir は保存先を作れないので None を返す"
+        );
+    }
+
+    #[test]
     fn 書きかけの最終行は判定に含めても読み終えた扱いにしない() {
         let fx = Fixture::new("partial");
         let line = record(0, 1);
