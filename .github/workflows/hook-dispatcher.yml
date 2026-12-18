@@ -28,3 +28,15 @@ jobs:
       # 依存を持たない (std のみ) ので fetch は不要
       - name: Test
         run: cargo test --release --locked -p hook-dispatcher
+
+  # transcript 差分読みモデルの有界モデル検査 (agents #1689 で移設)。
+  # ubuntu-latest の既定 Java / Temurin 21 と Alloy 6.2.0 (sha256 固定) を使うため追加 action は不要。
+  alloy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check Alloy model
+        run: bash hook-dispatcher/alloy/check-model.sh

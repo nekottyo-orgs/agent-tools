@@ -1,4 +1,4 @@
-//! transcript の抽出と差分読み (ADR-388、モデルは proofs/hook-transcript-resume/)。
+//! transcript の抽出と差分読み (ADR-388、モデルは hook-dispatcher/alloy/transcript.als)。
 //!
 //! Stop の各 gate が transcript から使う値は、行を先頭から順に畳み込めば作れる。抽出結果と
 //! 読み終えた byte 位置を session ごとに保存し、次の Stop は増えた行だけを読む。
@@ -591,13 +591,20 @@ struct Store {
 
 impl Store {
     fn open(input: &HookInput, transcript: &str, cfg: &FoldConfig) -> Option<Self> {
+        let dir = env_non_empty("HOOK_DISPATCHER_TRANSCRIPT_STATE_DIR")
+            .map(PathBuf::from)
+            .or_else(|| repo_root().map(|r| r.join("state/hook-dispatcher/transcript")))?;
+        Self::open_in(input, transcript, cfg, &dir)
+    }
+
+    fn open_in(input: &HookInput, transcript: &str, cfg: &FoldConfig, dir: &Path) -> Option<Self> {
+        if dir.as_os_str().is_empty() {
+            return None;
+        }
         let session = input
             .session_id
             .as_deref()
             .filter(|s| !s.is_empty() && is_safe_path_component(s, false))?;
-        let dir = env_non_empty("HOOK_DISPATCHER_TRANSCRIPT_STATE_DIR")
-            .map(PathBuf::from)
-            .or_else(|| repo_root().map(|r| r.join("state/hook-dispatcher/transcript")))?;
         let exe = fs::metadata(std::env::current_exe().ok()?).ok()?;
         let built = exe.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
         let mut key = vec![
@@ -901,17 +908,13 @@ mod tests {
 
     #[test]
     fn 抽出の設定が違えば保存の鍵が変わる() {
-        // agent-tools 側の適応 (移植時の意図的な差分): この repo の配置では
-        // repo_root() の目印 (hooks/ と scripts/ のある祖先) がテスト実行ファイルの
-        // 祖先に無いため、保存先は env で明示する。agents 本体では不要。
-        std::env::set_var(
-            "HOOK_DISPATCHER_TRANSCRIPT_STATE_DIR",
-            std::env::temp_dir().join(format!("hd-transcript-key-{}", std::process::id())),
-        );
+        let dir = std::env::temp_dir().join(format!("hd-transcript-key-{}", std::process::id()));
         let input = HookInput::from_json(parse_json(br#"{"session_id":"s"}"#).unwrap()).unwrap();
-        let key = |cfg: &FoldConfig| Store::open(&input, "/t.jsonl", cfg).unwrap().key;
-        let base = key(&cfg());
-        assert_eq!(base, key(&cfg()));
+        let open = |cfg: &FoldConfig| Store::open_in(&input, "/t.jsonl", cfg, &dir).unwrap();
+        let base_store = open(&cfg());
+        assert_eq!(base_store.path.parent(), Some(dir.as_path()));
+        let base = base_store.key;
+        assert_eq!(base, open(&cfg()).key);
         let changes: [fn(&mut FoldConfig); 4] = [
             |c| c.kanban_dir.push('x'),
             |c| c.kanban_alt.push('x'),
@@ -921,8 +924,47 @@ mod tests {
         for (i, change) in changes.iter().enumerate() {
             let mut other = cfg();
             change(&mut other);
-            assert_ne!(base, key(&other), "設定 {i}");
+            assert_ne!(base, open(&other).key, "設定 {i}");
         }
+    }
+
+    #[test]
+    fn open_in_は未作成の保存先ディレクトリでも作成して保存し再利用できる() {
+        let root = std::env::temp_dir().join(format!("hd-transcript-open-in-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let transcript = root.join("t.jsonl");
+        fs::create_dir_all(&root).unwrap();
+        let line = record(0, 1) + "\n";
+        fs::write(&transcript, line.as_bytes()).unwrap();
+
+        let state_dir = root.join("nested/state");
+        assert!(!state_dir.exists());
+        let input = HookInput::from_json(parse_json(br#"{"session_id":"s"}"#).unwrap()).unwrap();
+        let cfg = cfg();
+        let store = Store::open_in(&input, transcript.to_str().unwrap(), &cfg, &state_dir)
+            .expect("dir が未作成でも Store を開ける");
+        assert_eq!(store.path.parent(), Some(state_dir.as_path()));
+        assert!(store.load(&File::open(&transcript).unwrap()).is_none());
+
+        let seen = scan(&transcript, &cfg, Some(&store), CHECKPOINT);
+        assert_eq!(seen.kanban_files.len(), 1);
+        assert!(store.path.is_file(), "指定した dir 配下に保存ファイルが作られる");
+        let (off, _) = store
+            .load(&File::open(&transcript).unwrap())
+            .expect("保存分を再利用できる");
+        assert_eq!(off, line.len() as u64);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_in_は空の保存先を受け付けない() {
+        let input = HookInput::from_json(parse_json(br#"{"session_id":"s"}"#).unwrap()).unwrap();
+        let cfg = cfg();
+        assert!(
+            Store::open_in(&input, "/t.jsonl", &cfg, Path::new("")).is_none(),
+            "空の dir は保存先を作れないので None を返す"
+        );
     }
 
     #[test]

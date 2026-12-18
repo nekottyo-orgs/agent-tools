@@ -821,6 +821,7 @@ fn watch_escalation_gate_treats_null_turn_id_as_non_codex() {
         r#"{{"hook_event_name":"Stop","session_id":"s1","transcript_path":"{}","stop_hook_active":false,"turn_id":null,"last_assistant_message":"これでよいですか？"}}"#,
         tr.display()
     );
+    let state_dir = dir.join("transcript-state");
     let bin = env!("CARGO_BIN_EXE_hook-dispatcher");
     let mut child = Command::new(bin)
         .args(["--event", "Stop", "--module", "watch-escalation-gate"])
@@ -829,6 +830,7 @@ fn watch_escalation_gate_treats_null_turn_id_as_non_codex() {
         .env("WATCH_ESCALATION_GATE_RUN_INBOX", &inbox)
         .env("HERDR_RUNS_DIR", dir.join("runs"))
         .env("HOOK_LOG_FILE", dir.join("hook-events.jsonl"))
+        .env("HOOK_DISPATCHER_TRANSCRIPT_STATE_DIR", &state_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -840,6 +842,13 @@ fn watch_escalation_gate_treats_null_turn_id_as_non_codex() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let v = parse_json(stdout.as_bytes()).unwrap();
     assert_eq!(v.get_str("decision"), Some("block"));
+    let state_files: Vec<_> = std::fs::read_dir(&state_dir)
+        .expect("transcript state dir should be created inside temp dir")
+        .collect();
+    assert!(
+        !state_files.is_empty(),
+        "transcript state should be written inside isolated dir"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
