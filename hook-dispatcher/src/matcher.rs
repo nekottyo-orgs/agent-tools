@@ -288,7 +288,13 @@ fn emit_ast(ast: &Ast, prog: &mut Vec<Instr>) -> Result<(), String> {
         }
         Ast::Repeat { inner, min, max } => {
             for _ in 0..*min {
+                let before = prog.len();
                 emit_ast(inner, prog)?;
+                // inner が命令を出さないなら残りの繰り返しも出さない (命令数は Ast だけで決まる)。
+                // 入れ子の空 Repeat が min の積で膨らむ compile 時ハングを断つ (#1662)
+                if prog.len() == before {
+                    break;
+                }
             }
             match max {
                 None => {
@@ -630,6 +636,11 @@ mod tests {
         assert!(Matcher::compile("a{4097}").is_err());
         assert!(Matcher::compile("(){1000000000}").is_err());
         assert!(Matcher::compile("a{0,4097}").is_err());
+        assert!(Matcher::compile("a{4097,}").is_err());
+        assert!(Matcher::compile("(){4097,}").is_err());
+        // 入れ子の空 Repeat は min の積で膨らまずにコンパイルできる
+        assert!(Matcher::compile("(((){4096}){4096}){4096}").is_ok());
+        assert!(Matcher::compile("((a{2}){2})").unwrap().matches("aaaa"));
         assert!(Matcher::compile("a{100}").is_ok());
         assert!(Matcher::compile("a{2,5}").is_ok());
     }
