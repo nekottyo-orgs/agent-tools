@@ -1471,6 +1471,11 @@ pub fn run(args: Vec<String>) -> i32 {
             .filter(|h| MASKED_CLASSES.contains(&h.rule.class))
             .filter_map(|h| h.span)
             .collect();
+        let masked_spans: Vec<(&str, &str, (usize, usize))> = hits
+            .iter()
+            .filter(|h| MASKED_CLASSES.contains(&h.rule.class))
+            .filter_map(|h| h.span.map(|sp| (h.rule.class, h.rule.id, sp)))
+            .collect();
         deduplicate_generic_hits(&mut hits);
         for h in hits {
             // 名前を復元できなかった (lossy な) file は、どの除外にも当てはめない
@@ -1480,12 +1485,22 @@ pub fn run(args: Vec<String>) -> i32 {
             // credential 系の検出は mask が先頭 6 文字に絞るので、重なりでは数えない。別 class の検出だけが対象
             let overlaps = !MASKED_CLASSES.contains(&h.rule.class)
                 && h.span.is_some_and(|s| secret_spans.iter().any(|&sp| spans_overlap(s, sp)));
+            // url-userinfo が別ルールの MASKED hit (db-credential/url や cloud-credential/azure-adv2 等) と
+            // 重なる場合、記号以降など別位置から先頭 6 文字を出して計 12 文字前後を露出するため値は "…" に伏せる。
+            // 自分自身の span との重なりで誤作動しないよう、他ルールだけを比較する。
+            let url_userinfo_overlaps = h.rule.class == "credential"
+                && h.rule.id == "url-userinfo"
+                && h.span.is_some_and(|s| {
+                    masked_spans
+                        .iter()
+                        .any(|&(cls, id, sp)| (cls, id) != (h.rule.class, h.rule.id) && spans_overlap(s, sp))
+                });
             findings.push(json!({
                 "file": path_name.unwrap_or("<unknown>"),
                 "line": lineno,
                 "class": h.rule.class,
                 "rule": h.rule.id,
-                "value": if overlaps { "…".to_string() } else { mask(h.rule.class, &h.value) },
+                "value": if overlaps || url_userinfo_overlaps { "…".to_string() } else { mask(h.rule.class, &h.value) },
             }));
         }
     }

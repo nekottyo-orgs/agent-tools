@@ -396,11 +396,11 @@ mod email {
             c("素のメールアドレス (example-prod.io)", format!("contact {prod_mail}"), "email"),
             c("email:password 形式 (英数字)", format!("{prod_mail}:s3cr3t"), "email"),
             c("email:password 形式 (記号・英数字混在)", format!("{prod_mail}:P4ssw0rd_99!"), "email"),
-            c("認証付き URL の port 付きホスト", auth_url, "email"),
-            c("認証付きポート付き HTTPS Git URL (.git 終端)", cat(&["https://alice:s3cr3t", "@", "corp.example-prod.io:8080/org/repo.git"]), "email"),
-            c("認証付きポート付き GitHub URL (.git 終端)", cat(&["https://alice:s3cr3t", "@", "github.com:443/org/repo.git"]), "email"),
-            c("認証付きポート付き URL (.git クエリ終端)", cat(&["https://alice:s3cr3t", "@", "corp.example-prod.io:8080/api?ref=foo.git"]), "email"),
-            c("認証付き空ポート URL (:/api/v1)", cat(&["https://alice:s3cr3t", "@", "corp.example-prod.io:/api/v1"]), "email"),
+            c("認証付き URL の port 付きホスト", auth_url, "url-userinfo"),
+            c("認証付きポート付き HTTPS Git URL (.git 終端)", cat(&["https://alice:s3cr3t", "@", "corp.example-prod.io:8080/org/repo.git"]), "url-userinfo"),
+            c("認証付きポート付き GitHub URL (.git 終端)", cat(&["https://alice:s3cr3t", "@", "github.com:443/org/repo.git"]), "url-userinfo"),
+            c("認証付きポート付き URL (.git クエリ終端)", cat(&["https://alice:s3cr3t", "@", "corp.example-prod.io:8080/api?ref=foo.git"]), "url-userinfo"),
+            c("認証付き空ポート URL (:/api/v1)", cat(&["https://alice:s3cr3t", "@", "corp.example-prod.io:/api/v1"]), "url-userinfo"),
             c("email:password 形式 (禁止記号 + .git)", format!("{prod_mail}:P4ss!@#$.git"), "email"),
             c("email:password 形式 (.git 単体)", format!("{prod_mail}:.git"), "email"),
             c("email:password 形式 (/ と途中 ; の混在)", format!("{prod_mail}:P4ss/w0rd;99!"), "email"),
@@ -411,9 +411,9 @@ mod email {
             c("email: 途中の // は SSH パスとみなさない", format!("{prod_mail}:foo//bar"), "email"),
             c("mailto: 後ろの :a/b は SSH パスとみなさない", format!("mailto:{prod_mail}:a/b"), "email"),
             c("+ サブアドレス付きメールの :a/b", cat(&["alice+ops", "@", "corp.example-prod.io:a/b"]), "email"),
-            c("認証付き ssh:// URL はメールとして検出する", cat(&["ssh://alice:s3cr3t", "@", "corp.example-prod.io:2222/srv/app"]), "email"),
-            c("認証付き空ユーザ URL (:pw@host)", cat(&["https://:Str0ngPass", "@", "corp.example-prod.io:8080/org/repo.git"]), "email"),
-            c("認証付き複数コロン userinfo URL", cat(&["https://alice:pw1:Str0ngPass", "@", "corp.example-prod.io:8080/org/repo.git"]), "email"),
+            c("認証付き ssh:// URL は credential/url-userinfo として検出する", cat(&["ssh://alice:s3cr3t", "@", "corp.example-prod.io:2222/srv/app"]), "url-userinfo"),
+            c("認証付き空ユーザ URL (:pw@host)", cat(&["https://:Str0ngPass", "@", "corp.example-prod.io:8080/org/repo.git"]), "url-userinfo"),
+            c("認証付き複数コロン userinfo URL", cat(&["https://alice:pw1:Str0ngPass", "@", "corp.example-prod.io:8080/org/repo.git"]), "url-userinfo"),
             c("クエリ内の実メールアドレスは検出を維持する", format!("https://docs.corp.io/?email={prod_mail}"), "email"),
             c("クエリ内の git@github.com は VCS 除外を維持する", "link https://docs.corp.io/?remote=git@github.com:owner/repo end", "none"),
             c("スラッシュなしクエリ内の git@github.com も VCS 除外を維持する", "https://docs.corp.io?remote=git@github.com:owner/repo", "none"),
@@ -1292,7 +1292,7 @@ fn value_overlapping_a_credential_is_masked() {
     assert!(findings(&out).is_some_and(|f| !f.is_empty()), "検出なし: {}", out.stdout);
 }
 
-// password と同じ文字列が user 名にもあるとき、別 class の検出 (メール) が password の一部を出さない
+// password と同じ文字列が user 名にもあるとき、重複する url-userinfo と DB url のどちらも password 全体を出さない
 #[test]
 fn value_overlapping_a_credential_with_repeated_text_is_masked() {
     if reference_mode() {
@@ -1303,8 +1303,37 @@ fn value_overlapping_a_credential_with_repeated_text_is_masked() {
     let pw = gen(ALNUM, 12, 413);
     let out = scan(&p, "example/repo", &format!("+++ b/f.md\n@@ -0,0 +1 @@\n+DSN=postgres://{pw}:{pw}@db.corp.io/app\n"));
     assert_eq!(out.code, Some(0), "stderr={}", out.stderr);
-    // password 自身の検出は先頭 6 文字を残す決まり。メールの検出は値の一部も出さない
-    assert!(out.stdout.contains(r#""rule":"email","value":"…""#), "メールの検出の値が伏せられていない: {}", out.stdout);
+    assert!(!out.stdout.contains(&pw), "password の全体が出力に残っている: {}", out.stdout);
+    // url-userinfo は db-credential/url と重なるため、二重露出防止として値を "…" に伏せる
+    let fs = findings(&out).expect("valid scanner json");
+    assert_eq!(
+        fs.iter()
+            .find(|x| x["rule"] == "url-userinfo")
+            .map(|x| (x["class"].as_str(), x["value"].as_str())),
+        Some((Some("credential"), Some("…"))),
+        "url-userinfo の検出が期待通り伏せられていない: {fs:?}"
+    );
+
+    // 非 userinfo のメールが credential 一致に重なる場合も、従来どおり値の一部も出さず … に伏せる
+    let out_email = scan(
+        &p,
+        "example/repo",
+        &format!(
+            "+++ b/f.md\n@@ -0,0 +1 @@\n+{}\n",
+            cat(&["url=jdbc:", "postgresql://db.corp.io/app?user=", &pw, "@corp.io&pass", "word=", &pw])
+        ),
+    );
+    assert_eq!(out_email.code, Some(0), "stderr={}", out_email.stderr);
+    assert!(!out_email.stdout.contains(&pw), "password の全体が出力に残っている: {}", out_email.stdout);
+    let fs_email = findings(&out_email).expect("valid scanner json");
+    assert_eq!(
+        fs_email
+            .iter()
+            .find(|x| x["rule"] == "email")
+            .map(|x| (x["class"].as_str(), x["value"].as_str())),
+        Some((Some("email"), Some("…"))),
+        "重なるメールの検出の値が伏せられていない: {fs_email:?}"
+    );
 }
 
 // 値の位置に重ならない別 class の検出は伏せない (範囲は credential の一致全体)
@@ -1428,30 +1457,30 @@ fn url_userinfo_password_email_value_is_masked() {
     let prod_mail = cat(&["alice", "@", "corp.example-prod.io"]);
     let pw_prefix: String = pw.chars().take(6).collect();
     let cases = [
-        ("HTTPS 認証付き URL (独自ホスト)", cat(&["git clone https://alice:", &pw, "@", "corp.example-prod.io:8080/org/repo.git"]), format!("{pw_prefix}…@corp.example-prod.io"), Some(pw.clone())),
-        ("HTTPS 認証付き URL (空ポート :/api/v1)", cat(&["https://alice:", &pw, "@", "corp.example-prod.io:/api/v1"]), format!("{pw_prefix}…@corp.example-prod.io"), Some(pw.clone())),
-        ("HTTPS 認証付き URL (github.com)", cat(&["https://alice:", &pw, "@", "github.com:443/org/repo.git"]), format!("{pw_prefix}…@github.com"), Some(pw.clone())),
-        ("HTTPS 認証付き URL (6 文字以下は … のみ)", cat(&["https://alice:", &short_pw, "@", "corp.example-prod.io:8080/org/repo.git"]), "…@corp.example-prod.io".to_string(), Some(short_pw.clone())),
-        ("HTTPS 認証付き URL (空ユーザ :pw@host)", cat(&["https://:", &pw, "@", "corp.example-prod.io:8080/org/repo.git"]), format!("{pw_prefix}…@corp.example-prod.io"), Some(pw.clone())),
-        ("HTTPS 認証付き URL (複数コロン userinfo)", cat(&["https://alice:pw1:", &pw, "@", "corp.example-prod.io:8080/org/repo.git"]), format!("{pw_prefix}…@corp.example-prod.io"), Some(pw.clone())),
-        ("ssh:// 認証付き URL", cat(&["ssh://alice:", &short_pw, "@", "corp.example-prod.io:2222/srv/app"]), "…@corp.example-prod.io".to_string(), Some(short_pw.clone())),
-        ("通常メールは value 不変", format!("contact {prod_mail} now"), prod_mail.clone(), None),
-        ("クエリ内メールは value 不変", format!("https://docs.corp.io/?email={prod_mail}"), prod_mail.clone(), None),
-        ("クエリ内コロン付きメールは value 不変", cat(&["https://docs.corp.io/?a=foo:", &prod_mail]), prod_mail.clone(), None),
-        ("パスワード無し user@ URL は value 不変", cat(&["https://", &prod_mail, ":8080/api"]), prod_mail, None),
+        ("HTTPS 認証付き URL (独自ホスト)", cat(&["git clone https://alice:", &pw, "@", "corp.example-prod.io:8080/org/repo.git"]), "credential", "url-userinfo", format!("{pw_prefix}…"), Some(pw.clone())),
+        ("HTTPS 認証付き URL (空ポート :/api/v1)", cat(&["https://alice:", &pw, "@", "corp.example-prod.io:/api/v1"]), "credential", "url-userinfo", format!("{pw_prefix}…"), Some(pw.clone())),
+        ("HTTPS 認証付き URL (github.com)", cat(&["https://alice:", &pw, "@", "github.com:443/org/repo.git"]), "credential", "url-userinfo", format!("{pw_prefix}…"), Some(pw.clone())),
+        ("HTTPS 認証付き URL (6 文字以下は … のみ)", cat(&["https://alice:", &short_pw, "@", "corp.example-prod.io:8080/org/repo.git"]), "credential", "url-userinfo", "…".to_string(), Some(short_pw.clone())),
+        ("HTTPS 認証付き URL (空ユーザ :pw@host)", cat(&["https://:", &pw, "@", "corp.example-prod.io:8080/org/repo.git"]), "credential", "url-userinfo", format!("{pw_prefix}…"), Some(pw.clone())),
+        ("HTTPS 認証付き URL (複数コロン userinfo)", cat(&["https://alice:pw1:", &pw, "@", "corp.example-prod.io:8080/org/repo.git"]), "credential", "url-userinfo", format!("{pw_prefix}…"), Some(pw.clone())),
+        ("ssh:// 認証付き URL", cat(&["ssh://alice:", &short_pw, "@", "corp.example-prod.io:2222/srv/app"]), "credential", "url-userinfo", "…".to_string(), Some(short_pw.clone())),
+        ("通常メールは value 不変", format!("contact {prod_mail} now"), "email", "email", prod_mail.clone(), None),
+        ("クエリ内メールは value 不変", format!("https://docs.corp.io/?email={prod_mail}"), "email", "email", prod_mail.clone(), None),
+        ("クエリ内コロン付きメールは value 不変", cat(&["https://docs.corp.io/?a=foo:", &prod_mail]), "email", "email", prod_mail.clone(), None),
+        ("パスワード無し user@ URL は value 不変", cat(&["https://", &prod_mail, ":8080/api"]), "email", "email", prod_mail, None),
     ];
     let mut ng = Vec::new();
-    for (desc, line, want_value, secret) in cases {
+    for (desc, line, want_class, want_rule, want_value, secret) in cases {
         let out = scan(&p, "example/repo", &format!("+++ b/f.md\n@@ -0,0 +1 @@\n+{line}\n"));
         let got = findings(&out).and_then(|f| f.first().cloned());
         let ok = got.as_ref().is_some_and(|f| {
-            f["class"] == "email"
-                && f["rule"] == "email"
+            f["class"] == want_class
+                && f["rule"] == want_rule
                 && f["value"] == want_value
                 && secret.as_ref().is_none_or(|s| !f["value"].as_str().is_some_and(|v| v.contains(s)))
         });
         if !ok {
-            ng.push(format!("  NG {desc}: 期待 email/email 値 {want_value} / 実際 {}", got.map_or("検出なし".into(), |f| f.to_string())));
+            ng.push(format!("  NG {desc}: 期待 {want_class}/{want_rule} 値 {want_value} / 実際 {}", got.map_or("検出なし".into(), |f| f.to_string())));
         }
     }
     assert!(ng.is_empty(), "{} 件失敗\n{}", ng.len(), ng.join("\n"));
@@ -1464,51 +1493,76 @@ fn email_url_boundary_1222() {
     }
     let t = Tmp::new();
     let p = t.file("policy.json", &policy_json().to_string());
-    // (説明, 追加行, 期待する (rule, value) の列。空 = 検出なし)
-    let cases: Vec<(&str, String, Vec<(&str, &str)>)> = vec![
-        // should 2: userinfo 内の sub-delims で文脈が分断されず、パスワードがマスクされる
-        ("should2: ユーザ名の apostrophe", "git clone \"https://o'brien:Str0ngPass@corp.example-prod.io:8080/org/repo.git\"".into(), vec![("email", "Str0ng…@corp.example-prod.io")]),
-        ("should2: パスワード内の (", "git clone \"https://alice:My(Str0ngPass@corp.example-prod.io:8080/org/repo.git\"".into(), vec![("email", "Str0ng…@corp.example-prod.io")]),
-        ("should2: パスワード内の '", "git clone \"https://alice:My'Str0ngPass@corp.example-prod.io:8080/org/repo.git\"".into(), vec![("email", "Str0ng…@corp.example-prod.io")]),
-        ("should2: 認証付き URL の git@github.com は検出される", "git clone \"https://o'brien:git@github.com:443/org/repo.git\"".into(), vec![("email", "…@github.com")]),
-        ("should2: 空ポート形でも検出される", "git clone \"https://alice:My(Str0ngPass@corp.example-prod.io:/org/repo.git\"".into(), vec![("email", "Str0ng…@corp.example-prod.io")]),
-        // should 3: 単一トークン userinfo は credential 形だけマスクされる
-        ("should3: GitLab PAT 形", "git clone https://glpat-AbCdEf1234567890@gitlab.com/org/repo.git".into(), vec![("email", "glpat-…@gitlab.com")]),
-        ("should3: 汎用トークン形", "git clone https://xSecretToken987654@github.com/org/repo.git".into(), vec![("email", "xSecre…@github.com")]),
-        // should 4: 先行 URL + 区切りの後の通常 email は値不変
-        ("should4: markdown リンク直後", "[docs](https://docs.corp.io):alice@corp.example-prod.io".into(), vec![("email", "alice@corp.example-prod.io")]),
-        ("should4: バッククォート直後", "`https://docs.corp.io`:alice@corp.example-prod.io".into(), vec![("email", "alice@corp.example-prod.io")]),
-        ("should4: ポート + カンマ", "https://docs.corp.io:8080,alice@corp.example-prod.io".into(), vec![("email", "alice@corp.example-prod.io")]),
-        ("should4: ポート + セミコロン", "https://docs.corp.io:8080;alice@corp.example-prod.io".into(), vec![("email", "alice@corp.example-prod.io")]),
-        ("should4: カンマ + mailto", "https://docs.corp.io,mailto:alice@corp.example-prod.io".into(), vec![("email", "alice@corp.example-prod.io")]),
-        ("should4: オブジェクトリテラル内", "{url:https://docs.corp.io:443,email:alice@corp.example-prod.io}".into(), vec![("email", "alice@corp.example-prod.io")]),
+    // (説明, 追加行, 期待する (class, rule, value) の列。空 = 検出なし)
+    let cases: Vec<(&str, String, Vec<(&str, &str, &str)>)> = vec![
+        // should 2: userinfo 内の sub-delims で文脈が分断されず、credential/url-userinfo としてパスワードがマスクされる
+        ("should2: ユーザ名の apostrophe", cat(&["git clone \"https://o'brien:", "Str0ngPass", "@corp.example-prod.io:8080/org/repo.git\""]), vec![("credential", "url-userinfo", "Str0ng…")]),
+        ("should2: パスワード内の (", cat(&["git clone \"https://alice:My(", "Str0ngPass", "@corp.example-prod.io:8080/org/repo.git\""]), vec![("credential", "url-userinfo", "Str0ng…")]),
+        ("should2: パスワード内の '", cat(&["git clone \"https://alice:My'", "Str0ngPass", "@corp.example-prod.io:8080/org/repo.git\""]), vec![("credential", "url-userinfo", "Str0ng…")]),
+        ("should2: 認証付き URL の git@github.com は検出される", cat(&["git clone \"https://o'brien:", "git", "@github.com:443/org/repo.git\""]), vec![("credential", "url-userinfo", "…")]),
+        ("should2: 空ポート形でも検出される", cat(&["git clone \"https://alice:My(", "Str0ngPass", "@corp.example-prod.io:/org/repo.git\""]), vec![("credential", "url-userinfo", "Str0ng…")]),
+        // should 3: 単一トークン userinfo は credential 形だけ credential/url-userinfo でマスクされる
+        ("should3: GitLab PAT 形", cat(&["git clone https://", "glpat-AbCdEf1234567890", "@gitlab.com/org/repo.git"]), vec![("credential", "url-userinfo", "glpat-…")]),
+        ("should3: 汎用トークン形", cat(&["git clone https://", "xSecretToken987654", "@github.com/org/repo.git"]), vec![("credential", "url-userinfo", "xSecre…")]),
+        // should 4: 先行 URL + 区切りの後の通常 email は email クラスのまま値不変
+        ("should4: markdown リンク直後", "[docs](https://docs.corp.io):alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("should4: バッククォート直後", "`https://docs.corp.io`:alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("should4: ポート + カンマ", "https://docs.corp.io:8080,alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("should4: ポート + セミコロン", "https://docs.corp.io:8080;alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("should4: カンマ + mailto", "https://docs.corp.io,mailto:alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("should4: オブジェクトリテラル内", "{url:https://docs.corp.io:443,email:alice@corp.example-prod.io}".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
         // should 4: 先行 URL の直後の git@github.com / CIDR は誤検出しない
         ("should4: カンマ後の git@github.com", "https://docs.corp.io,git@github.com".into(), vec![]),
         ("should4: markdown 後の git@github.com", "[docs](https://docs.corp.io),git@github.com".into(), vec![]),
         ("should4: バッククォート後の git@github.com", "`https://docs.corp.io`,git@github.com".into(), vec![]),
         ("should4: カンマ後の CIDR", "https://docs.corp.io,a@8.8.8.0/24".into(), vec![]),
-        // nit 3: パスワード内の @ では実ホストを値の domain にし、:// 内包でもマスクする
-        ("nit3: パスワード内の @", "https://alice:MyP4ss@w0rd.io@corp.example-prod.io:8080/org/repo.git".into(), vec![("email", "…@corp.example-prod.io")]),
-        ("nit3: パスワード内の ://", "https://alice:foo://Str0ngPass@corp.example-prod.io:8080/org/repo.git".into(), vec![("email", "Str0ng…@corp.example-prod.io")]),
+        // nit 3: パスワード内の @ では domain 断片も出さず、:// 内包でも credential/url-userinfo でマスクする
+        ("nit3: パスワード内の @", cat(&["https://alice:", "MyP4ss", "@w0rd.io", "@", "corp.example-prod.io:8080/org/repo.git"]), vec![("credential", "url-userinfo", "…")]),
+        ("nit3: パスワード内の ://", cat(&["https://alice:foo://", "Str0ngPass", "@corp.example-prod.io:8080/org/repo.git"]), vec![("credential", "url-userinfo", "Str0ng…")]),
         // 対照: クォート列の通常 email と、パスワード内の ) は従来どおり
-        ("対照: クォート列の通常 email", "'https://a.example-corp.io:8080','alice@corp.example-prod.io'".into(), vec![("email", "alice@corp.example-prod.io")]),
-        ("対照: パスワード内の )", "https://alice:My)Pass@corp.example-prod.io:8080/org/repo.git".into(), vec![("email", "…@corp.example-prod.io")]),
+        ("対照: クォート列の通常 email", "'https://a.example-corp.io:8080','alice@corp.example-prod.io'".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("対照: パスワード内の )", cat(&["https://alice:My)", "Pass", "@corp.example-prod.io:8080/org/repo.git"]), vec![("credential", "url-userinfo", "…")]),
         // cross-check fix round: ドットのないホストでも完結 URL の後の除外・値不変が効く
         ("fixround: localhost 後の git@github.com", "https://localhost:8080,git@github.com".into(), vec![]),
-        ("fixround: localhost 後の通常 email", "https://localhost:8080,alice@corp.example-prod.io".into(), vec![("email", "alice@corp.example-prod.io")]),
+        ("fixround: localhost 後の通常 email", "https://localhost:8080,alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
         ("fixround: localhost 後の CIDR", "https://localhost:8080,a@8.8.8.0/24".into(), vec![]),
         // cross-check fix round: 記号の後ろの `'` でもパスワードがマスクされる / 長い hex トークンもマスクされる
-        ("fixround: 記号後の apostrophe", "git clone \"https://alice:p!'Str0ngPass@corp.example-prod.io:8080/org/repo.git\"".into(), vec![("email", "Str0ng…@corp.example-prod.io")]),
-        ("fixround: 長い hex トークン", "git clone https://0123456789abcdef0123456789abcdef@github.com/org/repo.git".into(), vec![("email", "012345…@github.com")]),
+        ("fixround: 記号後の apostrophe", cat(&["git clone \"https://alice:p!'", "Str0ngPass", "@corp.example-prod.io:8080/org/repo.git\""]), vec![("credential", "url-userinfo", "Str0ng…")]),
+        ("fixround: 長い hex トークン", cat(&["git clone https://", "0123456789abcdef0123456789abcdef", "@github.com/org/repo.git"]), vec![("credential", "url-userinfo", "012345…")]),
+        // fix round 1 (修正 2): ポート付き先行 URL + 閉じ punctuation / 日本語句読点直後の通常 email
+        ("fixround1: ポート付き markdown リンク直後", "[docs](https://docs.corp.io:8080):alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("fixround1: ポート付き括弧閉じ + カンマ", "(https://docs.corp.io:8080),alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("fixround1: ポート付き日本語読点", "https://docs.corp.io:8080、alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("fixround1: ポート付き日本語句点", "https://docs.corp.io:8080。alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("fixround1: ポート付き全角閉じ括弧", "https://docs.corp.io:8080）alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("fixround1: ポート付き鉤括弧閉じ", "https://docs.corp.io:8080」alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("fixround1: ポート付き角括弧閉じ", "https://docs.corp.io:8080]alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("fixround1: ポート付き波括弧閉じ", "https://docs.corp.io:8080}alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("fixround1: 数字+英字+カンマ始まりパスワード", cat(&["https://alice:9xK2,", "Str0ngPass", "@corp.example-prod.io/api"]), vec![("credential", "url-userinfo", "Str0ng…")]),
+        // fix round 1 (修正 3): userinfo 文脈では短い local+短い先頭ラベルの除外を掛けない
+        ("fixround1: userinfo 短い末尾断片+短いサブドメイン", cat(&["https://alice:MyP4ss!", "99", "@db.corp.io/api"]), vec![("credential", "url-userinfo", "…")]),
+        ("fixround1: 素の短い組 email は無検出", "contact ab@cd.io".into(), vec![]),
+        // fix round 1 (修正 4): UUID 形 userinfo は credential/url-userinfo、ハイフン入り通常ユーザ名は email
+        ("fixround1: UUID トークン userinfo", cat(&["https://", "550e8400-e29b-41d4-a716-446655440000", "@api.corp.io"]), vec![("credential", "url-userinfo", "550e84…")]),
+        ("fixround1: ハイフン入り通常ユーザ名", "https://deploy-user-01@corp.example-prod.io/api".into(), vec![("email", "email", "deploy-user-01@corp.example-prod.io")]),
     ];
     let mut ng = Vec::new();
     for (desc, line, want) in &cases {
         let out = scan(&p, "example/repo", &format!("+++ b/f.md\n@@ -0,0 +1 @@\n+{line}\n"));
-        let got: Vec<(String, String)> = match findings(&out) {
-            Some(f) => f.iter().map(|x| (x["rule"].as_str().unwrap_or("?").to_string(), x["value"].as_str().unwrap_or("?").to_string())).collect(),
-            None => vec![("ERR".into(), out.stderr.trim().to_string())],
+        let got: Vec<(String, String, String)> = match findings(&out) {
+            Some(f) => f
+                .iter()
+                .map(|x| {
+                    (
+                        x["class"].as_str().unwrap_or("?").to_string(),
+                        x["rule"].as_str().unwrap_or("?").to_string(),
+                        x["value"].as_str().unwrap_or("?").to_string(),
+                    )
+                })
+                .collect(),
+            None => vec![("ERR".into(), "ERR".into(), out.stderr.trim().to_string())],
         };
-        let want: Vec<(String, String)> = want.iter().map(|(r, v)| (r.to_string(), v.to_string())).collect();
+        let want: Vec<(String, String, String)> = want.iter().map(|(c, r, v)| (c.to_string(), r.to_string(), v.to_string())).collect();
         if got != want {
             ng.push(format!("  NG {desc}: 期待 {want:?} / 実際 {got:?}"));
         }
@@ -3045,13 +3099,16 @@ fn db_url_with_non_reserved_domain_and_ipv4_preserves_both_rules_and_masks_secre
     let pw_prefix: String = pw.chars().take(6).collect();
     let scan_line = |line: &str| scan(&p, "example/repo", format!("+++ b/f.md\n@@ -0,0 +1 @@\n+{line}\n"));
 
-    // 非予約ドメイン (.internal) の DB URL は url と email の両方を検出し、email 値は … で完全に伏せる
+    // 非予約ドメイン (.internal) の DB URL は url-userinfo と url の両方を検出し、秘密全体を出さない
     let redis_internal = cat(&["redis", "://:", &pw, "@", "prod-redis", ".internal:6379/0"]);
     let out_redis = scan_line(&redis_internal);
-    assert_eq!(rules_of(&out_redis), "email,url");
+    assert_eq!(rules_of(&out_redis), "url-userinfo,url");
     assert!(!out_redis.stdout.contains(&pw), "stdout={}", out_redis.stdout);
     let f_redis = findings(&out_redis).unwrap();
-    assert_eq!(f_redis.iter().find(|x| x["rule"] == "email").map(|x| x["value"].as_str()), Some(Some("…")));
+    assert_eq!(
+        f_redis.iter().find(|x| x["rule"] == "url-userinfo").map(|x| (x["class"].as_str(), x["value"].as_str())),
+        Some((Some("credential"), Some("…")))
+    );
     assert_eq!(
         f_redis.iter().find(|x| x["rule"] == "url").map(|x| x["value"].as_str()),
         Some(Some(format!("{pw_prefix}…").as_str()))
@@ -3059,19 +3116,22 @@ fn db_url_with_non_reserved_domain_and_ipv4_preserves_both_rules_and_masks_secre
 
     let pg_driver_internal = cat(&["postgresql+psycopg2", "://app:", &pw, "@", "prod-db", ".internal:5432/main"]);
     let out_pg = scan_line(&pg_driver_internal);
-    assert_eq!(rules_of(&out_pg), "email,url");
+    assert_eq!(rules_of(&out_pg), "url-userinfo,url");
     assert!(!out_pg.stdout.contains(&pw), "stdout={}", out_pg.stdout);
     let f_pg = findings(&out_pg).unwrap();
-    assert_eq!(f_pg.iter().find(|x| x["rule"] == "email").map(|x| x["value"].as_str()), Some(Some("…")));
+    assert_eq!(
+        f_pg.iter().find(|x| x["rule"] == "url-userinfo").map(|x| (x["class"].as_str(), x["value"].as_str())),
+        Some((Some("credential"), Some("…")))
+    );
 
-    // 5 文字以下の password は db-credential/url では撃たず、email 側では先頭マスクして報告する
+    // 5 文字以下の password は db-credential/url では撃たず、credential/url-userinfo でマスクして報告する
     let short_internal = cat(&["redis", "://:", "Ab3dE", "@", "prod-redis", ".internal:6379/0"]);
     let out_short = scan_line(&short_internal);
-    assert_eq!(rules_of(&out_short), "email");
+    assert_eq!(rules_of(&out_short), "url-userinfo");
     let f_short = findings(&out_short).unwrap();
     assert_eq!(
-        f_short.iter().find(|x| x["rule"] == "email").map(|x| x["value"].as_str()),
-        Some(Some("…@prod-redis.internal"))
+        f_short.iter().find(|x| x["rule"] == "url-userinfo").map(|x| (x["class"].as_str(), x["value"].as_str())),
+        Some((Some("credential"), Some("…")))
     );
 
     // IPv4 ホスト + 空ユーザー名 DB URL 末尾 /0 は ipv4 と url を両方検出し、password はマスクしつつ隣接する IPv4 値は保持する
@@ -3086,6 +3146,52 @@ fn db_url_with_non_reserved_domain_and_ipv4_preserves_both_rules_and_masks_secre
         f_ip.iter().find(|x| x["rule"] == "url").map(|x| x["value"].as_str()),
         Some(Some(format!("{pw_prefix}…").as_str()))
     );
+
+    // 記号入り DB URL パスワードでは url と url-userinfo の両方を残しつつ、url-userinfo の値を "…" へ伏せて
+    // 秘密の別位置からの二重露出 (7 文字以上の連続断片) を防ぐ
+    let sym_p1 = gen(ALNUM, 6, 611);
+    let sym_p2 = gen(ALNUM, 7, 612);
+    let sym_pw = cat(&[&sym_p1, "!", &sym_p2]);
+    let pg_sym = cat(&["postgres", "://app:", &sym_pw, "@", "prod-db", ".internal:5432/main"]);
+    let out_sym = scan_line(&pg_sym);
+    assert_eq!(rules_of(&out_sym), "url-userinfo,url");
+    let f_sym = findings(&out_sym).unwrap();
+    assert_eq!(
+        f_sym.iter().find(|x| x["rule"] == "url-userinfo").map(|x| (x["class"].as_str(), x["value"].as_str())),
+        Some((Some("credential"), Some("…")))
+    );
+    assert_eq!(
+        f_sym.iter().find(|x| x["rule"] == "url").map(|x| x["value"].as_str()),
+        Some(Some(format!("{sym_p1}…").as_str()))
+    );
+    assert_no_7char_fragment(&out_sym.stdout, &sym_pw, "pg symbol password");
+
+    // Azure ADv2 形トークンを userinfo に含む場合も azure-adv2 と url-userinfo の両方を残しつつ url-userinfo を "…" に伏せる
+    let az_tail = gen(ALNUM, 34, 613);
+    let az_head = "Ab1";
+    let az_tok = cat(&[az_head, "8Q~", &az_tail]);
+    let az_url = cat(&["https://", &az_tok, "@api.corp.io/v1"]);
+    let out_az = scan_line(&az_url);
+    assert_eq!(rules_of(&out_az), "url-userinfo,azure-adv2");
+    let f_az = findings(&out_az).unwrap();
+    assert_eq!(
+        f_az.iter().find(|x| x["rule"] == "url-userinfo").map(|x| (x["class"].as_str(), x["value"].as_str())),
+        Some((Some("credential"), Some("…")))
+    );
+    assert_eq!(
+        f_az.iter().find(|x| x["rule"] == "azure-adv2").map(|x| x["value"].as_str()),
+        Some(Some(format!("{az_head}8Q~…").as_str()))
+    );
+    assert_no_7char_fragment(&out_az.stdout, &az_tok, "azure-adv2 userinfo");
+}
+
+fn assert_no_7char_fragment(stdout: &str, secret: &str, label: &str) {
+    let chars: Vec<char> = secret.chars().collect();
+    assert!(chars.len() >= 7, "{label}: secret too short for fragment check");
+    for w in chars.windows(7) {
+        let frag: String = w.iter().collect();
+        assert!(!stdout.contains(&frag), "{label}: 7-char fragment leaked into scanner output");
+    }
 }
 
 #[test]
@@ -3619,5 +3725,194 @@ fn embedded_aws_names_flag_at_cloud_credential_even_under_generic_exemption() {
             let out = scan(&p, repo, format!("+++ b/{path}\n@@ -0,0 +1 @@\n+{line}\n"));
             assert_eq!(rules_of(&out), "none", "bounded AWS example on {repo}/{path}");
         }
+    }
+}
+
+#[test]
+fn url_userinfo_classified_as_credential_not_email_1750() {
+    if reference_mode() {
+        return;
+    }
+    let t = Tmp::new();
+    // agents 側 policy (handovers/**, audits/** で email を免除し credential は免除しない) と同型の合成 policy
+    let policy = json!({
+        "version": 1,
+        "repos": {
+            "example/repo": {"exempt": []},
+            "example/agents-like": {
+                "exempt": [
+                    {"paths": ["handovers/**"], "classes": ["net-*", "email"], "why": "doc"},
+                    {"paths": ["audits/**"], "classes": ["net-*", "email"], "why": "audit"},
+                    {"paths": ["extra/**"], "classes": ["credential/generic"], "why": "generic only"}
+                ]
+            }
+        }
+    });
+    let p = t.file("policy.json", &policy.to_string());
+    let scan_at = |repo: &str, path: &str, line: &str| {
+        scan(&p, repo, format!("+++ b/{path}\n@@ -0,0 +1 @@\n+{line}\n"))
+    };
+
+    let pw = gen(ALNUM, 10, 1750);
+    let pw_prefix: String = pw.chars().take(6).collect();
+    let pw_at = gen(ALNUM, 10, 1751);
+    let pw_at_prefix: String = pw_at.chars().take(6).collect();
+    let tok = format!("{}AbCdEf{}", "op", gen(ALNUM, 8, 1752));
+    let tok_prefix: String = tok.chars().take(6).collect();
+    let hex_tok = "0123456789abcdef0123456789abcdef";
+    let hex_prefix: String = hex_tok.chars().take(6).collect();
+    let prod_mail = cat(&["alice", "@", "corp.example-prod.io"]);
+
+    // (a) email exempt path (handovers/**, audits/**), credential/generic exempt path (extra/**),
+    //     非 exempt path, および行内 pragma のいずれでも credential/url-userinfo として検出・マスクされる
+    let must_block_userinfo: Vec<(&str, String, String, Vec<String>)> = vec![
+        (
+            "password 形",
+            cat(&["https://alice:", &pw, "@", "corp.example-prod.io:8080/org/repo.git"]),
+            format!("{pw_prefix}…"),
+            vec![pw.clone()],
+        ),
+        (
+            "空ユーザ password 形",
+            cat(&["https://:", &pw, "@", "corp.example-prod.io:8080/org/repo.git"]),
+            format!("{pw_prefix}…"),
+            vec![pw.clone()],
+        ),
+        (
+            "複数コロン password 形",
+            cat(&["https://alice:pw1:", &pw, "@", "corp.example-prod.io:8080/org/repo.git"]),
+            format!("{pw_prefix}…"),
+            vec![pw.clone()],
+        ),
+        (
+            "パスワード内の @ (domain 断片も漏らさない)",
+            cat(&["https://alice:", &pw_at, "@inner.corp.io@", "corp.example-prod.io:8080/org/repo.git"]),
+            format!("{pw_at_prefix}…"),
+            vec![pw_at.clone(), "inner.corp.io".to_string()],
+        ),
+        (
+            "単一トークン形 (不透明トークン)",
+            cat(&["https://", &tok, "@", "corp.example-prod.io/org/repo.git"]),
+            format!("{tok_prefix}…"),
+            vec![tok.clone()],
+        ),
+        (
+            "単一トークン形 (長い hex)",
+            cat(&["https://", hex_tok, "@", "github.com/org/repo.git"]),
+            format!("{hex_prefix}…"),
+            vec![hex_tok.to_string()],
+        ),
+        (
+            "fail-closed: 混在条件を満たす長い単一 userinfo",
+            cat(&["https://", "DeployUser2024x", "@", "corp.example-prod.io/api"]),
+            "Deploy…".to_string(),
+            vec!["DeployUser2024x".to_string()],
+        ),
+        (
+            "ssh:// password 形",
+            cat(&["ssh://alice:", &pw, "@", "corp.example-prod.io:2222/srv/app"]),
+            format!("{pw_prefix}…"),
+            vec![pw.clone()],
+        ),
+        (
+            "日本語文脈 (スペース区切り)",
+            cat(&["設定 https://alice:", &pw, "@", "corp.example-prod.io/api を確認"]),
+            format!("{pw_prefix}…"),
+            vec![pw.clone()],
+        ),
+        (
+            "日本語文脈 (直結)",
+            cat(&["参照https://alice:", &pw, "@", "corp.example-prod.io/api"]),
+            format!("{pw_prefix}…"),
+            vec![pw.clone()],
+        ),
+        (
+            "日本語を含むパスワード部",
+            cat(&["https://alice:秘密", &pw, "@", "corp.example-prod.io/api"]),
+            format!("{pw_prefix}…"),
+            vec![pw.clone()],
+        ),
+        (
+            "行内 pragma があっても抑止されない",
+            cat(&["https://alice:", &pw, "@", "corp.example-prod.io/api # secret-scan-gate:allow"]),
+            format!("{pw_prefix}…"),
+            vec![pw.clone()],
+        ),
+    ];
+    for (desc, line, want_value, forbidden) in &must_block_userinfo {
+        for (repo, path) in [
+            ("example/repo", "f.md"),
+            ("example/agents-like", "handovers/2026-12-20.md"),
+            ("example/agents-like", "audits/check.md"),
+            ("example/agents-like", "extra/note.md"),
+        ] {
+            let out = scan_at(repo, path, line);
+            assert_eq!(out.code, Some(0), "{desc} on {repo}/{path}: stderr={}", out.stderr);
+            let fs = findings(&out).expect("valid scanner json");
+            assert_eq!(fs.len(), 1, "{desc} on {repo}/{path}: stdout={}", out.stdout);
+            assert_eq!(fs[0]["class"], "credential", "{desc} on {repo}/{path}: {fs:?}");
+            assert_eq!(fs[0]["rule"], "url-userinfo", "{desc} on {repo}/{path}: {fs:?}");
+            assert_eq!(fs[0]["value"], *want_value, "{desc} on {repo}/{path}: {fs:?}");
+            for secret in forbidden {
+                assert!(
+                    !out.stdout.contains(secret),
+                    "{desc} on {repo}/{path}: forbidden value leaked into scanner output"
+                );
+            }
+        }
+    }
+
+    // DB URL の 5 文字パスワードは db-credential/url では撃たず、email exempt 下でも credential/url-userinfo で止まる
+    let short_db = cat(&["redis", "://:", "Ab3dE", "@", "prod-redis", ".internal:6379/0"]);
+    let out_short_db = scan_at("example/agents-like", "handovers/db.md", &short_db);
+    assert_eq!(rules_of(&out_short_db), "url-userinfo");
+    let fs_short_db = findings(&out_short_db).unwrap();
+    assert_eq!(fs_short_db[0]["class"], "credential");
+    assert_eq!(fs_short_db[0]["value"], "…");
+
+    // (b) 通常の email は従来どおり email クラス・値不変で、handovers/**・audits/** の email exempt と pragma が効く
+    let normal_emails = [
+        ("素の email", format!("contact {prod_mail} now")),
+        ("mailto:", format!("mailto:{prod_mail}")),
+        ("クエリ内 email", format!("https://docs.corp.io/?email={prod_mail}")),
+        ("ユーザ名のみの URL", cat(&["https://", &prod_mail, ":8080/api"])),
+        ("scheme 無し email:password", format!("{prod_mail}:s3cr3t")),
+        ("先行 URL + カンマ + email", format!("https://docs.corp.io:8080,{prod_mail}")),
+        ("先行 URL + 日本語読点 + email", format!("https://docs.corp.io、{prod_mail}")),
+        ("ポート付き markdown リンク直後 + email", format!("[docs](https://docs.corp.io:8080):{prod_mail}")),
+        ("ポート付き括弧閉じ + カンマ + email", format!("(https://docs.corp.io:8080),{prod_mail}")),
+        ("ポート付き日本語読点 + email", format!("https://docs.corp.io:8080、{prod_mail}")),
+    ];
+    for (desc, line) in &normal_emails {
+        let out = scan_at("example/repo", "f.md", line);
+        let fs = findings(&out).expect("valid scanner json");
+        assert_eq!(fs.len(), 1, "{desc}: {fs:?}");
+        assert_eq!(fs[0]["class"], "email", "{desc}: {fs:?}");
+        assert_eq!(fs[0]["rule"], "email", "{desc}: {fs:?}");
+        assert_eq!(fs[0]["value"], prod_mail, "{desc}: {fs:?}");
+
+        for path in ["handovers/2026-12-20.md", "audits/check.md"] {
+            let exempt_out = scan_at("example/agents-like", path, line);
+            assert_eq!(rules_of(&exempt_out), "none", "{desc} should remain exempt on {path}");
+        }
+
+        let pragma_out = scan_at("example/repo", "f.md", &format!("{line} # secret-scan-gate:allow"));
+        assert_eq!(rules_of(&pragma_out), "none", "{desc} should remain pragma-suppressible");
+    }
+
+    // (c) userinfo を含まない通常 URL・空パスワード・コロン単体・VCS SSH は誤検出しない
+    let benign_urls = [
+        "https://docs.corp.io/path?a=b#frag",
+        "https://docs.corp.io:8443/api/v1/health",
+        "https://alice:@corp.example-prod.io/api",
+        "https://:@corp.example-prod.io/api",
+        "https://git@github.com:443/org/repo.git",
+        "git clone ssh://git@git.example-corp.io:2222/owner/repo",
+        "https://docs.corp.io/?remote=git@github.com:owner/repo",
+        "参照 https://docs.corp.io/guide を読む",
+    ];
+    for line in benign_urls {
+        let out = scan_at("example/repo", "f.md", line);
+        assert_eq!(rules_of(&out), "none", "benign URL falsely flagged: {line} -> {}", out.stdout);
     }
 }
