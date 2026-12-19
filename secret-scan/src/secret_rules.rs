@@ -300,25 +300,25 @@ fn authority_fragment_valid(after: &str) -> bool {
     if pre.contains([',', ';']) {
         return false;
     }
-    // ポートらしい (数字で始まる英数字) 直後の `,` / `;` は、先行 URL が完結して
-    // 列挙や次のキー (`{url:…,email:…}` 等) が続く形なので authority 外。
-    // ドットのないホスト (localhost や単一ラベルの社内ホスト) も対象にする。
-    // 割り切り: `user:123,…` のように数字+区切りで始まるパスワードとは断片だけでは
+    // ポートらしい (ASCII 数字のみの列) 直後の区切り・閉じ記号 (`,` `;` `)` `]` `}` `、` `。` `）` `」`) は、
+    // 先行 URL が完結して列挙・括弧閉じ・markdown リンク・次のキー (`{url:…,email:…}` 等) が
+    // 続く形なので authority 外。ドットのないホスト (localhost や単一ラベルの社内ホスト) も対象にする。
+    // 数字+英字始まり (`:9xK2,…` 等) はポートではないため authority 断片として扱う。
+    // 割り切り: `user:123,…` のように数字のみ+終端記号で始まるパスワードとは断片だけでは
     // 区別できないため、その形のパスワード末尾はマスクされずに報告されうる。
-    // 列挙形 (設定・ドキュメント内の URL 羅列) の方が頻度が高いと判断し、そちらを優先する
+    // 列挙・括弧閉じ形 (設定・ドキュメント内の URL 羅列やリンク) の方が頻度が高いと判断し、そちらを優先する
     if let Some(post) = post {
-        let bytes = post.as_bytes();
-        let run = post.bytes().take_while(|b| b.is_ascii_alphanumeric()).count();
-        // ポートの直後に引用符が 1 つ挟まる形 (`:8080','` のようなクォート列) も完結とみなす
-        let mut idx = run;
-        if bytes.get(idx) == Some(&b'\'') {
-            idx += 1;
-        }
-        if run > 0
-            && bytes.first().is_some_and(u8::is_ascii_digit)
-            && bytes.get(idx).is_some_and(|b| *b == b',' || *b == b';')
-        {
-            return false;
+        let run = post.bytes().take_while(u8::is_ascii_digit).count();
+        if run > 0 {
+            // ポートの直後に引用符が 1 つ挟まる形 (`:8080','` のようなクォート列) も完結とみなす
+            let tail = post[run..].strip_prefix('\'').unwrap_or(&post[run..]);
+            if tail
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, ',' | ';' | ')' | ']' | '}' | '、' | '。' | '）' | '」'))
+            {
+                return false;
+            }
         }
     }
     true
@@ -360,12 +360,22 @@ fn is_url_userinfo_password(before: &str) -> bool {
     url_authority_after(before).is_some_and(|(_, after)| after.contains(':'))
 }
 
+/// UUID (8-4-4-4-12 の hex+ハイフン、長さ 36) の形か厳密に判定する。
+fn is_uuid_shaped(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
 /// 単一トークン userinfo (`scheme://<token>@host`) の token が credential らしい形か。
 /// ユーザ名だけの URL (`https://alice@…`) は値不変の契約を守り、PAT のような形
 /// (ある程度の長さがあり数字・大文字・小文字が混ざる) だけをマスク対象にする。
 fn is_credential_shaped(s: &str) -> bool {
-    // 長い hex 文字列 (API キー等) は混在条件を満たさなくても credential とみなす
-    if s.len() >= 20 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+    // 長い hex 文字列 (API キー等) や UUID 形は混在条件を満たさなくても credential とみなす
+    if (s.len() >= 20 && s.bytes().all(|b| b.is_ascii_hexdigit())) || is_uuid_shaped(s) {
         return true;
     }
     s.len() >= 12
@@ -468,8 +478,10 @@ fn check_email(local: &str, domain: &str, before: &str, rest: &str) -> bool {
     if l.starts_with("noreply") || l.starts_with("no-reply") || l.starts_with("donotreply") || l.starts_with("do-not-reply") {
         return false;
     }
-    // local も先頭ラベルも 2 文字以下の組 (ab@cd.io など) は実アドレスとして事実上あり得ない
-    !(local.chars().count() < 3 && domain_lower.split('.').next().unwrap_or("").chars().count() < 3)
+    // local も先頭ラベルも 2 文字以下の組 (ab@cd.io など) は実アドレスとして事実上あり得ない。
+    // userinfo 文脈ではパスワード末尾の短断片+短いサブドメイン (MyP4ss!99@db.corp.io 等) を見落とさないため除外しない
+    has_userinfo_prefix
+        || !(local.chars().count() < 3 && domain_lower.split('.').next().unwrap_or("").chars().count() < 3)
 }
 
 // Unicode の Nd は 10 個連続の block で、先頭が 0。Python の int() が全角数字なども読むので、
@@ -1599,8 +1611,29 @@ mod tests {
         assert!(!check_email("git", "github.com", "https://localhost:8080,", ""));
         assert!(!is_url_host("https://localhost:8080,a@"));
         assert!(!is_url_userinfo_password("https://a.example-corp.io:8080','"));
-        // 割り切り (authority_fragment_valid のコメント参照): 数字+区切りで始まるパスワード末尾は列挙形を優先して authority 外とみなす
+        // 割り切り (authority_fragment_valid のコメント参照): 数字のみ+終端記号で始まるパスワード末尾は列挙・閉じ形を優先して authority 外とみなす
         assert!(!is_url_userinfo_password("https://alice:123,"));
+        // fix round 1 (修正 2): ポート + 閉じ punctuation / 日本語句読点は authority 外、数字+英字始まりは authority 内
+        assert!(!is_url_userinfo_password("[docs](https://docs.corp.io:8080):"));
+        assert!(!is_url_userinfo_password("(https://docs.corp.io:8080),"));
+        assert!(!is_url_userinfo_password("https://docs.corp.io:8080、"));
+        assert!(!is_url_userinfo_password("https://docs.corp.io:8080。"));
+        assert!(!is_url_userinfo_password("https://docs.corp.io:8080）"));
+        assert!(!is_url_userinfo_password("https://docs.corp.io:8080」"));
+        assert!(!is_url_userinfo_password("https://docs.corp.io:8080]"));
+        assert!(!is_url_userinfo_password("https://docs.corp.io:8080}"));
+        assert!(is_url_userinfo_password("https://alice:9xK2,"));
+        // fix round 1 (修正 3): userinfo 文脈では短い local+短い先頭ラベルの除外を掛けない
+        assert!(check_email("99", "db.corp.io", "https://alice:MyP4ss!", ""));
+        assert!(!check_email("ab", "cd.io", "", ""));
+        // fix round 1 (修正 4): UUID 形は credential/url-userinfo、非 UUID や通常ユーザ名は対象外
+        assert!(is_url_userinfo_token("https://", "550e8400-e29b-41d4-a716-446655440000"));
+        assert!(is_url_userinfo_token("https://", "550E8400-E29B-41D4-A716-446655440000"));
+        assert!(!is_url_userinfo_token("https://", "550e8400-e29b-41d4-a716-44665544000"));
+        assert!(!is_url_userinfo_token("https://", "550e8400-e29b-41d4-a716-4466554400000"));
+        assert!(!is_url_userinfo_token("https://", "550e840-0e29b-41d4-a716-446655440000"));
+        assert!(!is_url_userinfo_token("https://", "550e8400-e29b-41d4-a716-44665544000g"));
+        assert!(!is_url_userinfo_token("https://", "deploy-user-01"));
         // cross-check fix round: 記号の後ろや先頭の `'` でもパスワード文脈を切らない
         assert!(is_url_userinfo_password("https://alice:p!'"));
         assert!(is_url_userinfo_password("https://user:'"));

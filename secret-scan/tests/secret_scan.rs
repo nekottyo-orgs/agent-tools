@@ -1301,17 +1301,16 @@ fn value_overlapping_a_credential_with_repeated_text_is_masked() {
     let t = Tmp::new();
     let p = t.file("policy.json", &policy_json().to_string());
     let pw = gen(ALNUM, 12, 413);
-    let pw_prefix: String = pw.chars().take(6).collect();
     let out = scan(&p, "example/repo", &format!("+++ b/f.md\n@@ -0,0 +1 @@\n+DSN=postgres://{pw}:{pw}@db.corp.io/app\n"));
     assert_eq!(out.code, Some(0), "stderr={}", out.stderr);
     assert!(!out.stdout.contains(&pw), "password の全体が出力に残っている: {}", out.stdout);
-    // url-userinfo は credential class のため MASKED_CLASSES 経由で先頭 6 文字に伏せる
+    // url-userinfo は db-credential/url と重なるため、二重露出防止として値を "…" に伏せる
     let fs = findings(&out).expect("valid scanner json");
     assert_eq!(
         fs.iter()
             .find(|x| x["rule"] == "url-userinfo")
             .map(|x| (x["class"].as_str(), x["value"].as_str())),
-        Some((Some("credential"), Some(format!("{pw_prefix}…").as_str()))),
+        Some((Some("credential"), Some("…"))),
         "url-userinfo の検出が期待通り伏せられていない: {fs:?}"
     );
 
@@ -1530,6 +1529,22 @@ fn email_url_boundary_1222() {
         // cross-check fix round: 記号の後ろの `'` でもパスワードがマスクされる / 長い hex トークンもマスクされる
         ("fixround: 記号後の apostrophe", cat(&["git clone \"https://alice:p!'", "Str0ngPass", "@corp.example-prod.io:8080/org/repo.git\""]), vec![("credential", "url-userinfo", "Str0ng…")]),
         ("fixround: 長い hex トークン", cat(&["git clone https://", "0123456789abcdef0123456789abcdef", "@github.com/org/repo.git"]), vec![("credential", "url-userinfo", "012345…")]),
+        // fix round 1 (修正 2): ポート付き先行 URL + 閉じ punctuation / 日本語句読点直後の通常 email
+        ("fixround1: ポート付き markdown リンク直後", "[docs](https://docs.corp.io:8080):alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("fixround1: ポート付き括弧閉じ + カンマ", "(https://docs.corp.io:8080),alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("fixround1: ポート付き日本語読点", "https://docs.corp.io:8080、alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("fixround1: ポート付き日本語句点", "https://docs.corp.io:8080。alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("fixround1: ポート付き全角閉じ括弧", "https://docs.corp.io:8080）alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("fixround1: ポート付き鉤括弧閉じ", "https://docs.corp.io:8080」alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("fixround1: ポート付き角括弧閉じ", "https://docs.corp.io:8080]alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("fixround1: ポート付き波括弧閉じ", "https://docs.corp.io:8080}alice@corp.example-prod.io".into(), vec![("email", "email", "alice@corp.example-prod.io")]),
+        ("fixround1: 数字+英字+カンマ始まりパスワード", cat(&["https://alice:9xK2,", "Str0ngPass", "@corp.example-prod.io/api"]), vec![("credential", "url-userinfo", "Str0ng…")]),
+        // fix round 1 (修正 3): userinfo 文脈では短い local+短い先頭ラベルの除外を掛けない
+        ("fixround1: userinfo 短い末尾断片+短いサブドメイン", cat(&["https://alice:MyP4ss!", "99", "@db.corp.io/api"]), vec![("credential", "url-userinfo", "…")]),
+        ("fixround1: 素の短い組 email は無検出", "contact ab@cd.io".into(), vec![]),
+        // fix round 1 (修正 4): UUID 形 userinfo は credential/url-userinfo、ハイフン入り通常ユーザ名は email
+        ("fixround1: UUID トークン userinfo", cat(&["https://", "550e8400-e29b-41d4-a716-446655440000", "@api.corp.io"]), vec![("credential", "url-userinfo", "550e84…")]),
+        ("fixround1: ハイフン入り通常ユーザ名", "https://deploy-user-01@corp.example-prod.io/api".into(), vec![("email", "email", "deploy-user-01@corp.example-prod.io")]),
     ];
     let mut ng = Vec::new();
     for (desc, line, want) in &cases {
@@ -3092,7 +3107,7 @@ fn db_url_with_non_reserved_domain_and_ipv4_preserves_both_rules_and_masks_secre
     let f_redis = findings(&out_redis).unwrap();
     assert_eq!(
         f_redis.iter().find(|x| x["rule"] == "url-userinfo").map(|x| (x["class"].as_str(), x["value"].as_str())),
-        Some((Some("credential"), Some(format!("{pw_prefix}…").as_str())))
+        Some((Some("credential"), Some("…")))
     );
     assert_eq!(
         f_redis.iter().find(|x| x["rule"] == "url").map(|x| x["value"].as_str()),
@@ -3106,7 +3121,7 @@ fn db_url_with_non_reserved_domain_and_ipv4_preserves_both_rules_and_masks_secre
     let f_pg = findings(&out_pg).unwrap();
     assert_eq!(
         f_pg.iter().find(|x| x["rule"] == "url-userinfo").map(|x| (x["class"].as_str(), x["value"].as_str())),
-        Some((Some("credential"), Some(format!("{pw_prefix}…").as_str())))
+        Some((Some("credential"), Some("…")))
     );
 
     // 5 文字以下の password は db-credential/url では撃たず、credential/url-userinfo でマスクして報告する
@@ -3131,6 +3146,52 @@ fn db_url_with_non_reserved_domain_and_ipv4_preserves_both_rules_and_masks_secre
         f_ip.iter().find(|x| x["rule"] == "url").map(|x| x["value"].as_str()),
         Some(Some(format!("{pw_prefix}…").as_str()))
     );
+
+    // 記号入り DB URL パスワードでは url と url-userinfo の両方を残しつつ、url-userinfo の値を "…" へ伏せて
+    // 秘密の別位置からの二重露出 (7 文字以上の連続断片) を防ぐ
+    let sym_p1 = gen(ALNUM, 6, 611);
+    let sym_p2 = gen(ALNUM, 7, 612);
+    let sym_pw = cat(&[&sym_p1, "!", &sym_p2]);
+    let pg_sym = cat(&["postgres", "://app:", &sym_pw, "@", "prod-db", ".internal:5432/main"]);
+    let out_sym = scan_line(&pg_sym);
+    assert_eq!(rules_of(&out_sym), "url-userinfo,url");
+    let f_sym = findings(&out_sym).unwrap();
+    assert_eq!(
+        f_sym.iter().find(|x| x["rule"] == "url-userinfo").map(|x| (x["class"].as_str(), x["value"].as_str())),
+        Some((Some("credential"), Some("…")))
+    );
+    assert_eq!(
+        f_sym.iter().find(|x| x["rule"] == "url").map(|x| x["value"].as_str()),
+        Some(Some(format!("{sym_p1}…").as_str()))
+    );
+    assert_no_7char_fragment(&out_sym.stdout, &sym_pw, "pg symbol password");
+
+    // Azure ADv2 形トークンを userinfo に含む場合も azure-adv2 と url-userinfo の両方を残しつつ url-userinfo を "…" に伏せる
+    let az_tail = gen(ALNUM, 34, 613);
+    let az_head = "Ab1";
+    let az_tok = cat(&[az_head, "8Q~", &az_tail]);
+    let az_url = cat(&["https://", &az_tok, "@api.corp.io/v1"]);
+    let out_az = scan_line(&az_url);
+    assert_eq!(rules_of(&out_az), "url-userinfo,azure-adv2");
+    let f_az = findings(&out_az).unwrap();
+    assert_eq!(
+        f_az.iter().find(|x| x["rule"] == "url-userinfo").map(|x| (x["class"].as_str(), x["value"].as_str())),
+        Some((Some("credential"), Some("…")))
+    );
+    assert_eq!(
+        f_az.iter().find(|x| x["rule"] == "azure-adv2").map(|x| x["value"].as_str()),
+        Some(Some(format!("{az_head}8Q~…").as_str()))
+    );
+    assert_no_7char_fragment(&out_az.stdout, &az_tok, "azure-adv2 userinfo");
+}
+
+fn assert_no_7char_fragment(stdout: &str, secret: &str, label: &str) {
+    let chars: Vec<char> = secret.chars().collect();
+    assert!(chars.len() >= 7, "{label}: secret too short for fragment check");
+    for w in chars.windows(7) {
+        let frag: String = w.iter().collect();
+        assert!(!stdout.contains(&frag), "{label}: 7-char fragment leaked into scanner output");
+    }
 }
 
 #[test]
@@ -3818,6 +3879,9 @@ fn url_userinfo_classified_as_credential_not_email_1750() {
         ("scheme 無し email:password", format!("{prod_mail}:s3cr3t")),
         ("先行 URL + カンマ + email", format!("https://docs.corp.io:8080,{prod_mail}")),
         ("先行 URL + 日本語読点 + email", format!("https://docs.corp.io、{prod_mail}")),
+        ("ポート付き markdown リンク直後 + email", format!("[docs](https://docs.corp.io:8080):{prod_mail}")),
+        ("ポート付き括弧閉じ + カンマ + email", format!("(https://docs.corp.io:8080),{prod_mail}")),
+        ("ポート付き日本語読点 + email", format!("https://docs.corp.io:8080、{prod_mail}")),
     ];
     for (desc, line) in &normal_emails {
         let out = scan_at("example/repo", "f.md", line);
