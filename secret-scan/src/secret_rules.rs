@@ -1254,6 +1254,20 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
             r"(?:-----BEGIN(?: [A-Z0-9]+(?:-[A-Z0-9]+)*)* PRIVATE KEY(?: BLOCK)?-----|---- BEGIN(?: [A-Z0-9]+(?:-[A-Z0-9]+)*)* PRIVATE KEY(?: BLOCK)? ----)",
             plain(),
         ),
+        // PuTTY 秘密鍵ファイル (.ppk) の先頭ヘッダ行 (format version 1/2/3)。
+        // 公開鍵のみの行 (`Public-Lines:`) や単語 `PuTTY` 単独は対象外とし、
+        // 実ヘッダと同じ厳密な大文字小文字でコロンまで照合する。
+        // 直前の境界は識別子の連結 (`fooPuTTY-...` 等) を除外するため。
+        rule("credential", "putty-key", r"(?<![A-Za-z0-9_-])PuTTY-User-Key-File-[123]:", plain()),
+        // age 秘密鍵: `AGE-SECRET-KEY-1` + 大文字 Bech32 58 文字。
+        // 公開鍵 (`age1` + 小文字 Bech32) や小文字の表記は対象外とし、大文字小文字を厳密に区別する。
+        // 直前の境界で語の一部を、直後の境界で 59 文字以上の過長トークンを除外する (57/58/59 境界)。
+        rule(
+            "credential",
+            "age-secret-key",
+            r"(?<![A-Za-z0-9-])AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}(?![A-Za-z0-9])",
+            plain(),
+        ),
         rule(
             "credential",
             "jwt",
@@ -1461,12 +1475,13 @@ mod tests {
     }
 
     #[test]
-    fn ルール表は_python_実装と同じ_35_本で_id_の並びが一致する() {
+    fn ルール表は_37_本で_id_の並びが一致する() {
         let ids: Vec<_> = rules().iter().map(|r| r.id).collect();
-        assert_eq!(ids.len(), 35);
+        assert_eq!(ids.len(), 37);
         assert_eq!(&ids[..5], ["mac", "mac", "ipv4", "ipv6", "email"]);
-        assert_eq!(&ids[13..18], ["npm", "dynatrace", "datadog-api-key", "datadog-app-key", "splunk-hec"]);
-        assert_eq!(&ids[32..], ["url", "jdbc", "env"]);
+        assert_eq!(&ids[11..15], ["pem", "putty-key", "age-secret-key", "jwt"]);
+        assert_eq!(&ids[15..20], ["npm", "dynatrace", "datadog-api-key", "datadog-app-key", "splunk-hec"]);
+        assert_eq!(&ids[34..], ["url", "jdbc", "env"]);
     }
 
     #[test]
