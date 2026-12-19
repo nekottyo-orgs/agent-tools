@@ -458,6 +458,95 @@ pub fn modules() -> Vec<Arc<dyn HookModule>> {
     gate_execs().into_iter().map(|g| Arc::new(g) as Arc<dyn HookModule>).collect()
 }
 
+fn targets_manifest_str(targets: HostTargets) -> &'static str {
+    match targets {
+        HostTargets::ClaudeOnly => "claude",
+        HostTargets::CodexOnly => "codex",
+        HostTargets::Both => "both",
+    }
+}
+
+fn failure_policy_manifest_str(policy: FailurePolicy) -> &'static str {
+    match policy {
+        FailurePolicy::FailClosed => "fail_closed",
+        FailurePolicy::FailOpen => "fail_open",
+    }
+}
+
+fn gate_manifest_value(execs: &[GateExec]) -> JsonValue {
+    let gates = execs
+        .iter()
+        .map(|g| {
+            let (words, substrings) = match g.prefilter {
+                Some(pf) => (pf.words, pf.substrings),
+                None => (&[][..], &[][..]),
+            };
+            JsonValue::Object(vec![
+                ("name".to_string(), JsonValue::String(g.name.to_string())),
+                (
+                    "event".to_string(),
+                    JsonValue::String(g.event.as_str().to_string()),
+                ),
+                (
+                    "matcher".to_string(),
+                    JsonValue::String(g.matcher.to_string()),
+                ),
+                (
+                    "targets".to_string(),
+                    JsonValue::String(targets_manifest_str(g.targets).to_string()),
+                ),
+                (
+                    "script".to_string(),
+                    JsonValue::String(g.script.to_string()),
+                ),
+                (
+                    "words".to_string(),
+                    JsonValue::Array(
+                        words
+                            .iter()
+                            .map(|w| JsonValue::String((*w).to_string()))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "substrings".to_string(),
+                    JsonValue::Array(
+                        substrings
+                            .iter()
+                            .map(|s| JsonValue::String((*s).to_string()))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "timeout_secs".to_string(),
+                    JsonValue::Number(g.timeout.as_secs().to_string()),
+                ),
+                (
+                    "failure_policy".to_string(),
+                    JsonValue::String(failure_policy_manifest_str(g.failure_policy).to_string()),
+                ),
+            ])
+        })
+        .collect();
+    JsonValue::Object(vec![
+        ("schema".to_string(), JsonValue::Number("1".to_string())),
+        ("gates".to_string(), JsonValue::Array(gates)),
+    ])
+}
+
+/// `gate_execs()` から canonical な gate manifest JSON (2 スペースインデント + 末尾改行) を生成する。
+///
+/// 同梱ファイル `hook-dispatcher/gate-manifest.json` は以下で再生成する:
+/// `cargo run --locked -p hook-dispatcher -- --print-gate-manifest > hook-dispatcher/gate-manifest.json`
+///
+/// 生成結果は `hooks-registration.json` の `dispatched` 定義との parity 検査の基準として
+/// release 成果物に同梱される。
+pub fn gate_manifest_json() -> String {
+    let mut out = gate_manifest_value(&gate_execs()).to_pretty_string();
+    out.push('\n');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,6 +909,119 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "timeout_override と pipe 合流スキップが効かず遅延した: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn bundled_gate_manifest_matches_generated_output() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("gate-manifest.json");
+        let bundled = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!(
+                "gate-manifest.json の読み込みに失敗しました ({}): {e}",
+                path.display()
+            )
+        });
+        let generated = gate_manifest_json();
+        assert_eq!(
+            bundled, generated,
+            "gate-manifest.json が gate_execs() の生成結果と一致しません。`cargo run --locked -p hook-dispatcher -- --print-gate-manifest > hook-dispatcher/gate-manifest.json` で再生成してください"
+        );
+    }
+
+    #[test]
+    fn gate_manifest_covers_boundary_entries_and_order() {
+        let manifest = gate_manifest_json();
+        assert!(manifest.ends_with('\n'));
+        let parsed = parse_json(manifest.as_bytes()).unwrap();
+        assert_eq!(parsed.get("schema"), Some(&JsonValue::Number("1".to_string())));
+
+        let gates = parsed.get_array("gates").expect("gates array missing");
+        let execs = gate_execs();
+        assert_eq!(gates.len(), execs.len());
+
+        for (entry, exec) in gates.iter().zip(execs.iter()) {
+            assert_eq!(entry.get_str("name"), Some(exec.name));
+            assert_eq!(entry.get_str("event"), Some(exec.event.as_str()));
+            assert_eq!(entry.get_str("matcher"), Some(exec.matcher));
+            assert_eq!(entry.get_str("script"), Some(exec.script));
+            assert_eq!(
+                entry.get("timeout_secs"),
+                Some(&JsonValue::Number(exec.timeout.as_secs().to_string()))
+            );
+            assert_eq!(
+                entry.get_str("failure_policy"),
+                Some(failure_policy_manifest_str(exec.failure_policy))
+            );
+        }
+
+        // prefilter が None の entry
+        let slack = gates
+            .iter()
+            .find(|g| g.get_str("name") == Some("slack-secret-scan-gate"))
+            .unwrap();
+        assert_eq!(slack.get_array("words"), Some(&[][..]));
+        assert_eq!(slack.get_array("substrings"), Some(&[][..]));
+        assert_eq!(slack.get_str("targets"), Some("claude"));
+        assert_eq!(slack.get_str("failure_policy"), Some("fail_closed"));
+
+        // words が空で substrings のみの entry
+        let dep_bash = gates
+            .iter()
+            .find(|g| {
+                g.get_str("name") == Some("dep-manifest-gate")
+                    && g.get_str("matcher") == Some("Bash")
+            })
+            .unwrap();
+        assert_eq!(dep_bash.get_str("targets"), Some("codex"));
+        assert_eq!(dep_bash.get_array("words"), Some(&[][..]));
+        let expected_subs: Vec<JsonValue> = LOCKFILE_SUBSTRINGS
+            .iter()
+            .map(|s| JsonValue::String((*s).to_string()))
+            .collect();
+        assert_eq!(dep_bash.get_array("substrings"), Some(expected_subs.as_slice()));
+
+        // timeout が 20 秒の entry
+        let pr_review = gates
+            .iter()
+            .find(|g| g.get_str("name") == Some("pr-review-request-gate"))
+            .unwrap();
+        assert_eq!(
+            pr_review.get("timeout_secs"),
+            Some(&JsonValue::Number("20".to_string()))
+        );
+        assert_eq!(pr_review.get_str("failure_policy"), Some("fail_closed"));
+    }
+
+    #[test]
+    fn gate_manifest_escapes_special_chars_and_handles_both_targets() {
+        let fixture = vec![GateExec {
+            name: "quote\"name\\ctrl\n",
+            event: HookEvent::PreToolUse,
+            matcher: "Edit|\"Write\"\t\\",
+            targets: HostTargets::Both,
+            script: "s\r\u{0008}\u{000C}\u{0000}\u{001f}.sh",
+            prefilter: Some(Prefilter {
+                words: &["a\"b", "c\\d"],
+                substrings: &["line\nbreak"],
+            }),
+            timeout: Duration::from_secs(15),
+            failure_policy: FailurePolicy::FailOpen,
+            hooks_dir_override: None,
+        }];
+        let json = gate_manifest_value(&fixture).to_pretty_string();
+        assert!(json.contains("\"name\": \"quote\\\"name\\\\ctrl\\n\""));
+        assert!(json.contains("\"matcher\": \"Edit|\\\"Write\\\"\\t\\\\\""));
+        assert!(json.contains("\"targets\": \"both\""));
+        assert!(json.contains("\"script\": \"s\\r\\b\\f\\u0000\\u001f.sh\""));
+        let reparsed = parse_json(json.as_bytes()).unwrap();
+        let entry = &reparsed.get_array("gates").unwrap()[0];
+        assert_eq!(entry.get_str("name"), Some("quote\"name\\ctrl\n"));
+        assert_eq!(entry.get_str("matcher"), Some("Edit|\"Write\"\t\\"));
+        assert_eq!(entry.get_str("targets"), Some("both"));
+        assert_eq!(
+            entry.get_str("script"),
+            Some("s\r\u{0008}\u{000C}\u{0000}\u{001f}.sh")
+        );
+        assert_eq!(entry.get_str("failure_policy"), Some("fail_open"));
     }
 
 }

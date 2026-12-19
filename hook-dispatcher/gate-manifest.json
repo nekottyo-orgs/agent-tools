@@ -1,0 +1,316 @@
+{
+  "schema": 1,
+  "gates": [
+    {
+      "name": "slack-secret-scan-gate",
+      "event": "PreToolUse",
+      "matcher": "mcp__claude_ai_Slack__.*",
+      "targets": "claude",
+      "script": "slack-secret-scan-gate.sh",
+      "words": [],
+      "substrings": [],
+      "timeout_secs": 10,
+      "failure_policy": "fail_closed"
+    },
+    {
+      "name": "vuln-adr-gate",
+      "event": "PreToolUse",
+      "matcher": "Edit|Write",
+      "targets": "claude",
+      "script": "vuln-adr-gate.sh",
+      "words": [],
+      "substrings": [],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "session-dirty-commit-gate",
+      "event": "PreToolUse",
+      "matcher": "Edit|Write|MultiEdit|apply_patch",
+      "targets": "claude",
+      "script": "session-dirty-commit-gate.sh",
+      "words": [],
+      "substrings": [],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "worktree-gate",
+      "event": "PreToolUse",
+      "matcher": "Edit|Write",
+      "targets": "claude",
+      "script": "worktree-gate.sh",
+      "words": [],
+      "substrings": [],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "dep-manifest-gate",
+      "event": "PreToolUse",
+      "matcher": "Edit|Write|MultiEdit",
+      "targets": "claude",
+      "script": "dep-manifest-gate.sh",
+      "words": [],
+      "substrings": [],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "frontdesk-write-gate",
+      "event": "PreToolUse",
+      "matcher": "Edit|Write|MultiEdit|NotebookEdit|mcp__.*",
+      "targets": "claude",
+      "script": "frontdesk-write-gate.sh",
+      "words": [],
+      "substrings": [],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "ask-user-auto-mode-gate",
+      "event": "PreToolUse",
+      "matcher": "AskUserQuestion",
+      "targets": "claude",
+      "script": "ask-user-auto-mode-gate.sh",
+      "words": [],
+      "substrings": [],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "monitor-watch-gate",
+      "event": "PreToolUse",
+      "matcher": "Monitor",
+      "targets": "claude",
+      "script": "monitor-watch-gate.sh",
+      "words": [],
+      "substrings": [],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "worktree-gate",
+      "event": "PreToolUse",
+      "matcher": "apply_patch",
+      "targets": "codex",
+      "script": "worktree-gate.sh",
+      "words": [],
+      "substrings": [],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "dep-manifest-gate",
+      "event": "PreToolUse",
+      "matcher": "apply_patch",
+      "targets": "codex",
+      "script": "dep-manifest-gate.sh",
+      "words": [],
+      "substrings": [],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "conventional-commit-gate",
+      "event": "PreToolUse",
+      "matcher": "Bash",
+      "targets": "codex",
+      "script": "conventional-commit-gate.sh",
+      "words": [
+        "git"
+      ],
+      "substrings": [
+        "CONVENTIONAL_COMMIT_SKIP"
+      ],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "pr-body-history-gate",
+      "event": "PreToolUse",
+      "matcher": "Bash",
+      "targets": "codex",
+      "script": "pr-body-history-gate.sh",
+      "words": [
+        "gh"
+      ],
+      "substrings": [],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "git-add-all-gate",
+      "event": "PreToolUse",
+      "matcher": "Bash",
+      "targets": "codex",
+      "script": "git-add-all-gate.sh",
+      "words": [
+        "git"
+      ],
+      "substrings": [
+        "GIT_ADD_ALL_OK"
+      ],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "github-ref-format-gate",
+      "event": "PreToolUse",
+      "matcher": "Bash",
+      "targets": "codex",
+      "script": "github-ref-format-gate.sh",
+      "words": [
+        "gh"
+      ],
+      "substrings": [
+        "pr-followthrough"
+      ],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "github-body-tone-gate",
+      "event": "PreToolUse",
+      "matcher": "Bash",
+      "targets": "codex",
+      "script": "github-body-tone-gate.sh",
+      "words": [
+        "gh"
+      ],
+      "substrings": [
+        "pr-followthrough"
+      ],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "pr-review-request-gate",
+      "event": "PreToolUse",
+      "matcher": "Bash",
+      "targets": "codex",
+      "script": "pr-review-request-gate.sh",
+      "words": [
+        "gh"
+      ],
+      "substrings": [],
+      "timeout_secs": 20,
+      "failure_policy": "fail_closed"
+    },
+    {
+      "name": "herdr-rotation-gate",
+      "event": "PreToolUse",
+      "matcher": "Bash",
+      "targets": "codex",
+      "script": "herdr-rotation-gate.sh",
+      "words": [
+        "herdr"
+      ],
+      "substrings": [
+        "compact-self",
+        "HERDR_ROTATE_OK",
+        "run-inbox.sh"
+      ],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "dep-manifest-gate",
+      "event": "PreToolUse",
+      "matcher": "Bash",
+      "targets": "codex",
+      "script": "dep-manifest-gate.sh",
+      "words": [],
+      "substrings": [
+        "pnpm-lock.yaml",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "yarn.lock",
+        "bun.lock",
+        "go.sum",
+        "gradle.lockfile"
+      ],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "aws-prod-profile-gate",
+      "event": "PreToolUse",
+      "matcher": "Bash",
+      "targets": "codex",
+      "script": "aws-prod-profile-gate.sh",
+      "words": [],
+      "substrings": [
+        "--profile",
+        "--p",
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+        "AWS_CONFIG_FILE",
+        ".aws/"
+      ],
+      "timeout_secs": 10,
+      "failure_policy": "fail_closed"
+    },
+    {
+      "name": "session-dirty-commit-gate",
+      "event": "PostToolUse",
+      "matcher": "Edit|Write|MultiEdit|apply_patch",
+      "targets": "claude",
+      "script": "session-dirty-commit-gate.sh",
+      "words": [],
+      "substrings": [],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "herdr-rotation-gate",
+      "event": "PostToolUse",
+      "matcher": "Bash",
+      "targets": "claude",
+      "script": "herdr-rotation-gate.sh",
+      "words": [
+        "herdr"
+      ],
+      "substrings": [
+        "compact-self",
+        "HERDR_ROTATE_OK",
+        "run-inbox.sh"
+      ],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "obsidian-html-tag-gate",
+      "event": "PostToolUse",
+      "matcher": "Edit|Write|MultiEdit",
+      "targets": "claude",
+      "script": "obsidian-html-tag-gate.sh",
+      "words": [],
+      "substrings": [],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "code-comment-tone-gate",
+      "event": "PostToolUse",
+      "matcher": "Edit|Write|MultiEdit",
+      "targets": "claude",
+      "script": "code-comment-tone-gate.sh",
+      "words": [],
+      "substrings": [],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    },
+    {
+      "name": "write-doc-humanize-gate",
+      "event": "SubagentStop",
+      "matcher": "*",
+      "targets": "claude",
+      "script": "write-doc-humanize-gate.sh",
+      "words": [],
+      "substrings": [],
+      "timeout_secs": 10,
+      "failure_policy": "fail_open"
+    }
+  ]
+}

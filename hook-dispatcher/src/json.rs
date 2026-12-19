@@ -67,6 +67,12 @@ impl JsonValue {
         write_json(self, &mut out);
         out
     }
+
+    pub fn to_pretty_string(&self) -> String {
+        let mut out = String::new();
+        write_json_pretty(self, 0, &mut out);
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -425,6 +431,60 @@ fn write_json(val: &JsonValue, out: &mut String) {
     }
 }
 
+fn write_json_pretty(val: &JsonValue, indent: usize, out: &mut String) {
+    match val {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(true) => out.push_str("true"),
+        JsonValue::Bool(false) => out.push_str("false"),
+        JsonValue::Number(n) => out.push_str(n),
+        JsonValue::String(s) => write_json_str(s, out),
+        JsonValue::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push_str("[\n");
+            let next = indent + 1;
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(",\n");
+                }
+                push_indent(next, out);
+                write_json_pretty(item, next, out);
+            }
+            out.push('\n');
+            push_indent(indent, out);
+            out.push(']');
+        }
+        JsonValue::Object(entries) => {
+            if entries.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push_str("{\n");
+            let next = indent + 1;
+            for (idx, (k, v)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(",\n");
+                }
+                push_indent(next, out);
+                write_json_str(k, out);
+                out.push_str(": ");
+                write_json_pretty(v, next, out);
+            }
+            out.push('\n');
+            push_indent(indent, out);
+            out.push('}');
+        }
+    }
+}
+
+fn push_indent(level: usize, out: &mut String) {
+    for _ in 0..level {
+        out.push_str("  ");
+    }
+}
+
 fn write_json_str(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
@@ -460,6 +520,40 @@ mod tests {
         assert_eq!(v.get_str("u"), Some("😀日本語"));
         let serialized = v.to_compact_string();
         let reparsed = parse_json(serialized.as_bytes()).unwrap();
+        assert_eq!(v, reparsed);
+    }
+
+    #[test]
+    fn pretty_prints_nested_values_and_escapes_control_chars() {
+        let v = JsonValue::Object(vec![
+            (
+                "escaped".to_string(),
+                JsonValue::String("q\"b\\n\n\r\t\u{0008}\u{000C}\u{0000}\u{001f}".to_string()),
+            ),
+            ("empty_arr".to_string(), JsonValue::Array(vec![])),
+            ("empty_obj".to_string(), JsonValue::Object(vec![])),
+            (
+                "arr".to_string(),
+                JsonValue::Array(vec![
+                    JsonValue::Number("1".to_string()),
+                    JsonValue::String("a".to_string()),
+                ]),
+            ),
+        ]);
+        let pretty = v.to_pretty_string();
+        let expected = concat!(
+            "{\n",
+            "  \"escaped\": \"q\\\"b\\\\n\\n\\r\\t\\b\\f\\u0000\\u001f\",\n",
+            "  \"empty_arr\": [],\n",
+            "  \"empty_obj\": {},\n",
+            "  \"arr\": [\n",
+            "    1,\n",
+            "    \"a\"\n",
+            "  ]\n",
+            "}",
+        );
+        assert_eq!(pretty, expected);
+        let reparsed = parse_json(pretty.as_bytes()).unwrap();
         assert_eq!(v, reparsed);
     }
 
