@@ -505,8 +505,9 @@ pub fn run_cmd_timeout(
                     // ここでは spawn 前に process_group(0) で子を独立グループへ分離し、
                     // pid > 1 かつ getpgid(pid) == pid を確認できた場合のみ kill(-pid, SIGKILL)
                     // を送る (検証失敗時は fail-closed でグループ signal を送らない)。
-                    // 孫が別グループへ離脱して pipe を保持し続けるケースでは、後段の
-                    // join スキップで呼び出し側の時間上限も引き続き守る。
+                    // ただし setsid / setpgid 等で別グループへ離脱した孫はグループ kill の対象外となり
+                    // 終了されないため、pipe を保持し続けるケースは後段の join スキップで
+                    // 呼び出し側の時間上限も引き続き守る。
                     #[cfg(unix)]
                     {
                         let _ = kill_child_process_group(child.id());
@@ -790,14 +791,26 @@ mod tests {
             }
         }
         struct KillOnDrop(i32);
+        impl KillOnDrop {
+            fn disarm(&mut self) {
+                self.0 = 0;
+            }
+        }
         impl Drop for KillOnDrop {
             fn drop(&mut self) {
                 if self.0 > 1 && is_process_alive(self.0) {
-                    extern "C" {
-                        fn kill(pid: i32, sig: i32) -> i32;
-                    }
-                    unsafe {
-                        let _ = kill(self.0, 9);
+                    // /proc が利用可能な環境では対象が sleep のままか確認し、PID 再利用時の誤 kill を防ぐ。
+                    // /proc が無い環境では disarm による解除のみでガードする。
+                    let looks_like_sleep = !Path::new("/proc").is_dir()
+                        || std::fs::read_to_string(format!("/proc/{}/comm", self.0))
+                            .is_ok_and(|c| c.trim() == "sleep");
+                    if looks_like_sleep {
+                        extern "C" {
+                            fn kill(pid: i32, sig: i32) -> i32;
+                        }
+                        unsafe {
+                            let _ = kill(self.0, 9);
+                        }
                     }
                 }
             }
@@ -848,7 +861,7 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         };
-        let _cleanup = KillOnDrop(grandchild_pid);
+        let mut cleanup = KillOnDrop(grandchild_pid);
 
         let wait_deadline = Instant::now() + Duration::from_secs(3);
         let mut dead = false;
@@ -858,6 +871,9 @@ mod tests {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
+        }
+        if dead {
+            cleanup.disarm();
         }
         assert!(
             dead,
@@ -884,7 +900,11 @@ mod tests {
                 None
             );
             assert!(!called, "getpgid must not be called for invalid pid {bad}");
-            assert!(!kill_child_process_group(bad));
+        }
+        // 0/1 はライブ helper へ渡さずゲート単体でのみ検証する。
+        // オーバーフロー値は i32::try_from で syscall 前に構造的に拒否されるため composed helper でも確認する。
+        for overflow in [(i32::MAX as u32) + 1, u32::MAX] {
+            assert!(!kill_child_process_group(overflow));
         }
         assert_eq!(validated_process_group_kill_target(4242, |_| -1), None);
         assert_eq!(validated_process_group_kill_target(4242, |_| 4241), None);
@@ -913,12 +933,13 @@ mod tests {
 
     #[test]
     fn run_cmd_timeout_returns_promptly_when_grandchild_holds_pipe() {
-        // 孫プロセスが stdout pipe を保持したまま残っても、timeout 時は pipe
-        // スレッドの合流を待たずに返ること (合流を待つと孫の終了まで約 10 秒かかる)。
+        // 孫プロセスが setsid で別グループへ離脱するとグループ kill では終了できない。
+        // その状態で stdout pipe を保持し続けても、timeout 時は pipe スレッドの合流を
+        // 待たずに返ることをこのテストで守る (合流を待つと孫の終了まで約 10 秒かかる)。
         let start = std::time::Instant::now();
         let out = run_cmd_timeout(
             "bash",
-            &["-c", "(sleep 10 &) ; sleep 10"],
+            &["-c", "(setsid sleep 10 &) ; sleep 10"],
             Some(b"{}"),
             Duration::from_millis(300),
         )
