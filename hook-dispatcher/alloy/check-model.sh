@@ -191,10 +191,6 @@ if ! receipt_selftest; then
   exit 1
 fi
 
-if ! jar="$(fetch_alloy)"; then
-  exit 1
-fi
-
 "$java_bin" -version >&2
 
 if ! "$java_bin" -jar "$jar" commands "$MODEL" >"$work/commands.out" 2>"$work/commands.err"; then
