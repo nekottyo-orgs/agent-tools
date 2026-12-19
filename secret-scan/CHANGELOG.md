@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.1.8](https://github.com/nekottyo-orgs/agent-tools/compare/secret-scan/v0.1.7...secret-scan/v0.1.8) - 2026-12-19
+
+### Changes
+- feat(secret-scan): PuTTY / Age 秘密鍵の検出ルールを追加 by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/161
+- fix(secret-scan): URL userinfo 認証を email から credential/url-userinfo に分離する by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/159
+
 ## [v0.1.7](https://github.com/nekottyo-orgs/agent-tools/compare/secret-scan/v0.1.6...secret-scan/v0.1.7) - 2026-12-16
 
 ### Changes
