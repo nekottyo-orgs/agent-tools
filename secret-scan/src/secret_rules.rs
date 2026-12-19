@@ -1255,17 +1255,18 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
             plain(),
         ),
         // PuTTY 秘密鍵ファイル (.ppk) の先頭ヘッダ行 (format version 1/2/3)。
-        // 公開鍵のみの行 (`Public-Lines:`) や単語 `PuTTY` 単独は対象外とし、
-        // 実ヘッダと同じ厳密な大文字小文字でコロンまで照合する。
-        // 直前の境界は識別子の連結 (`fooPuTTY-...` 等) を除外するため。
-        rule("credential", "putty-key", r"(?<![A-Za-z0-9_-])PuTTY-User-Key-File-[123]:", plain()),
-        // age 秘密鍵: `AGE-SECRET-KEY-1` + 大文字 Bech32 58 文字。
-        // 公開鍵 (`age1` + 小文字 Bech32) や小文字の表記は対象外とし、大文字小文字を厳密に区別する。
-        // 直前の境界で語の一部を、直後の境界で 59 文字以上の過長トークンを除外する (57/58/59 境界)。
+        // 公開鍵のみの行 (`Public-Lines:`) や単語 `PuTTY` 単独、アルゴリズム名の無い表記は対象外とし、
+        // 実ヘッダと同じ厳密な大文字小文字で `<ver>: <alg>` まで照合する。
+        // 接頭辞が十分に長いため直前境界は置かない (diff の `-` 行頭でも検出するため)。
+        rule("credential", "putty-key", r"PuTTY-User-Key-File-[123]:[ \t]+[A-Za-z0-9-]+", plain()),
+        // age 秘密鍵: `AGE-SECRET-KEY-1` + 大文字 Bech32 58 文字、または全小文字形。
+        // 公開鍵 (`age1` + 小文字 Bech32) や大文字・小文字の混在表記は対象外とする。
+        // 接頭辞が十分に長いため直前境界は置かない (JSON 等の `\n` 直後や diff の `-` 行頭でも検出するため)。
+        // 直後の境界で 59 文字以上の過長トークンを除外する (57/58/59 境界)。
         rule(
             "credential",
             "age-secret-key",
-            r"(?<![A-Za-z0-9-])AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}(?![A-Za-z0-9])",
+            r"(?:AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}|age-secret-key-1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58})(?![A-Za-z0-9])",
             plain(),
         ),
         rule(
