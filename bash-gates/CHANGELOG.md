@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.2.8](https://github.com/nekottyo-orgs/agent-tools/compare/bash-gates/v0.2.7...bash-gates/v0.2.8) - 2026-12-18
+
+### Changes
+- fix(bash-gates): round-2 監査で判明した arithmetic fail-open 5 原因を fail-closed 化 by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/143
+- fix(pool-nits): matcher 量指定子の上限と bash-gates stdin 読み取り失敗の扱い by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/156
+
 ## [v0.2.7](https://github.com/nekottyo-orgs/agent-tools/compare/bash-gates/v0.2.6...bash-gates/v0.2.7) - 2026-12-17
 
 ### Changes
