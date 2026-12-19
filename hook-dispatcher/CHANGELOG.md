@@ -1,5 +1,15 @@
 # Changelog
 
+## [v0.1.3](https://github.com/nekottyo-orgs/agent-tools/compare/hook-dispatcher/v0.1.2...hook-dispatcher/v0.1.3) - 2026-12-19
+
+### Changes
+- fix(hook-dispatcher): agents #1689 の移設後残件 3 件を解消する by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/154
+- fix(pool-nits): matcher 量指定子の上限と bash-gates stdin 読み取り失敗の扱い by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/156
+- chore(hook-dispatcher): check-model.sh の重複 fetch_alloy 呼び出しを削除 by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/157
+- refactor(hook-dispatcher): dummy profile をライブラリと release バイナリから除去する by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/158
+- fix(hook-dispatcher): timeout 時に分離したプロセスグループごと kill する (D-AT-01) by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/160
+- feat(hook-dispatcher): gate 定義の manifest JSON 生成と release 同梱 (agents #1769) by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/162
+
 ## [v0.1.2](https://github.com/nekottyo-orgs/agent-tools/compare/hook-dispatcher/v0.1.1...hook-dispatcher/v0.1.2) - 2026-12-17
 
 ### Changes
