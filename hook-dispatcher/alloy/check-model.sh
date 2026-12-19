@@ -180,9 +180,6 @@ for dep in "$java_bin" jq; do
     exit 1
   fi
 done
-if ! jar="$(fetch_alloy)"; then
-  exit 1
-fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/hook-dispatcher-alloy.XXXXXX")" || exit 1
 trap 'rm -rf "$work"' EXIT
