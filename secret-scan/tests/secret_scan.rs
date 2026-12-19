@@ -200,6 +200,8 @@ const ALNUM_US: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123
 const URLSAFE: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
 const B64: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/+";
 const AZ: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._~-";
+const BECH32_UPPER: &str = "QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L";
+const BECH32_LOWER: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
 fn cat(parts: &[&str]) -> String {
     parts.concat()
@@ -863,6 +865,10 @@ mod prefix_rules {
         let sk = cat(&["sk", "-"]);
         let ant = cat(&["sk", "-ant-"]);
         let pem = |kind: &str| cat(&["-----BEGIN", kind, " PRIVATE", " KEY-----"]);
+        let putty = |ver: &str, alg: &str| cat(&["PuTTY-User", "-Key-File-", ver, ": ", alg]);
+        let age_sec = cat(&["AGE-SECRET", "-KEY-1"]);
+        let age_pub = cat(&["age", "1"]);
+        let age_sec_lower = cat(&["age-secret", "-key-1"]);
         let jwt = |a: u64| format!("{}{}.{}{}.{}", cat(&["ey", "J"]), gen(URLSAFE, 20, a), cat(&["ey", "J"]), gen(URLSAFE, 20, a + 1), gen(URLSAFE, 24, a + 2));
         let npm = cat(&["npm", "_"]);
         let aiza = cat(&["AI", "za"]);
@@ -888,6 +894,14 @@ mod prefix_rules {
             c("pem: SSH2 ENCRYPTED PRIVATE KEY の header", cat(&["-----BEGIN", " SSH2 ENCRYPTED", " PRIVATE", " KEY-----"]), "pem"),
             c("pem: RFC 4716 SSH2 ENCRYPTED PRIVATE KEY (4-dash + space)", cat(&["---- BEGIN", " SSH2 ENCRYPTED", " PRIVATE", " KEY ----"]), "pem"),
             c("pem: ハイフン入りラベル (RSA-PSS PRIVATE KEY)", cat(&["-----BEGIN", " RSA-PSS", " PRIVATE", " KEY-----"]), "pem"),
+            c("putty-key: v1 header (ssh-dss)", putty("1", "ssh-dss"), "putty-key"),
+            c("putty-key: v2 header (ssh-rsa)", putty("2", "ssh-rsa"), "putty-key"),
+            c("putty-key: v3 header (ssh-ed25519)", putty("3", "ssh-ed25519"), "putty-key"),
+            c("putty-key: diff 削除行 (-PuTTY-...)", format!("-{}", putty("3", "ssh-ed25519")), "putty-key"),
+            c("age-secret-key: 58 桁の本体", format!("val: {age_sec}{}", gen(BECH32_UPPER, 58, 329)), "age-secret-key"),
+            c("age-secret-key: JSON 等のリテラル \\n 直後の鍵", format!(r#"{{"key":"created: 2026-01-01\n{age_sec}{}"}}"#, gen(BECH32_UPPER, 58, 329)), "age-secret-key"),
+            c("age-secret-key: diff 削除行 (-AGE-SECRET-KEY-1...)", format!("-{age_sec}{}", gen(BECH32_UPPER, 58, 329)), "age-secret-key"),
+            c("age-secret-key: 全小文字形 (58 桁)", format!("val: {age_sec_lower}{}", gen(BECH32_LOWER, 58, 329)), "age-secret-key"),
             c("jwt: 3 部構成", format!("Authorization: Bearer {}", jwt(320)), "jwt"),
             c("npm: npm_ (36 桁)", format!("NPM={npm}{}", gen(ALNUM, 36, 321)), "npm"),
             c("aws-session-token: キー名付き", format!("aws_session_token={st}"), "aws-session-token"),
@@ -910,6 +924,20 @@ mod prefix_rules {
             c("pem: PGP 公開鍵ブロックは撃たない", "-----BEGIN PGP PUBLIC KEY BLOCK-----", "none"),
             c("pem: SSH2 公開鍵は撃たない", "-----BEGIN SSH2 PUBLIC KEY-----", "none"),
             c("pem: RFC 4716 SSH2 公開鍵 (4-dash + space) は撃たない", "---- BEGIN SSH2 PUBLIC KEY ----", "none"),
+            c("putty-key: Public-Lines のみの行は撃たない", "Public-Lines: 6", "none"),
+            c("putty-key: 単語 PuTTY のみは撃たない", "use PuTTY to connect", "none"),
+            c("putty-key: version 4 は撃たない", putty("4", "ssh-ed25519"), "none"),
+            c("putty-key: version 0 は撃たない", putty("0", "ssh-rsa"), "none"),
+            c("putty-key: コロン無しは撃たない", cat(&["PuTTY-User", "-Key-File-", "2"]), "none"),
+            c("putty-key: コロン後ろが空は撃たない", cat(&["PuTTY-User", "-Key-File-", "2", ":"]), "none"),
+            c("putty-key: 小文字は撃たない", putty("2", "ssh-rsa").to_lowercase(), "none"),
+            c("age-secret-key: 公開鍵 (age1 + 小文字 58 桁) は撃たない", format!("pub: {age_pub}{}", gen(BECH32_LOWER, 58, 329)), "none"),
+            c("age-secret-key: 57 桁は撃たない", format!("val: {age_sec}{}", gen(BECH32_UPPER, 57, 329)), "none"),
+            c("age-secret-key: 59 桁は撃たない (後ろの境界)", format!("val: {age_sec}{}", gen(BECH32_UPPER, 59, 329)), "none"),
+            c("age-secret-key: 小文字 prefix + 大文字本体は撃たない", format!("val: {age_sec_lower}{}", gen(BECH32_UPPER, 58, 329)), "none"),
+            c("age-secret-key: 大文字 prefix + 小文字本体は撃たない", format!("val: {age_sec}{}", gen(BECH32_LOWER, 58, 329)), "none"),
+            c("age-secret-key: 非 Bech32 文字 B を含む 58 桁は撃たない", format!("val: {age_sec}{}", replace_range(&gen(BECH32_UPPER, 58, 329), 10, 11, "B")), "none"),
+            c("age-secret-key: 非 Bech32 文字 1 を含む 58 桁は撃たない", format!("val: {age_sec}{}", replace_range(&gen(BECH32_UPPER, 58, 329), 10, 11, "1")), "none"),
             c("jwt: 2 部構成は撃たない", format!("t {}{}.{}{}", cat(&["ey", "J"]), gen(URLSAFE, 20, 320), cat(&["ey", "J"]), gen(URLSAFE, 20, 321)), "none"),
             c("npm: 35 桁は撃たない", format!("NPM={npm}{}", gen(ALNUM, 35, 321)), "none"),
             c("npm: 37 桁は撃たない (後ろの境界)", format!("NPM={npm}{}", gen(ALNUM, 37, 321)), "none"),
@@ -936,6 +964,8 @@ mod pragma {
         let gh_val = gen(ALNUM, 36, 305);
         let gcp_sec = format!("{}{}", cat(&["GOC", "SPX-"]), gen(URLSAFE, 28, 12));
         let db_pw = gen(ALNUM, 12, 91);
+        let putty_v3 = cat(&["PuTTY-User", "-Key-File-", "3", ": ssh-ed25519"]);
+        let age_sec_val = format!("{}{}", cat(&["AGE-SECRET", "-KEY-1"]), gen(BECH32_UPPER, 58, 329));
         vec![
             c("行内 pragma (net-mac)", "gw=a4:83:e7:11:22:33  # secret-scan-gate:allow", "none"),
             c("行内 pragma (net-ipv4)", "resolver=8.8.8.8  # secret-scan-gate:allow", "none"),
@@ -944,6 +974,8 @@ mod pragma {
             c("行の途中に pragma がある識別子行 (net-mac)", "gw=a4:83:e7:11:22:33 # secret-scan-gate:allow note", "none"),
             c("行内 pragma (credential は飛ばさない)", format!("key = {} secret-scan-gate:allow", akid("AKIA", 11)), "aws-akid"),
             c("行内 pragma (ghp_ トークンは飛ばさない)", format!("GH={gh}{gh_val}  # secret-scan-gate:allow"), "gh-token"),
+            c("行内 pragma (putty-key は飛ばさない)", format!("{putty_v3} # secret-scan-gate:allow"), "putty-key"),
+            c("行内 pragma (age-secret-key は飛ばさない)", format!("{age_sec_val} # secret-scan-gate:allow"), "age-secret-key"),
             c("行内 pragma (cloud-credential は飛ばさない)", format!("client_secret: {gcp_sec}  # secret-scan-gate:allow"), "gcp-oauth-sec"),
             c("行内 pragma (db-credential は飛ばさない)", format!("export PGPASSWORD={db_pw}  # secret-scan-gate:allow"), "env"),
             c("混在行 (グローバル IPv4 + credential + pragma) は credential のみ報告", format!("host=8.8.8.8 key={} # secret-scan-gate:allow", akid("AKIA", 11)), "aws-akid"),
