@@ -15,7 +15,7 @@
 //     `(?i)` を掛けてはいけない (ENV_NAME_RE)
 //   - Python の `$` は末尾の改行にも当たるが、走査する行は改行を含まないので差は出ない
 
-use crate::secret_scan::{mask_prefix, shannon_entropy, Entropy};
+use crate::secret_scan::{shannon_entropy, Entropy};
 use fancy_regex::{Captures, Regex};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::rc::Rc;
@@ -376,12 +376,18 @@ fn is_credential_shaped(s: &str) -> bool {
 
 /// `before` が authority 先頭の単一トークン userinfo を指し、その全体が
 /// credential らしい形なら true (`is_url_userinfo_password` のコロン無し版)。
-/// 混在条件を満たす長いユーザ名 (サービスアカウント名等) もマスクされうるが、
-/// それは報告値だけの話で検出・ブロックには影響しない。平文で出す側に倒すより
+/// 混在条件を満たす長いユーザ名 (サービスアカウント名等) も `credential/url-userinfo`
+/// 側に倒れうるが、email 除外や行内 pragma で本物のトークンを素通りさせるより
 /// fail-closed 側を取る、という割り切り。
 fn is_url_userinfo_token(before: &str, local: &str) -> bool {
     let Some((_, after)) = url_authority_after(before) else { return false };
     !after.contains(':') && is_credential_shaped(&format!("{after}{local}"))
+}
+
+/// URL userinfo 認証 (`scheme://user:pass@host` / `scheme://<token>@host`) を
+/// `email` クラスから分離し `credential/url-userinfo` へ振り分ける共通判定。
+fn is_url_userinfo_credential(before: &str, local: &str) -> bool {
+    is_url_userinfo_password(before) || is_url_userinfo_token(before, local)
 }
 
 fn scp_rest_token(after: &str) -> &str {
@@ -1164,6 +1170,8 @@ fn rest_of<'a>(c: &Captures<str>, line: &'a str) -> &'a str {
     &line[c.get(0).map_or(line.len(), |m| m.end())..]
 }
 
+const EMAIL_PATTERN: &str = r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})";
+
 pub fn build(entropy: &Entropy) -> Vec<Rule> {
     let ent = |key: &str, default: f64| entropy.get(key, default);
     let cidr = Rc::new(re(r"^/(\d{1,3})(?![\dA-Za-z_/?#%&=+~-]|\.[0-9A-Za-z_/-])"));
@@ -1187,22 +1195,17 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
         let (local, domain) = (group(c, 1), group(c, 2));
         let before = before_of(c, line);
         let rest = rest_of(c, line);
-        check_email(local, domain, before, rest).then(|| {
-            if is_url_userinfo_password(before) {
-                // パスワード内に `@` を含む非標準形では、最初に一致した domain が
-                // パスワードの一部で実ホストは rest 側の `@` の後ろにあるため、そちらを値の domain にする
-                let host = rest
-                    .strip_prefix('@')
-                    .and_then(|r| r.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '.' || ch == '-')).next())
-                    .filter(|h| h.contains('.'))
-                    .unwrap_or(domain);
-                format!("{}@{host}", mask_prefix(local))
-            } else if is_url_userinfo_token(before, local) {
-                format!("{}@{domain}", mask_prefix(local))
-            } else {
-                format!("{local}@{domain}")
-            }
-        })
+        (check_email(local, domain, before, rest) && !is_url_userinfo_credential(before, local))
+            .then(|| format!("{local}@{domain}"))
+    });
+    let url_userinfo_check: Check = Box::new(|c, line| {
+        let (local, domain) = (group(c, 1), group(c, 2));
+        let before = before_of(c, line);
+        let rest = rest_of(c, line);
+        // 秘密部 (local) のみを返し、MASKED_CLASSES 経由の mask_prefix に伏せ字を一元化する。
+        // パスワード内に `@` を含む非標準形でも domain 断片を値に混ぜない。
+        (check_email(local, domain, before, rest) && is_url_userinfo_credential(before, local))
+            .then(|| local.to_string())
     });
     let arn_account: Check = Box::new(|c, _| check_aws_account(group(c, 1)).then(|| group(c, 1).to_string()));
     let sas: Check = Box::new(|c, line| {
@@ -1234,12 +1237,20 @@ pub fn build(entropy: &Entropy) -> Vec<Rule> {
             r"(?<![0-9A-Za-z:.])((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[0-9A-Za-z]+)?)(?![0-9A-Za-z:.])",
             ipv6_check,
         ),
-        // --- email ---
+        // --- email / credential (url-userinfo) ---
+        // email と url-userinfo は同じパターンを共有し、is_url_userinfo_credential で排他に振り分ける。
+        // 探索上限エラー時は credential 側 (url-userinfo) が PROTECTED / MASKED のまま発火する (fail-closed)。
         rule(
             "email",
             "email",
-            r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})",
+            EMAIL_PATTERN,
             email_check,
+        ),
+        rule(
+            "credential",
+            "url-userinfo",
+            EMAIL_PATTERN,
+            url_userinfo_check,
         ),
         // --- credential (高信頼プレフィックス層) ---
         rule("credential", "aws-akid", r"(?<![A-Z0-9])(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}(?![A-Z0-9])", plain()),
@@ -1476,13 +1487,13 @@ mod tests {
     }
 
     #[test]
-    fn ルール表は_37_本で_id_の並びが一致する() {
+    fn ルール表は_38_本で_id_の並びが一致する() {
         let ids: Vec<_> = rules().iter().map(|r| r.id).collect();
-        assert_eq!(ids.len(), 37);
-        assert_eq!(&ids[..5], ["mac", "mac", "ipv4", "ipv6", "email"]);
-        assert_eq!(&ids[11..15], ["pem", "putty-key", "age-secret-key", "jwt"]);
-        assert_eq!(&ids[15..20], ["npm", "dynatrace", "datadog-api-key", "datadog-app-key", "splunk-hec"]);
-        assert_eq!(&ids[34..], ["url", "jdbc", "env"]);
+        assert_eq!(ids.len(), 38);
+        assert_eq!(&ids[..6], ["mac", "mac", "ipv4", "ipv6", "email", "url-userinfo"]);
+        assert_eq!(&ids[12..16], ["pem", "putty-key", "age-secret-key", "jwt"]);
+        assert_eq!(&ids[16..21], ["npm", "dynatrace", "datadog-api-key", "datadog-app-key", "splunk-hec"]);
+        assert_eq!(&ids[35..], ["url", "jdbc", "env"]);
     }
 
     #[test]
@@ -1597,8 +1608,13 @@ mod tests {
         assert!(is_url_userinfo_password("https://alice:p]ss"));
         // cross-check fix round: 長い hex の単一トークンも credential 形
         assert!(is_url_userinfo_token("https://", "0123456789abcdef0123456789abcdef"));
-        // 割り切り: 混在条件を満たす長いユーザ名もマスク側に倒す (報告値のみに影響)
+        // 割り切り: 混在条件を満たす長いユーザ名も credential/url-userinfo 側 (fail-closed) に倒す
         assert!(is_url_userinfo_token("https://", "DeployUser2024x"));
+        assert!(is_url_userinfo_credential("https://alice:", "s3cr3t"));
+        assert!(is_url_userinfo_credential("https://", "glpat-AbCdEf1234567890"));
+        assert!(!is_url_userinfo_credential("https://", "alice"));
+        assert!(!is_url_userinfo_credential("mailto:", "alice"));
+        assert!(!is_url_userinfo_credential("https://docs.corp.io/?email=", "alice"));
     }
 
     #[test]
