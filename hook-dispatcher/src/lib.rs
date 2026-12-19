@@ -1,6 +1,5 @@
 pub mod common;
 pub mod gate_exec;
-pub mod dummy;
 pub mod hook_log;
 pub mod json;
 pub mod matcher;
@@ -23,17 +22,13 @@ use std::time::Duration;
 pub enum Profile {
     #[default]
     Prod,
-    Dummy,
 }
 
 impl Profile {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
             "prod" => Ok(Self::Prod),
-            "dummy" => Ok(Self::Dummy),
-            _ => Err(format!(
-                "未知の profile です: {s} (prod または dummy を指定)"
-            )),
+            _ => Err(format!("未知の profile です: {s} (prod のみ指定可)")),
         }
     }
 }
@@ -53,7 +48,6 @@ pub struct DispatchConfig {
 pub fn registry_for(profile: Profile) -> Vec<Arc<dyn HookModule>> {
     match profile {
         Profile::Prod => prod_modules(),
-        Profile::Dummy => dummy::dummy_modules(),
     }
 }
 

@@ -13,7 +13,7 @@ event / matcher に一致する内部モジュールを実行して結果を合�
 
 Options:
   --event <EVENT>        stdin に hook_event_name が無い場合の event 指定
-  --profile <PROFILE>    モジュールセット (prod | dummy、既定: prod)
+  --profile <PROFILE>    モジュールセット (prod、既定: prod)
   --module <NAME>        指定名のモジュールのみ有効化する
   --codex                Codex 対象モジュールのみ有効化する
   --codex-session-start  Codex の SessionStart (Herdr 報告を含む) として実行する
