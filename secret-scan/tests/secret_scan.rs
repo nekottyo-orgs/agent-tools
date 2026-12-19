@@ -3795,8 +3795,7 @@ fn url_userinfo_classified_as_credential_not_email_1750() {
             for secret in forbidden {
                 assert!(
                     !out.stdout.contains(secret),
-                    "{desc} on {repo}/{path} leaked {secret:?}: {}",
-                    out.stdout
+                    "{desc} on {repo}/{path}: forbidden value leaked into scanner output"
                 );
             }
         }
