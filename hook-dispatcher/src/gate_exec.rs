@@ -939,10 +939,46 @@ mod tests {
         assert_eq!(gates.len(), execs.len());
 
         for (entry, exec) in gates.iter().zip(execs.iter()) {
+            assert_eq!(
+                exec.timeout.subsec_nanos(),
+                0,
+                "gate {} の timeout に秒未満の成分があり as_secs() で切り捨てられる: {:?}",
+                exec.name,
+                exec.timeout
+            );
+            let (expected_words, expected_substrings) = match exec.prefilter {
+                Some(pf) => {
+                    assert!(
+                        !pf.words.is_empty() || !pf.substrings.is_empty(),
+                        "gate {} の prefilter が Some だが words/substrings がともに空で None と区別できない",
+                        exec.name
+                    );
+                    (pf.words, pf.substrings)
+                }
+                None => (&[][..], &[][..]),
+            };
+            let expected_words: Vec<JsonValue> = expected_words
+                .iter()
+                .map(|w| JsonValue::String((*w).to_string()))
+                .collect();
+            let expected_substrings: Vec<JsonValue> = expected_substrings
+                .iter()
+                .map(|s| JsonValue::String((*s).to_string()))
+                .collect();
+
             assert_eq!(entry.get_str("name"), Some(exec.name));
             assert_eq!(entry.get_str("event"), Some(exec.event.as_str()));
             assert_eq!(entry.get_str("matcher"), Some(exec.matcher));
+            assert_eq!(
+                entry.get_str("targets"),
+                Some(targets_manifest_str(exec.targets))
+            );
             assert_eq!(entry.get_str("script"), Some(exec.script));
+            assert_eq!(entry.get_array("words"), Some(expected_words.as_slice()));
+            assert_eq!(
+                entry.get_array("substrings"),
+                Some(expected_substrings.as_slice())
+            );
             assert_eq!(
                 entry.get("timeout_secs"),
                 Some(&JsonValue::Number(exec.timeout.as_secs().to_string()))
@@ -962,6 +998,22 @@ mod tests {
         assert_eq!(slack.get_array("substrings"), Some(&[][..]));
         assert_eq!(slack.get_str("targets"), Some("claude"));
         assert_eq!(slack.get_str("failure_policy"), Some("fail_closed"));
+
+        // words が非空の entry
+        let conventional = gates
+            .iter()
+            .find(|g| g.get_str("name") == Some("conventional-commit-gate"))
+            .unwrap();
+        assert_eq!(conventional.get_str("targets"), Some("codex"));
+        assert_eq!(
+            conventional.get_array("words"),
+            Some(&[JsonValue::String("git".to_string())][..])
+        );
+        assert_eq!(
+            conventional.get_array("substrings"),
+            Some(&[JsonValue::String("CONVENTIONAL_COMMIT_SKIP".to_string())][..])
+        );
+        assert_eq!(conventional.get_str("failure_policy"), Some("fail_open"));
 
         // words が空で substrings のみの entry
         let dep_bash = gates
@@ -1020,6 +1072,17 @@ mod tests {
         assert_eq!(
             entry.get_str("script"),
             Some("s\r\u{0008}\u{000C}\u{0000}\u{001f}.sh")
+        );
+        assert_eq!(
+            entry.get_array("words"),
+            Some(&[
+                JsonValue::String("a\"b".to_string()),
+                JsonValue::String("c\\d".to_string()),
+            ][..])
+        );
+        assert_eq!(
+            entry.get_array("substrings"),
+            Some(&[JsonValue::String("line\nbreak".to_string())][..])
         );
         assert_eq!(entry.get_str("failure_policy"), Some("fail_open"));
     }

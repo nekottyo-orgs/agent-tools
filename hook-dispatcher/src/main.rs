@@ -38,6 +38,7 @@ where
     let mut cfg = DispatchConfig::default();
     let mut list_modules = false;
     let mut print_gate_manifest = false;
+    let mut manifest_conflict: Option<&'static str> = None;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -45,18 +46,21 @@ where
             "--list-modules" => list_modules = true,
             "--print-gate-manifest" => print_gate_manifest = true,
             "--event" => {
+                manifest_conflict.get_or_insert("--event");
                 let val = it
                     .next()
                     .ok_or_else(|| "--event には値が必要です".to_string())?;
                 cfg.event_override = Some(HookEvent::parse(&val)?);
             }
             "--profile" => {
+                manifest_conflict.get_or_insert("--profile");
                 let val = it
                     .next()
                     .ok_or_else(|| "--profile には値が必要です".to_string())?;
                 cfg.profile = Profile::parse(&val)?;
             }
             "--module" => {
+                manifest_conflict.get_or_insert("--module");
                 let val = it
                     .next()
                     .ok_or_else(|| "--module には値が必要です".to_string())?;
@@ -66,13 +70,16 @@ where
                 cfg.module_filter = Some(val);
             }
             "--codex" => {
+                manifest_conflict.get_or_insert("--codex");
                 cfg.host = HostTarget::Codex;
             }
             "--codex-session-start" => {
+                manifest_conflict.get_or_insert("--codex-session-start");
                 cfg.host = HostTarget::Codex;
                 cfg.codex_session_start = true;
             }
             "--timeout-ms" => {
+                manifest_conflict.get_or_insert("--timeout-ms");
                 let val = it
                     .next()
                     .ok_or_else(|| "--timeout-ms には値が必要です".to_string())?;
@@ -92,7 +99,14 @@ where
             Err("--list-modules と --print-gate-manifest は同時に指定できません".to_string())
         }
         (true, false) => Ok(CliAction::ListModules(cfg.profile)),
-        (false, true) => Ok(CliAction::PrintGateManifest),
+        (false, true) => {
+            if let Some(opt) = manifest_conflict {
+                return Err(format!(
+                    "--print-gate-manifest と {opt} は同時に指定できません"
+                ));
+            }
+            Ok(CliAction::PrintGateManifest)
+        }
         (false, false) => Ok(CliAction::Run(cfg)),
     }
 }

@@ -1066,4 +1066,28 @@ fn cli_print_gate_manifest_matches_bundled_file_and_rejects_bad_args() {
         .unwrap();
     assert_eq!(conflict.status.code(), Some(2));
     assert!(conflict.stdout.is_empty());
+
+    for args in [
+        &["--print-gate-manifest", "--event", "PreToolUse"][..],
+        &["--print-gate-manifest", "--profile", "prod"][..],
+        &["--print-gate-manifest", "--module", "worktree-gate"][..],
+        &["--print-gate-manifest", "--codex"][..],
+        &["--print-gate-manifest", "--codex-session-start"][..],
+        &["--print-gate-manifest", "--timeout-ms", "1000"][..],
+        &["--codex", "--print-gate-manifest"][..],
+    ] {
+        let res = Command::new(bin).args(args).output().unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "expected exit 2 for args {args:?}, stderr={}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert!(res.stdout.is_empty(), "expected empty stdout for {args:?}");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("--print-gate-manifest"),
+            "expected conflict message for {args:?}, got {stderr}"
+        );
+    }
 }

@@ -50,15 +50,15 @@ jobs:
               *) echo "unknown tool in tag: $REF_NAME" >&2; exit 1 ;;
             esac
             if [ "$tool" = hook-dispatcher ]; then
-              # hook-dispatcher は gate-manifest.json を 1 つ同梱する
-              extra=1
+              # hook-dispatcher は gate-manifest.json と .sha256 を同梱する
+              extra=2
             fi
             tools=$(jq -cn --arg t "$tool" '[$t]')
           else
             tools='["bash-gates","secret-scan","herdr-timeline","inbox-core","pr-review-gate","hook-dispatcher"]'
           fi
           matrix=$(jq -cn --argjson tools "$tools" --argjson targets "$targets" '{include: [$tools[] as $tool | $targets[] | . + {tool: $tool}]}')
-          # 1 つの tag の asset は、target ごとに binary と .sha256 の 2 つ (+ hook-dispatcher の gate-manifest.json)
+          # 1 つの tag の asset は、target ごとに binary と .sha256 の 2 つ (+ hook-dispatcher の gate-manifest.json と .sha256)
           assets=$(jq -n --argjson targets "$targets" --argjson extra "$extra" '($targets | length * 2) + $extra')
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "assets=$assets" >> "$GITHUB_OUTPUT"
@@ -99,12 +99,22 @@ jobs:
           mkdir dist
           cp "target/release/$TOOL" "dist/$TOOL-$TARGET"
           # hook-dispatcher の gate-manifest.json は target 非依存のため片方の target だけで stage する (重複防止)
+          manifest_staged=0
           if [ "$TOOL" = hook-dispatcher ] && [ "$TARGET" = x86_64-unknown-linux-gnu ]; then
+            tmp_manifest=$(mktemp)
+            trap 'rm -f "$tmp_manifest"' EXIT
+            "target/release/$TOOL" --print-gate-manifest > "$tmp_manifest"
+            diff -u hook-dispatcher/gate-manifest.json "$tmp_manifest"
             cp hook-dispatcher/gate-manifest.json dist/gate-manifest.json
+            manifest_staged=1
           fi
           cd dist
           shasum -a 256 "$TOOL-$TARGET" > "$TOOL-$TARGET.sha256"
           shasum -a 256 -c "$TOOL-$TARGET.sha256"
+          if [ "$manifest_staged" -eq 1 ]; then
+            shasum -a 256 gate-manifest.json > gate-manifest.json.sha256
+            shasum -a 256 -c gate-manifest.json.sha256
+          fi
 
       - uses: actions/upload-artifact@v7.0.2
         with:
