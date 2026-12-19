@@ -13,12 +13,139 @@ use std::time::Duration;
 fn cfg(event: Option<HookEvent>) -> DispatchConfig {
     DispatchConfig {
         event_override: event,
-        profile: Profile::Dummy,
+        profile: Profile::Prod,
         module_filter: None,
         timeout_override: None,
         ..Default::default()
     }
 }
+
+mod dummy {
+    //! テスト用のダミーモジュール群。
+    //!
+    //! 1 event (`PreToolUse`) に gate 系 (fail-closed) と notice 系 (fail-open) を並置し、
+    //! matcher 照合・出力合成・異常終了/timeout 時の挙動分離を end-to-end に検証する。
+
+    use hook_dispatcher::matcher::HookEvent;
+    use hook_dispatcher::module::{
+        FailurePolicy, HookInput, HookModule, ModuleError, ModuleKind, ModuleOutput, ModuleSpec,
+        PermissionDecision, DEFAULT_GATE_TIMEOUT, DEFAULT_NOTICE_TIMEOUT,
+    };
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const MAX_TEST_SLEEP_MS: u64 = 5_000;
+
+    pub fn dummy_modules() -> Vec<Arc<dyn HookModule>> {
+        vec![Arc::new(DummyGate), Arc::new(DummyNotice)]
+    }
+
+    struct DummyGate;
+
+    impl HookModule for DummyGate {
+        fn spec(&self) -> ModuleSpec {
+            ModuleSpec {
+                name: "dummy-gate",
+                event: HookEvent::PreToolUse,
+                matcher: "Bash",
+                kind: ModuleKind::Gate,
+                failure_policy: FailurePolicy::FailClosed,
+                timeout: DEFAULT_GATE_TIMEOUT,
+            }
+        }
+
+        fn run(&self, input: &HookInput) -> Result<ModuleOutput, ModuleError> {
+            let Some(cmd) = input.tool_input().and_then(|ti| ti.get_str("command")) else {
+                return Ok(ModuleOutput::Silent);
+            };
+            if let Some(ms) = extract_sleep_ms(cmd, "__DISPATCHER_DUMMY_SLEEP_MS=") {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            if cmd.contains("__DISPATCHER_DUMMY_PANIC__") {
+                panic!("simulated dummy-gate panic");
+            }
+            if cmd.contains("__DISPATCHER_DUMMY_FAIL__") {
+                return Err(ModuleError::ExecutionFailed(
+                    "simulated dummy-gate failure".to_string(),
+                ));
+            }
+            if cmd.contains("__DISPATCHER_DUMMY_INVALID_OUT__") {
+                return Ok(ModuleOutput::PreToolUse {
+                    decision: Some(PermissionDecision::Deny),
+                    reason: Some(String::new()),
+                    additional_context: None,
+                    system_message: None,
+                });
+            }
+            if cmd.contains("__DISPATCHER_DUMMY_DENY__") {
+                return Ok(ModuleOutput::PreToolUse {
+                    decision: Some(PermissionDecision::Deny),
+                    reason: Some("[dummy gate] 禁止パターンを検出した".to_string()),
+                    additional_context: None,
+                    system_message: None,
+                });
+            }
+            Ok(ModuleOutput::Silent)
+        }
+    }
+
+    struct DummyNotice;
+
+    impl HookModule for DummyNotice {
+        fn spec(&self) -> ModuleSpec {
+            ModuleSpec {
+                name: "dummy-notice",
+                event: HookEvent::PreToolUse,
+                matcher: "Bash|Edit",
+                kind: ModuleKind::Notice,
+                failure_policy: FailurePolicy::FailOpen,
+                timeout: DEFAULT_NOTICE_TIMEOUT,
+            }
+        }
+
+        fn run(&self, input: &HookInput) -> Result<ModuleOutput, ModuleError> {
+            let target = input
+                .tool_input()
+                .and_then(|ti| ti.get_str("command").or_else(|| ti.get_str("file_path")))
+                .unwrap_or("");
+            if let Some(ms) = extract_sleep_ms(target, "__DISPATCHER_DUMMY_NOTICE_SLEEP_MS=") {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            if target.contains("__DISPATCHER_DUMMY_NOTICE_PANIC__") {
+                panic!("simulated dummy-notice panic");
+            }
+            if target.contains("__DISPATCHER_DUMMY_NOTICE_FAIL__") {
+                return Err(ModuleError::ExecutionFailed(
+                    "simulated dummy-notice failure".to_string(),
+                ));
+            }
+            if target.contains("__DISPATCHER_DUMMY_NOTICE__") {
+                return Ok(ModuleOutput::PreToolUse {
+                    decision: None,
+                    reason: None,
+                    additional_context: Some("[dummy notice] テスト通知コンテキスト".to_string()),
+                    system_message: None,
+                });
+            }
+            Ok(ModuleOutput::Silent)
+        }
+    }
+
+    fn extract_sleep_ms(text: &str, prefix: &str) -> Option<u64> {
+        let idx = text.find(prefix)?;
+        let rest = &text[idx + prefix.len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        digits
+            .parse::<u64>()
+            .ok()
+            .map(|ms| ms.min(MAX_TEST_SLEEP_MS))
+    }
+}
+
+use dummy::dummy_modules;
 
 struct StubModule {
     spec: ModuleSpec,
@@ -37,7 +164,7 @@ impl HookModule for StubModule {
 
 #[test]
 fn boundary_empty_and_broken_stdin_are_fail_closed() {
-    let mods = registry_for(Profile::Dummy);
+    let mods = dummy_modules();
     let c = cfg(Some(HookEvent::PreToolUse));
 
     for bad in [
@@ -64,7 +191,7 @@ fn boundary_empty_and_broken_stdin_are_fail_closed() {
 
 #[test]
 fn boundary_unknown_or_mismatched_event_is_fail_closed() {
-    let mods = registry_for(Profile::Dummy);
+    let mods = dummy_modules();
 
     let res_unknown = dispatch_bytes(
         br#"{"hook_event_name":"UnknownEvent","tool_name":"Bash"}"#,
@@ -92,7 +219,7 @@ fn boundary_unknown_or_mismatched_event_is_fail_closed() {
 
 #[test]
 fn matcher_mismatch_is_silent_allow() {
-    let mods = registry_for(Profile::Dummy);
+    let mods = dummy_modules();
     let res = dispatch_bytes(
         br#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"command":"__DISPATCHER_DUMMY_DENY__ __DISPATCHER_DUMMY_NOTICE__"}}"#,
         &cfg(None),
@@ -105,7 +232,7 @@ fn matcher_mismatch_is_silent_allow() {
 
 #[test]
 fn dummy_event_synthesizes_gate_deny_and_notice_context() {
-    let mods = registry_for(Profile::Dummy);
+    let mods = dummy_modules();
     let res = dispatch_bytes(
         br#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"__DISPATCHER_DUMMY_DENY__ __DISPATCHER_DUMMY_NOTICE__"}}"#,
         &cfg(None),
@@ -129,7 +256,7 @@ fn dummy_event_synthesizes_gate_deny_and_notice_context() {
 
 #[test]
 fn edit_matches_only_dummy_notice_without_permission_decision() {
-    let mods = registry_for(Profile::Dummy);
+    let mods = dummy_modules();
     let res = dispatch_bytes(
         br#"{"hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":"__DISPATCHER_DUMMY_NOTICE__"}}"#,
         &cfg(None),
@@ -148,7 +275,7 @@ fn edit_matches_only_dummy_notice_without_permission_decision() {
 
 #[test]
 fn failure_policies_gate_fail_closed_and_notice_fail_open() {
-    let mods = registry_for(Profile::Dummy);
+    let mods = dummy_modules();
 
     // Gate error -> fail-closed deny
     let res_gate_err = dispatch_bytes(
@@ -208,7 +335,7 @@ fn failure_policies_gate_fail_closed_and_notice_fail_open() {
 
 #[test]
 fn timeout_respects_per_module_failure_policy() {
-    let mods = registry_for(Profile::Dummy);
+    let mods = dummy_modules();
     let mut c = cfg(None);
     c.timeout_override = Some(Duration::from_millis(30));
 
@@ -473,7 +600,7 @@ fn default_timeouts_and_dispatcher_deadline_stay_below_host_10s_limit() {
     assert!(DEFAULT_NOTICE_TIMEOUT <= Duration::from_secs(2));
     assert!(DEFAULT_DISPATCH_DEADLINE < Duration::from_secs(10));
 
-    for m in registry_for(Profile::Dummy) {
+    for m in dummy_modules() {
         let s = m.spec();
         match s.kind {
             ModuleKind::Gate => assert!(s.timeout <= DEFAULT_GATE_TIMEOUT),
@@ -895,4 +1022,12 @@ fn cloned_hook_inputs_share_one_transcript_parse() {
         std::ptr::eq(first, other.transcript_records()),
         "clone した入力は読み直さず同じ record を共有する"
     );
+}
+
+#[test]
+fn profile_parse_accepts_only_prod() {
+    assert_eq!(Profile::parse("prod"), Ok(Profile::Prod));
+    assert!(Profile::parse("dummy").is_err());
+    assert!(Profile::parse("").is_err());
+    assert!(Profile::parse("unknown").is_err());
 }
