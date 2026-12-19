@@ -1,3 +1,4 @@
+use hook_dispatcher::gate_exec::gate_manifest_json;
 use hook_dispatcher::matcher::HookEvent;
 use hook_dispatcher::module::HostTarget;
 use hook_dispatcher::{dispatch_bytes, registry_for, DispatchConfig, Profile};
@@ -19,6 +20,7 @@ Options:
   --codex-session-start  Codex の SessionStart (Herdr 報告を含む) として実行する
   --timeout-ms <MS>      全モジュールの timeout を上書きする (テスト用)
   --list-modules         有効 profile のモジュール一覧を表示して終了する
+  --print-gate-manifest  gate 定義の manifest JSON を stdout に出力して終了する
   -h, --help             このヘルプを表示する
 ";
 
@@ -26,6 +28,7 @@ enum CliAction {
     Run(DispatchConfig),
     Help,
     ListModules(Profile),
+    PrintGateManifest,
 }
 
 fn parse_args<I>(args: I) -> Result<CliAction, String>
@@ -34,24 +37,30 @@ where
 {
     let mut cfg = DispatchConfig::default();
     let mut list_modules = false;
+    let mut print_gate_manifest = false;
+    let mut manifest_conflict: Option<&'static str> = None;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(CliAction::Help),
             "--list-modules" => list_modules = true,
+            "--print-gate-manifest" => print_gate_manifest = true,
             "--event" => {
+                manifest_conflict.get_or_insert("--event");
                 let val = it
                     .next()
                     .ok_or_else(|| "--event には値が必要です".to_string())?;
                 cfg.event_override = Some(HookEvent::parse(&val)?);
             }
             "--profile" => {
+                manifest_conflict.get_or_insert("--profile");
                 let val = it
                     .next()
                     .ok_or_else(|| "--profile には値が必要です".to_string())?;
                 cfg.profile = Profile::parse(&val)?;
             }
             "--module" => {
+                manifest_conflict.get_or_insert("--module");
                 let val = it
                     .next()
                     .ok_or_else(|| "--module には値が必要です".to_string())?;
@@ -61,13 +70,16 @@ where
                 cfg.module_filter = Some(val);
             }
             "--codex" => {
+                manifest_conflict.get_or_insert("--codex");
                 cfg.host = HostTarget::Codex;
             }
             "--codex-session-start" => {
+                manifest_conflict.get_or_insert("--codex-session-start");
                 cfg.host = HostTarget::Codex;
                 cfg.codex_session_start = true;
             }
             "--timeout-ms" => {
+                manifest_conflict.get_or_insert("--timeout-ms");
                 let val = it
                     .next()
                     .ok_or_else(|| "--timeout-ms には値が必要です".to_string())?;
@@ -82,10 +94,20 @@ where
             other => return Err(format!("未知の引数です: {other}")),
         }
     }
-    if list_modules {
-        Ok(CliAction::ListModules(cfg.profile))
-    } else {
-        Ok(CliAction::Run(cfg))
+    match (list_modules, print_gate_manifest) {
+        (true, true) => {
+            Err("--list-modules と --print-gate-manifest は同時に指定できません".to_string())
+        }
+        (true, false) => Ok(CliAction::ListModules(cfg.profile)),
+        (false, true) => {
+            if let Some(opt) = manifest_conflict {
+                return Err(format!(
+                    "--print-gate-manifest と {opt} は同時に指定できません"
+                ));
+            }
+            Ok(CliAction::PrintGateManifest)
+        }
+        (false, false) => Ok(CliAction::Run(cfg)),
     }
 }
 
@@ -116,6 +138,10 @@ fn main() -> ExitCode {
                     s.failure_policy
                 );
             }
+            ExitCode::SUCCESS
+        }
+        CliAction::PrintGateManifest => {
+            let _ = std::io::stdout().write_all(gate_manifest_json().as_bytes());
             ExitCode::SUCCESS
         }
         CliAction::Run(cfg) => {

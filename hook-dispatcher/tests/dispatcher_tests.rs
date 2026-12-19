@@ -1031,3 +1031,63 @@ fn profile_parse_accepts_only_prod() {
     assert!(Profile::parse("").is_err());
     assert!(Profile::parse("unknown").is_err());
 }
+
+#[test]
+fn cli_print_gate_manifest_matches_bundled_file_and_rejects_bad_args() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_hook-dispatcher");
+    let out = Command::new(bin)
+        .arg("--print-gate-manifest")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("gate-manifest.json");
+    let bundled = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "gate-manifest.json の読み込みに失敗しました ({}): {e}",
+            path.display()
+        )
+    });
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), bundled);
+
+    let bad = Command::new(bin)
+        .args(["--print-gate-manifest", "--unknown-flag"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty());
+
+    let conflict = Command::new(bin)
+        .args(["--list-modules", "--print-gate-manifest"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(conflict.stdout.is_empty());
+
+    for args in [
+        &["--print-gate-manifest", "--event", "PreToolUse"][..],
+        &["--print-gate-manifest", "--profile", "prod"][..],
+        &["--print-gate-manifest", "--module", "worktree-gate"][..],
+        &["--print-gate-manifest", "--codex"][..],
+        &["--print-gate-manifest", "--codex-session-start"][..],
+        &["--print-gate-manifest", "--timeout-ms", "1000"][..],
+        &["--codex", "--print-gate-manifest"][..],
+    ] {
+        let res = Command::new(bin).args(args).output().unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "expected exit 2 for args {args:?}, stderr={}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert!(res.stdout.is_empty(), "expected empty stdout for {args:?}");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("--print-gate-manifest"),
+            "expected conflict message for {args:?}, got {stderr}"
+        );
+    }
+}
