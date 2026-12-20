@@ -2142,7 +2142,7 @@ impl HookModule for FrontdeskWatchGate {
                 return Ok(ModuleOutput::StopDecision {
                     block_reason: None,
                     system_message: Some(format!(
-                        "{TAG} run {candidates} の {summary} 状態で、Codex Stop の入力または差し戻し履歴を確認できなかった。未処理を確認し、受信待ちを張り直してほしい。"
+                        "{TAG} run {candidates} の {summary} 状態で、Codex Stop の入力または差し戻し履歴を確認できなかった。担当 run の未処理と監視状況を確認し、停止時だけ再開してください。"
                     )),
                 });
             }
@@ -2165,7 +2165,7 @@ impl HookModule for FrontdeskWatchGate {
             return Ok(ModuleOutput::StopDecision {
                 block_reason: None,
                 system_message: Some(format!(
-                    "{TAG} run {candidates} の {summary} まま {n} 回差し戻したので通した。この後に届く報告は、人の発言か次の張り直しまで new/ に残る。run-inbox.sh status で未処理を見て、受信待ちを張り直してほしい。"
+                    "{TAG} run {candidates} の {summary} まま {n} 回差し戻したので通した。担当 run の未処理と監視状況を確認し、停止時だけ再開してください。"
                 )),
             });
         }
