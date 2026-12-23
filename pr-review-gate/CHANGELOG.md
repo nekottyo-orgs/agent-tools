@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.1.4](https://github.com/nekottyo-orgs/agent-tools/compare/pr-review-gate/v0.1.3...pr-review-gate/v0.1.4) - 2026-12-23
+
+### Changes
+- feat(pr-review-gate): 指定ラベル付き PR の個別マージを拒否する by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/167
+
 ## [v0.1.3](https://github.com/nekottyo-orgs/agent-tools/compare/pr-review-gate/v0.1.2...pr-review-gate/v0.1.3) - 2026-12-16
 
 ### Changes
