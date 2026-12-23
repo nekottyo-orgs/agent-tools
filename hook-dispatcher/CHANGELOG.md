@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.1.4](https://github.com/nekottyo-orgs/agent-tools/compare/hook-dispatcher/v0.1.3...hook-dispatcher/v0.1.4) - 2026-12-23
+
+### Changes
+- fix(hook-dispatcher): 複数の run で旧 run への監視再開を指示しない by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/166
+
 ## [v0.1.3](https://github.com/nekottyo-orgs/agent-tools/compare/hook-dispatcher/v0.1.2...hook-dispatcher/v0.1.3) - 2026-12-19
 
 ### Changes
