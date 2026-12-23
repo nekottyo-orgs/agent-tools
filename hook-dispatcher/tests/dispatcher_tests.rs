@@ -1091,3 +1091,47 @@ fn cli_print_gate_manifest_matches_bundled_file_and_rejects_bad_args() {
         );
     }
 }
+
+#[test]
+fn missing_watch_does_not_select_first_run() {
+    use std::process::{Command, Stdio};
+    let dir = std::env::temp_dir().join(format!("watch-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let stub = dir.join("status.sh");
+    std::fs::write(&stub, "printf 'old\\ncurrent\\n' >&2\nexit 4\n").unwrap();
+    let input = dir.join("input");
+    let transcript = dir.join("t.jsonl");
+    std::fs::write(&transcript, r#"{"type":"user"}"#).unwrap();
+    std::fs::write(
+        &input,
+        format!(r#"{{"session_id":"s","transcript_path":{transcript:?}}}"#),
+    )
+    .unwrap();
+    let run = |probe: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_hook-dispatcher"))
+            .args(["--event", "Stop", "--module", "frontdesk-watch-gate"])
+            .env("HOME", &dir)
+            .env("HERDR_PANE_ID", "p1")
+            .env("FRONTDESK_WATCH_GATE_RUN_INBOX", &stub)
+            .env("FRONTDESK_WATCH_GATE_PGREP", probe)
+            .stdin(Stdio::from(std::fs::File::open(&input).unwrap()))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let text = run("false");
+    let failed = run("/nonexistent/pgrep");
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        failed.contains("block") && failed.contains("pgrep"),
+        "{failed}"
+    );
+    assert!(
+        text.contains("block")
+            && text.contains("current")
+            && text.contains("old")
+            && !text.contains("watch --run old"),
+        "{text}"
+    );
+}

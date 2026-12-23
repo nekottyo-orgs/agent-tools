@@ -2093,22 +2093,31 @@ impl HookModule for FrontdeskWatchGate {
         }
 
         let pgrep = env_or("FRONTDESK_WATCH_GATE_PGREP", "pgrep");
+        let mut probe_failed = false;
         for r in &runs {
             let escaped = escape_posix_ere(r);
             let pat = format!(r"run-inbox\.sh watch --run {escaped}( |$)");
-            if Command::new(&pgrep)
+            match Command::new(&pgrep)
                 .args(["-f", &pat])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
-                .is_ok_and(|s| s.success())
+                .ok()
+                .and_then(|s| s.code())
             {
-                return Ok(ModuleOutput::Silent);
+                Some(0) => return Ok(ModuleOutput::Silent),
+                Some(1) => (),
+                _ => probe_failed = true,
             }
         }
 
-        let run1 = &runs[0];
+        let candidates = runs.join(",");
+        let (state, summary) = if probe_failed {
+            ("probe_failed", "受信待ちを pgrep で確認できない")
+        } else {
+            ("no_watch", "受信待ちが無い")
+        };
         let max_blocks: usize = env_or("FRONTDESK_WATCH_GATE_MAX", "3")
             .parse()
             .unwrap_or(3);
@@ -2127,13 +2136,13 @@ impl HookModule for FrontdeskWatchGate {
                     "frontdesk-watch-gate",
                     "Stop",
                     "skip",
-                    &format!("unverified_codex_stop run={run1}"),
+                    &format!("unverified_codex_stop run={candidates}"),
                     session_id,
                 );
                 return Ok(ModuleOutput::StopDecision {
                     block_reason: None,
                     system_message: Some(format!(
-                        "{TAG} run {run1} の受信待ちがなく、Codex Stop の入力または差し戻し履歴を確認できなかった。未処理を確認し、受信待ちを張り直してほしい。"
+                        "{TAG} run {candidates} の {summary} 状態で、Codex Stop の入力または差し戻し履歴を確認できなかった。担当 run の未処理と監視状況を確認し、停止時だけ再開してください。"
                     )),
                 });
             }
@@ -2150,13 +2159,13 @@ impl HookModule for FrontdeskWatchGate {
                 "frontdesk-watch-gate",
                 "Stop",
                 "skip",
-                &format!("max_blocks run={run1}"),
+                &format!("max_blocks run={candidates}"),
                 session_id,
             );
             return Ok(ModuleOutput::StopDecision {
                 block_reason: None,
                 system_message: Some(format!(
-                    "{TAG} run {run1} の受信待ちが無いまま {n} 回差し戻したので通した。この後に届く報告は、人の発言か次の張り直しまで new/ に残る。run-inbox.sh status で未処理を見て、受信待ちを張り直してほしい。"
+                    "{TAG} run {candidates} の {summary} まま {n} 回差し戻したので通した。担当 run の未処理と監視状況を確認し、停止時だけ再開してください。"
                 )),
             });
         }
@@ -2165,13 +2174,21 @@ impl HookModule for FrontdeskWatchGate {
             "frontdesk-watch-gate",
             "Stop",
             "block",
-            &format!("no_watch run={run1}"),
+            &format!("{state} run={candidates}"),
             session_id,
         );
         Ok(ModuleOutput::StopDecision {
-            block_reason: Some(format!(
-                "{TAG} run {run1} の受信待ち (wait-first-line.sh … run-inbox.sh watch --run {run1}) が動いていないまま turn を終えようとしている。watch が無いと、この後に届く worker の報告は人が発言するまで new/ に残る。run-inbox.sh status で未処理を見て、front-desk.md の手順で張り直す。Claude Code は ack、reply、hold の出力に張り直しの command が出たら、残りの処理に入る前にその command を background で起動する。"
-            )),
+            block_reason: Some(if probe_failed {
+                format!("{TAG} run {candidates} の監視を pgrep で確認できません。プロセス一覧を読める環境で担当 run の監視を確認し、停止時だけ front-desk.md の手順で再開してください。")
+            } else if runs.len() > 1 {
+                format!(
+                    "{TAG} 同じ pane の run ({candidates}) に受信待ちがありません。各候補の run-inbox.sh status --run <id> で未処理を確認し、このセッションの担当 run を照合して front-desk.md の手順で監視を再開してください。Codex は --rearm --stream を使い、受信後は継続、期限終了後に再開してください。別 run の未読は移動しないでください。"
+                )
+            } else {
+                format!(
+                    "{TAG} run {candidates} の受信待ち (wait-first-line.sh … run-inbox.sh watch --run {candidates}) が動いていないまま turn を終えようとしている。watch が無いと、この後に届く worker の報告は人が発言するまで new/ に残る。run-inbox.sh status で未処理を見て、front-desk.md の手順で張り直す。Claude Code は ack、reply、hold の出力に張り直しの command が出たら、残りの処理に入る前にその command を background で起動する。"
+                )
+            }),
             system_message: None,
         })
     }
