@@ -1810,11 +1810,15 @@ mod tests {
             &input("Bash", json!({"command":"gh pr merge 1 -R o/r --squash"}))
         )
         .is_some());
-        for labels in [
-            json!([{"name":"Paused"}]),
-            json!([{"name":"grouped"}]),
-            Value::Null,
-            json!([]),
+        for (labels, denied) in [
+            (json!([]), false),
+            (Value::Array(vec![json!({"name":"normal"}); 99]), false),
+            (Value::Array(vec![json!({"name":"normal"}); 100]), true),
+            (json!([{"name":"normal"},{"name":"Paused"}]), true),
+            (json!([{"name":"grouped"}]), true),
+            (json!([{}]), true),
+            (json!([{"name":""}]), true),
+            (Value::Null, true),
         ] {
             let gh = FnGh(|args: &[String]| {
                 if args[0] == "pr" {
@@ -1831,7 +1835,7 @@ mod tests {
                     json!({"owner":"o","repo":"r","pullNumber":1}),
                 ),
             ] {
-                assert_eq!(run(&t.env, &gh, &request).is_some(), labels != json!([]));
+                assert_eq!(run(&t.env, &gh, &request).is_some(), denied);
             }
         }
     }
