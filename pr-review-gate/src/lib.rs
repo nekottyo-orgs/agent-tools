@@ -55,6 +55,7 @@ pub struct Env {
     /// deploy 後確認の本文チェック対象 repo。空ならチェックしない。
     /// 実リポジトリ名を公開コードに置かないため、値は環境変数で渡す。
     pub deploy_repo: String,
+    pub merge_block_labels: Vec<String>,
     /// CodeRabbit の状態を読むスクリプト。空なら照合しない。
     pub coderabbit_state_bin: String,
     /// 状態取得の契約不一致 (timeout / rc 2) を deny する owner。
@@ -114,6 +115,11 @@ impl Env {
             reviews_root: PathBuf::from(reviews_root),
             log: LogConfig::from_env(),
             deploy_repo,
+            merge_block_labels: get("PR_REVIEW_REQUEST_GATE_MERGE_BLOCK_LABELS")
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
             coderabbit_state_bin,
             coderabbit_strict_owners,
             excluded_issues,
@@ -535,7 +541,15 @@ impl<'a> Gate<'a> {
             args.push(repo.to_string());
         }
         args.push("--json".into());
-        args.push("url,author,headRefOid,body".into());
+        let guard = action == Action::Merge && !self.env.merge_block_labels.is_empty();
+        args.push(
+            if guard {
+                "url,author,headRefOid,body,labels"
+            } else {
+                "url,author,headRefOid,body"
+            }
+            .into(),
+        );
 
         let pr = match self
             .gh
@@ -545,6 +559,13 @@ impl<'a> Gate<'a> {
         {
             Some(pr) => pr,
             None => {
+                if guard && pinned.is_none() {
+                    return self.deny(
+                        session,
+                        "PR のラベル一覧を取得できない。".into(),
+                        "merge_labels_unavailable",
+                    );
+                }
                 if pinned.is_some() {
                     return self.deny(
                         session,
@@ -556,6 +577,45 @@ impl<'a> Gate<'a> {
             }
         };
 
+        if guard {
+            // gh の取得上限に達すると後続ラベルの有無を区別できない。
+            let Some(labels) = pr
+                .get("labels")
+                .and_then(Value::as_array)
+                .filter(|values| values.len() < 100)
+            else {
+                return self.deny(
+                    session,
+                    "PR のラベル一覧を確認できない。".into(),
+                    "merge_labels_unavailable",
+                );
+            };
+            for label in labels {
+                let Some(name) = label
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return self.deny(
+                        session,
+                        "PR のラベル名を確認できない。".into(),
+                        "merge_labels_unavailable",
+                    );
+                };
+                if self
+                    .env
+                    .merge_block_labels
+                    .iter()
+                    .any(|blocked| blocked.eq_ignore_ascii_case(name))
+                {
+                    return self.deny(
+                        session,
+                        format!("ラベル {name} が付いた PR は個別にマージできない。"),
+                        "merge_label_blocked",
+                    );
+                }
+            }
+        }
         let head = jq_empty(pr.get("headRefOid"));
         if let Some(pinned) = pinned {
             if head != pinned {
@@ -1495,6 +1555,7 @@ mod tests {
                 stats_file: dir.join("stats.jsonl"),
             },
             deploy_repo: String::new(),
+            merge_block_labels: Vec::new(),
             coderabbit_state_bin: String::new(),
             coderabbit_strict_owners: Vec::new(),
             excluded_issues: Vec::new(),
@@ -1736,6 +1797,43 @@ mod tests {
             &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"})),
         );
         assert!(got.unwrap().contains("abcdef1"));
+    }
+
+    #[test]
+    fn merge_label_guard() {
+        let mut t = test_env();
+        t.env.merge_block_labels = vec!["paused".into(), "grouped".into()];
+        let unavailable = FnGh(|_: &[String]| None);
+        assert!(run(
+            &t.env,
+            &unavailable,
+            &input("Bash", json!({"command":"gh pr merge 1 -R o/r --squash"}))
+        )
+        .is_some());
+        for labels in [
+            json!([{"name":"Paused"}]),
+            json!([{"name":"grouped"}]),
+            Value::Null,
+            json!([]),
+        ] {
+            let gh = FnGh(|args: &[String]| {
+                if args[0] == "pr" {
+                    assert!(args.last().unwrap().contains("labels"));
+                    Some(json!({"labels":labels, "author":{"login":"other"}}).to_string())
+                } else {
+                    Some("me".into())
+                }
+            });
+            for request in [
+                input("Bash", json!({"command":"gh pr merge 1 -R o/r --squash"})),
+                input(
+                    "mcp__plugin_github_github__merge_pull_request",
+                    json!({"owner":"o","repo":"r","pullNumber":1}),
+                ),
+            ] {
+                assert_eq!(run(&t.env, &gh, &request).is_some(), labels != json!([]));
+            }
+        }
     }
 
     #[test]
