@@ -38,6 +38,18 @@ jobs:
       - name: Test ci-gate scripts
         run: bash .github/scripts/ci-gate/tests/ci-gate.test.sh
 
+      # 時間の掛かる Alloy より先に実行する。足した行に鍵や識別子の形の値があれば、paths job が失敗し、gate も失敗する
+      - name: Test diff-scan
+        run: bash .github/scripts/diff-scan/tests/scan.test.sh
+
+      - name: Scan the added lines
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPOSITORY: ${{ github.repository }}
+        run: bash .github/scripts/diff-scan/scan.sh "$REPOSITORY" "$BASE_SHA" "$HEAD_SHA"
+
       # Alloy モデルの検査も paths job で毎回実行する。jar と sha256 は script 側で固定する
       - name: Set up Java for Alloy
         uses: actions/setup-java@v6.3.0
@@ -69,18 +81,6 @@ jobs:
             git -c core.quotepath=false diff --name-only --no-renames -z "$base...HEAD" \
               | bash .github/scripts/ci-gate/detect-tools.sh >> "$GITHUB_OUTPUT"
           fi
-
-      # 足した行に鍵や識別子の形の値があれば、paths job が失敗し、gate も失敗する
-      - name: Test diff-scan
-        run: bash .github/scripts/diff-scan/tests/scan.test.sh
-
-      - name: Scan the added lines
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          REPOSITORY: ${{ github.repository }}
-        run: bash .github/scripts/diff-scan/scan.sh "$REPOSITORY" "$BASE_SHA" "$HEAD_SHA"
 
   bash-gates:
     needs: paths
