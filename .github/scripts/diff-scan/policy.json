@@ -3,7 +3,18 @@
   "repos": {
     "nekottyo-orgs/agent-tools": {
       "profile": "public",
-      "exempt": []
+      "exempt": [
+        {
+          "paths": ["secret-scan/src/secret_rules.rs"],
+          "classes": ["net-ipv4", "net-ipv6", "net-mac"],
+          "why": "規則の説明と照合表に書いた例"
+        },
+        {
+          "paths": ["secret-scan/tests/secret_scan.rs"],
+          "classes": ["net-ipv4", "net-ipv6", "net-mac", "email", "credential/generic", "db-credential/env", "db-credential/jdbc", "db-credential/url"],
+          "why": "検査器の test に使う作り物の値"
+        }
+      ]
     }
   }
 }
