@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "repos": {
+    "nekottyo-orgs/agent-tools": {
+      "profile": "public",
+      "exempt": []
+    }
+  }
+}
