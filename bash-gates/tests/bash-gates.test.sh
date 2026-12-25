@@ -101,7 +101,8 @@ trap cleanup EXIT
 CHILD_DIR="$TMP_ROOT/children"
 CTL="$TMP_ROOT/ctl"
 MANIFEST="$TMP_ROOT/manifest.json"
-export BASH_GATES_DIR="$CHILD_DIR" BASH_GATES_MANIFEST="$MANIFEST" BASH_GATES_FRESH=1 FAKE_CTL="$CTL"
+HOOK_LOG="$TMP_ROOT/hook-events.jsonl"
+export BASH_GATES_DIR="$CHILD_DIR" BASH_GATES_MANIFEST="$MANIFEST" BASH_GATES_FRESH=1 FAKE_CTL="$CTL" HOOK_LOG_FILE="$HOOK_LOG"
 
 NAMES="a b c sub gh1 slow"
 mkdir -p "$CHILD_DIR"
@@ -1898,6 +1899,112 @@ reset; decision a deny "SIGCHLD無視でもdeny"
 out="$(bash -c 'trap "" CHLD; jq -cn --arg c "git status" "{tool_name:\"Bash\",tool_input:{command:\$c}}" | "$1" 2>/dev/null' _ "$BIN")"
 assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision // ""' <<<"$out")" "10. SIGCHLD=SIG_IGN 下でも子の deny 判定が失われない"
 assert_eq "SIGCHLD無視でもdeny" "$(reason "$out")" "10. SIGCHLD=SIG_IGN 下でも子の理由文が返る"
+
+# 11. 子の timeout / signal 終了 / 起動失敗を hook-events.jsonl へ 1 行ずつ記録する (判定は変えない)
+log_lines() {
+  local f="${1:-$HOOK_LOG}"
+  if [ -f "$f" ]; then wc -l <"$f" | tr -d ' '; else echo 0; fi
+}
+run_sid() { # $1=command $2=session_id
+  jq -cn --arg c "$1" --arg s "$2" '{tool_name:"Bash",session_id:$s,tool_input:{command:$c}}' | "$BIN" 2>/dev/null
+  RC=${PIPESTATUS[1]}
+}
+
+# 11a. timeout (fail_close): deny かつちょうど 1 行記録、既存スキーマ互換 (awk -F'"' 固定位置含む)
+reset; echo 5 >"$CTL/slow.sleep"
+before="$(log_lines)"
+run_sid 'slowcmd' 'sess1234567890' >"$TMP_ROOT/stdout"
+out="$(cat "$TMP_ROOT/stdout")"
+after="$(log_lines)"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "11a. timeout (fail_close) は deny"
+assert_eq 1 "$((after - before))" "11a. timeout で hook-events.jsonl がちょうど 1 行増える"
+rec="$(tail -1 "$HOOK_LOG")"
+assert_eq "slow" "$(jq -r '.hook' <<<"$rec")" "11a. hook 名が子 gate 名"
+assert_eq "PreToolUse" "$(jq -r '.event' <<<"$rec")" "11a. event が PreToolUse"
+assert_eq "deny" "$(jq -r '.decision' <<<"$rec")" "11a. decision が deny"
+assert_eq "timeout:1s" "$(jq -r '.reason' <<<"$rec")" "11a. reason が timeout:1s"
+assert_eq "sess1234" "$(jq -r '.session' <<<"$rec")" "11a. session が 8 文字に切り詰められる"
+assert_eq 1 "$(jq -r '.ts | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$") | if . then 1 else 0 end' <<<"$rec")" "11a. ts が UTC ISO8601"
+assert_eq "slow|PreToolUse|deny" "$(printf '%s\n' "$rec" | awk -F'"' '{print $8 "|" $12 "|" $16}')" "11a. awk 固定位置互換"
+
+# 11b. signal 終了 (fail_close): deny かつちょうど 1 行記録
+reset; echo "TERM" >"$CTL/a.sig"
+before="$(log_lines)"
+run_sid 'git status' 'sig987654321' >"$TMP_ROOT/stdout"
+out="$(cat "$TMP_ROOT/stdout")"
+after="$(log_lines)"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "11b. signal 終了 (fail_close) は deny"
+assert_eq 1 "$((after - before))" "11b. signal 終了で hook-events.jsonl がちょうど 1 行増える"
+rec="$(tail -1 "$HOOK_LOG")"
+assert_eq "a" "$(jq -r '.hook' <<<"$rec")" "11b. hook 名が a"
+assert_eq "deny" "$(jq -r '.decision' <<<"$rec")" "11b. decision が deny"
+assert_eq "signal:15" "$(jq -r '.reason' <<<"$rec")" "11b. reason が signal:15"
+assert_eq "sig98765" "$(jq -r '.session' <<<"$rec")" "11b. session が 8 文字"
+
+# 11c. 起動失敗 (chmod -x): deny かつちょうど 1 行記録
+reset; chmod -x "$CHILD_DIR/b.sh"
+before="$(log_lines)"
+run_sid 'git status' 'spn111112222' >"$TMP_ROOT/stdout"
+out="$(cat "$TMP_ROOT/stdout")"
+after="$(log_lines)"
+chmod +x "$CHILD_DIR/b.sh"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "11c. 起動失敗は deny"
+assert_eq 1 "$((after - before))" "11c. 起動失敗で hook-events.jsonl がちょうど 1 行増える"
+rec="$(tail -1 "$HOOK_LOG")"
+assert_eq "b" "$(jq -r '.hook' <<<"$rec")" "11c. hook 名が b"
+assert_eq "deny" "$(jq -r '.decision' <<<"$rec")" "11c. decision が deny"
+assert_eq "spawn_failed" "$(jq -r '.reason' <<<"$rec")" "11c. reason が spawn_failed"
+assert_eq "spn11111" "$(jq -r '.session' <<<"$rec")" "11c. session が 8 文字"
+
+# 11d. timeout (fail_open): allow (空出力) かつ decision=allow でちょうど 1 行記録
+OPEN_MANIFEST="$TMP_ROOT/open_manifest.json"
+cat >"$OPEN_MANIFEST" <<'JSON'
+{"dispatched":[
+ {"command":"slow.sh","via":"bash-gates.sh","timeout":1,"words":["slowcmd"],"fail_mode":"fail_open","fail_mode_reason":"test only"}
+]}
+JSON
+reset; echo 5 >"$CTL/slow.sleep"
+before="$(log_lines)"
+out="$(BASH_GATES_MANIFEST="$OPEN_MANIFEST" run_sid 'slowcmd' 'open123456')"
+after="$(log_lines)"
+assert_empty "$out" "11d. timeout (fail_open) は allow (空出力)"
+assert_eq 1 "$((after - before))" "11d. fail_open timeout でも hook-events.jsonl がちょうど 1 行増える"
+rec="$(tail -1 "$HOOK_LOG")"
+assert_eq "slow" "$(jq -r '.hook' <<<"$rec")" "11d. hook 名が slow"
+assert_eq "allow" "$(jq -r '.decision' <<<"$rec")" "11d. fail_open の decision が allow"
+assert_eq "timeout:1s" "$(jq -r '.reason' <<<"$rec")" "11d. reason が timeout:1s"
+
+# 11e. 境界値: timeout (1秒) 直前で終了する子は採用され、異常記録は 0 行増
+reset; echo 0.4 >"$CTL/slow.sleep"; decision slow deny "ギリギリ完了"
+before="$(log_lines)"
+out="$(run_sid 'slowcmd' 'edge1234')"
+after="$(log_lines)"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "11e. timeout 直前完了は子の判定を採用"
+assert_eq "ギリギリ完了" "$(reason "$out")" "11e. 子の理由が残る"
+assert_eq 0 "$((after - before))" "11e. timeout 直前完了は hook-events.jsonl を増やさない"
+
+# 11f. 記録ファイルと親ディレクトリが未存在でも自動作成して 1 行書く
+NESTED_LOG="$TMP_ROOT/missing-parent/nested/hook-events.jsonl"
+reset; echo 5 >"$CTL/slow.sleep"
+out="$(HOOK_LOG_FILE="$NESTED_LOG" run_sid 'slowcmd' 'nest1234')"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "11f. 親ディレクトリ不在でも deny"
+assert_eq 1 "$(log_lines "$NESTED_LOG")" "11f. 親ディレクトリを自動作成し 1 行書く"
+
+# 11g. 記録先へ書けない (ディレクトリ指定) でも判定が変わらない (fail-close は deny、fail-open は allow)
+UNWRITABLE_LOG="$TMP_ROOT/not-a-file-dir"
+mkdir -p "$UNWRITABLE_LOG"
+reset; echo 5 >"$CTL/slow.sleep"
+HOOK_LOG_FILE="$UNWRITABLE_LOG" run_sid 'slowcmd' 'badlog12' >"$TMP_ROOT/stdout"
+out="$(cat "$TMP_ROOT/stdout")"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "11g. 書込不能でも fail-close timeout は deny"
+assert_eq 0 "$RC" "11g. 書込不能でも exit 0"
+reset; echo 5 >"$CTL/slow.sleep"
+out="$(HOOK_LOG_FILE="$UNWRITABLE_LOG" BASH_GATES_MANIFEST="$OPEN_MANIFEST" run_sid 'slowcmd' 'badlog34')"
+assert_empty "$out" "11g. 書込不能でも fail-open timeout は allow"
+reset; chmod -x "$CHILD_DIR/b.sh"
+out="$(HOOK_LOG_FILE="$UNWRITABLE_LOG" run_sid 'git status' 'badlog56')"
+chmod +x "$CHILD_DIR/b.sh"
+assert_eq "deny" "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" "11g. 書込不能でも起動失敗は deny"
 
 printf '結果: pass=%d fail=%d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
