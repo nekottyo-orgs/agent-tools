@@ -308,22 +308,22 @@ impl<'a> Gate<'a> {
             if !has_human_reviewer(&reviewers) {
                 continue;
             }
-            let Some(pr) = pr_number_from_edit(seg) else {
+            let Some((pr, url_repo)) = edit_target(seg) else {
                 return self.deny(
                     session,
                     REVIEWER_WITHOUT_NUMBER.to_string(),
                     "reviewer_without_number",
                 );
             };
-            let repo_opt = bash_post::extract_flag_values_tokenized(
+            let repo_flag = bash_post::extract_flag_values_tokenized(
                 seg,
                 "--repo",
                 Some("-R"),
                 bash_post::EDIT_VALUE_FLAGS,
             )
             .into_iter()
-            .last()
-            .unwrap_or_default();
+            .last();
+            let repo_opt = url_repo.or(repo_flag).unwrap_or_default();
             let missing = self.evaluate_conditions(&pr, &repo_opt, session);
             if !missing.is_empty() {
                 return self.deny_with_conditions(session, &pr, &missing);
@@ -1124,11 +1124,8 @@ fn requests_human_reviewer_via_api(cmd: &str, segments: &[String]) -> bool {
     }
     segments
         .iter()
-        // path が変数なら、行のどこかにある requested_reviewers を指すとみなす
-        .filter(|seg| {
-            seg.contains("requested_reviewers")
-                || static_regex(r#"[[:space:]]["']?\$"#).is_match(seg)
-        })
+        // 変数やコマンド置換があれば、行のどこかにある requested_reviewers を指すとみなす
+        .filter(|seg| seg.contains("requested_reviewers") || seg.contains(['$', '`']))
         .any(|seg| adds_human_reviewer(seg, true))
 }
 
@@ -1434,18 +1431,6 @@ fn trim_outer_whitespace(cmd: &str) -> String {
     lines.join("\n").trim_end_matches('\n').to_string()
 }
 
-fn pr_number_from_url(cmd: &str) -> Option<String> {
-    let re = static_regex(r".*/pull/([0-9]+).*");
-    for line in cmd.split('\n') {
-        if let Some(caps) = re.captures(line) {
-            if let Some(m) = caps.get(1) {
-                return Some(m.as_str().to_string());
-            }
-        }
-    }
-    None
-}
-
 /// Shell redirection token: 0 = not a redirection, 1 = attached target in the
 /// same token (`>out`, `2>&1`), 2 = bare operator whose target is next (`>`).
 fn redirect_token_skip(tok: &str) -> usize {
@@ -1466,7 +1451,13 @@ fn redirect_token_skip(tok: &str) -> usize {
     0
 }
 
+#[cfg(test)]
 fn pr_number_from_edit(cmd: &str) -> Option<String> {
+    edit_target(cmd).map(|(number, _)| number)
+}
+
+/// `gh pr edit` の対象の番号と、URL で指したときの repo (HOST/OWNER/REPO)。gh は URL の repo を `-R` より優先する。
+fn edit_target(cmd: &str) -> Option<(String, Option<String>)> {
     let tokens = bash_post::tokenize(cmd);
     let pr_pos = tokens.iter().position(|t| t == "pr")?;
     let mut i = pr_pos + 1;
@@ -1510,10 +1501,12 @@ fn pr_number_from_edit(cmd: &str) -> Option<String> {
             continue;
         }
         if !tok.is_empty() && tok.chars().all(|c| c.is_ascii_digit()) {
-            return Some(tok.to_string());
+            return Some((tok.to_string(), None));
         }
-        if let Some(number) = pr_number_from_url(tok) {
-            return Some(number);
+        if let Some(caps) =
+            static_regex(r"^https?://([^/]+/[^/]+/[^/]+)/pull/([0-9]+)([/?#]|$)").captures(tok)
+        {
+            return Some((caps[2].to_string(), Some(caps[1].to_string())));
         }
         i += 1;
     }
@@ -2111,6 +2104,28 @@ mod tests {
     }
 
     #[test]
+    fn edit_by_url_checks_the_pr_of_the_url() {
+        let t = test_env();
+        for command in [
+            "gh pr edit https://github.com/other/repo/pull/5 --add-reviewer alice",
+            "gh pr edit https://github.com/other/repo/pull/5 -R o/r --add-reviewer alice",
+        ] {
+            let gh = FnGh(|args: &[String]| {
+                assert_eq!(
+                    args[..5],
+                    ["pr", "view", "5", "--repo", "github.com/other/repo"]
+                );
+                None
+            });
+            assert_eq!(
+                run_logged(&t.env, &gh, &input("Bash", json!({"command": command})))[0],
+                events("allow", "conditions_unavailable")[0],
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
     fn api_reviewer_request_is_denied_only_for_humans() {
         let path = "gh api repos/o/r/pulls/1/requested_reviewers";
         for (args, denied) in [
@@ -2151,6 +2166,9 @@ mod tests {
             ("/usr/bin/gh api repos/o/r/pulls/1/requested_reviewers -f 'reviewers[]=alice'".to_string(), true),
             ("for n in 1 2; do gh api repos/o/r/pulls/$n/requested_reviewers -f 'reviewers[]=alice'; done".to_string(), true),
             ("P=repos/o/r/pulls/1/requested_reviewers; gh api \"$P\" -f 'reviewers[]=alice'".to_string(), true),
+            ("P=repos/o/r/pulls/1/requested_reviewers; gh api \"/$P\" -f 'reviewers[]=alice'".to_string(), true),
+            ("P=repos/o/r/pulls/1/requested_reviewers; gh api \"https://api.github.com/$P\" -f 'reviewers[]=alice'".to_string(), true),
+            ("E=requested_reviewers; gh api \"repos/o/r/pulls/1/$E\" -f 'reviewers[]=alice'".to_string(), true),
             ("Q='mutation{requestReviews(input:{})}'; gh api graphql -f query=\"$Q\"".to_string(), true),
             (format!("for n in 1 2; do {path}; done"), false),
             (format!("sudo {path} --jq ."), false),
@@ -2714,7 +2732,7 @@ mod tests {
     #[test]
     fn pr_number_extraction() {
         assert_eq!(
-            pr_number_from_url("gh pr edit https://github.com/o/r/pull/42 --add-reviewer x"),
+            pr_number_from_edit("gh pr edit https://github.com/o/r/pull/42 --add-reviewer x"),
             Some("42".into())
         );
         assert_eq!(
