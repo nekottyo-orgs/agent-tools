@@ -36,6 +36,8 @@ const CHECKPOINT: u64 = 32 * 1024 * 1024;
 pub struct FoldConfig {
     pub kanban_dir: String,
     pub kanban_alt: String,
+    /// 台帳を state/ 配下へ移した後の置き場所。移行の前後どちらの path で編集しても拾う。
+    pub kanban_state: String,
     pub home: String,
     pub canonical: Vec<String>,
 }
@@ -60,6 +62,7 @@ impl FoldConfig {
         Self {
             kanban_dir: dir("KANBAN_GATE_KANBAN_DIR", ".agents/kanban"),
             kanban_alt: dir("KANBAN_GATE_KANBAN_ALT_DIR", ".claude/kanban"),
+            kanban_state: dir("KANBAN_GATE_KANBAN_STATE_DIR", ".agents/state/kanban"),
             home,
             canonical,
         }
@@ -162,7 +165,9 @@ impl Summary {
             if !norm.ends_with(".md") {
                 continue;
             }
-            if norm.starts_with(&format!("{}/", cfg.kanban_dir)) {
+            if norm.starts_with(&format!("{}/", cfg.kanban_dir))
+                || norm.starts_with(&format!("{}/", cfg.kanban_state))
+            {
                 self.kanban_files.insert(norm);
             } else if !cfg.kanban_alt.is_empty()
                 && norm.starts_with(&format!("{}/", cfg.kanban_alt))
@@ -613,6 +618,7 @@ impl Store {
             string(transcript),
             string(&cfg.kanban_dir),
             string(&cfg.kanban_alt),
+            string(&cfg.kanban_state),
             string(&cfg.home),
         ];
         key.extend(cfg.canonical.iter().map(|s| string(s)));
@@ -742,6 +748,7 @@ mod tests {
         FoldConfig {
             kanban_dir: "/k".into(),
             kanban_alt: "/alt".into(),
+            kanban_state: "/s/kanban".into(),
             home: "/h".into(),
             canonical: vec!["/h/.agents/skills/herdr-orchestrate/scripts/run-inbox.sh".into()],
         }
@@ -915,9 +922,10 @@ mod tests {
         assert_eq!(base_store.path.parent(), Some(dir.as_path()));
         let base = base_store.key;
         assert_eq!(base, open(&cfg()).key);
-        let changes: [fn(&mut FoldConfig); 4] = [
+        let changes: [fn(&mut FoldConfig); 5] = [
             |c| c.kanban_dir.push('x'),
             |c| c.kanban_alt.push('x'),
+            |c| c.kanban_state.push('x'),
             |c| c.home.push('x'),
             |c| c.canonical[0].push('x'),
         ];
@@ -975,6 +983,23 @@ mod tests {
         let seen = fx.check("改行なし");
         assert_eq!(seen.kanban_files.len(), 1);
         assert_eq!(fx.saved_offset(), Some(0));
+    }
+
+    #[test]
+    fn kanban_は移行の前後どちらの_path_でも拾う() {
+        let mut seen = Summary::default();
+        for path in [
+            "/k/a.md",
+            "/s/kanban//b.md",
+            "/alt/c.md",
+            "/s/kanban-old/d.md",
+            "/s/kanban/e.txt",
+        ] {
+            let line = assistant(1, "Edit", &format!(r#"{{"file_path":"{path}"}}"#));
+            seen.apply_line(&line, &cfg());
+        }
+        let files: Vec<_> = seen.kanban_files.iter().map(String::as_str).collect();
+        assert_eq!(files, ["/k/a.md", "/k/c.md", "/s/kanban/b.md"]);
     }
 
     #[test]

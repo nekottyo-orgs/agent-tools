@@ -16,7 +16,7 @@ use crate::module::{
 use crate::transcript::{
     obj, string, strings, FoldConfig, WatchState, ESCALATION_TAG, FRONTDESK_TAG,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -69,9 +69,11 @@ impl HookModule for KanbanStopGate {
 
         let today = local_today_ymd();
         let mut blocked = String::new();
+        // 移行後は旧 path が symlink なので、同じ kanban を 2 つの path で編集しても 1 件として数える
+        let mut seen = BTreeSet::new();
         for fp in candidates {
             let p = Path::new(fp);
-            if !p.is_file() {
+            if !p.is_file() || !fs::canonicalize(p).map_or(true, |real| seen.insert(real)) {
                 continue;
             }
             let Some(fd) = file_local_ymd(p) else {
