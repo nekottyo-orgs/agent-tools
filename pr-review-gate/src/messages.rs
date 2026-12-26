@@ -57,7 +57,7 @@ pub fn merge_unpinned(repo: &str, number: &str) -> String {
     )
 }
 
-pub const REVIEWER_WITHOUT_NUMBER: &str = "人間の reviewer を足す PR の番号か repo を読めず (変数のままなど)、レビュー可能かを確かめられない。
+pub const REVIEWER_WITHOUT_NUMBER: &str = "人間の reviewer を足す PR の番号か repo を読めず (変数のまま、GH_REPO での指定など)、レビュー可能かを確かめられない。
 
 対処:
   - gh pr edit <番号> -R <owner>/<repo> --add-reviewer <人> のように、番号と -R を文字で書いて再実行する。
