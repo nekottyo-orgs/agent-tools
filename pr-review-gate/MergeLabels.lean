@@ -25,7 +25,7 @@ theorem own_requires_record (recorded : Bool) :
     mayFinish .own recorded = true ↔ recorded = true := by
   cases recorded <;> decide
 
--- `gh pr merge` は head の固定も要る。MCP の merge は固定する引数が無いので mayFinish だけを見る。
+-- merge は head の固定も要る。MCP の merge は固定する引数が無いので、常に pinned = false として扱う。
 def mayMerge (pinned : Bool) (author : Author) (recorded : Bool) : Bool :=
   pinned && mayFinish author recorded
 

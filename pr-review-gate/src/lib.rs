@@ -236,7 +236,11 @@ impl<'a> Gate<'a> {
             if merge_path.is_match(&cmd) && method_put.is_match(&cmd) {
                 return self.deny(session, API_MERGE.to_string(), "api_merge");
             }
-            if requests_human_reviewer_via_api(&cmd) {
+            // 1 行に複数の gh api があるので、method と宛先はコマンドごとに読む
+            if extract_exec_segments(&cmd, &api)
+                .iter()
+                .any(|seg| requests_human_reviewer_via_api(seg))
+            {
                 if cmd.contains("REVIEW_REQUEST_OK=1") {
                     self.log.log("bypass", "skip_sentinel", session);
                     return None;
@@ -308,7 +312,7 @@ impl<'a> Gate<'a> {
             if !has_human_reviewer(&reviewers) {
                 continue;
             }
-            let Some(pr) = pr_number_from_url(seg).or_else(|| pr_number_from_edit(seg)) else {
+            let Some(pr) = pr_number_from_edit(seg) else {
                 return self.deny(
                     session,
                     REVIEWER_WITHOUT_NUMBER.to_string(),
@@ -478,15 +482,8 @@ impl<'a> Gate<'a> {
     fn handle_merge_mcp(&self, ti: &Value, session: &str) -> Option<String> {
         let pr = jq_empty(ti.get("pullNumber"));
         let repo = format!("{}/{}", jq_empty(ti.get("owner")), jq_empty(ti.get("repo")));
-        self.gate_self_review(
-            &pr,
-            &repo,
-            None,
-            Action::Merge,
-            Method::Default,
-            None,
-            session,
-        )
+        // この tool には head を固定する引数が無い
+        self.deny(session, merge_unpinned(&repo, &pr), "merge_unpinned")
     }
 
     fn handle_update_mcp(&self, ti: &Value, session: &str) -> Option<String> {
@@ -1112,15 +1109,19 @@ fn static_regex_ci(pattern: &str) -> Regex {
         .expect("static regex")
 }
 
-/// `gh api` で人間の reviewer を足す呼び出しか。読み取り (GET) と取り消し (DELETE)、copilot だけの依頼は対象外。
+/// 1 つの `gh api` が人間の reviewer を足すか。読み取り (GET) と取り消し (DELETE)、copilot だけの依頼は対象外。
 /// method を省いても、field か --input があれば gh は POST を送る。
-/// 宛先を文字列から読めない形 (--input や変数) は、人間宛てとして扱う。
+/// 宛先を文字列から読めない形 (--input や変数、node id で指す graphql) は、人間宛てとして扱う。
 fn requests_human_reviewer_via_api(cmd: &str) -> bool {
-    if !static_regex(r"pulls/[^/[:space:]]+/requested_reviewers").is_match(cmd) {
+    if static_regex(r"\brequestReviews(ByLogin)?\b").is_match(cmd) {
+        return true;
+    }
+    if !cmd.contains("requested_reviewers") {
         return false;
     }
     let method = static_regex_ci(r#"[[:space:]](-X|--method)([[:space:]]+|=)?["']?([A-Z]+)"#)
-        .captures(cmd)
+        .captures_iter(cmd)
+        .last()
         .and_then(|c| c.get(3))
         .map(|m| m.as_str().to_ascii_uppercase());
     let has_payload =
@@ -1491,6 +1492,9 @@ fn pr_number_from_edit(cmd: &str) -> Option<String> {
         }
         if !tok.is_empty() && tok.chars().all(|c| c.is_ascii_digit()) {
             return Some(tok.to_string());
+        }
+        if let Some(number) = pr_number_from_url(tok) {
+            return Some(number);
         }
         i += 1;
     }
@@ -1902,18 +1906,11 @@ mod tests {
                     Some("me".into())
                 }
             });
-            for request in [
-                input(
-                    "Bash",
-                    json!({"command":"gh pr merge 1 -R o/r --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"}),
-                ),
-                input(
-                    "mcp__plugin_github_github__merge_pull_request",
-                    json!({"owner":"o","repo":"r","pullNumber":1}),
-                ),
-            ] {
-                assert_eq!(run(&t.env, &gh, &request).is_some(), denied);
-            }
+            let request = input(
+                "Bash",
+                json!({"command":"gh pr merge 1 -R o/r --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"}),
+            );
+            assert_eq!(run(&t.env, &gh, &request).is_some(), denied);
         }
     }
 
@@ -2004,7 +2001,7 @@ mod tests {
                     "mcp__plugin_github_github__merge_pull_request",
                     json!({"owner": "o", "repo": "r", "pullNumber": 1}),
                 ),
-                "self_review_unavailable",
+                "merge_unpinned",
             ),
         ] {
             assert_eq!(run_logged(&t.env, &gh, &request), events("deny", token));
@@ -2073,6 +2070,7 @@ mod tests {
         for command in [
             "gh pr edit --add-reviewer alice",
             "gh pr edit -R o/r --add-reviewer alice",
+            "gh pr edit -R o/r --add-reviewer alice --body 'ref https://github.com/o/r/pull/5'",
         ] {
             assert_eq!(
                 run_logged(&t.env, &gh, &input("Bash", json!({"command": command}))),
@@ -2121,6 +2119,17 @@ mod tests {
         }
         let t = test_env();
         let gh = FnGh(|_: &[String]| None);
+        for (command, denied) in [
+            // reviewer の差し替え。先頭の DELETE だけを見ると通ってしまう
+            (format!("{path} -X DELETE -f 'reviewers[]=bob' && {path} -X POST -f 'reviewers[]=alice'"), true),
+            (format!("curl -X GET https://example.com; {path} -f 'reviewers[]=alice'"), true),
+            (format!("{path} --jq . && rm -f /tmp/x"), false),
+            ("gh api repos/o/r/pulls/$(gh pr view --json number --jq .number)/requested_reviewers -f 'reviewers[]=alice'".to_string(), true),
+            ("gh api graphql -f query='mutation{requestReviews(input:{pullRequestId:\"x\",userIds:[\"y\"]}){clientMutationId}}'".to_string(), true),
+            ("gh api graphql -f query='{repository(owner:\"o\",name:\"r\"){pullRequest(number:1){reviewRequests(first:9){totalCount}}}}'".to_string(), false),
+        ] {
+            assert_eq!(run(&t.env, &gh, &input("Bash", json!({"command": command}))).is_some(), denied, "{command}");
+        }
         let command = format!("{path} -f 'reviewers[]=alice'");
         assert_eq!(
             run_logged(&t.env, &gh, &input("Bash", json!({"command": command}))),
