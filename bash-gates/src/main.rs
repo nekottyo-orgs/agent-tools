@@ -41,6 +41,137 @@ const PARENT: &str = "bash-gates.sh";
 // timeout kill やスレッド起動失敗後に残存 waiter を回収する最大猶予。通常の SIGKILL は数 ms で完了する
 const REAP_GRACE: Duration = Duration::from_millis(300);
 
+// 構造化ログ (hook-dispatcher/src/hook_log.rs と同一スキーマ・同一サニタイズ規則)。
+// 観測専用であり、すべての失敗を握り潰して判定経路へ影響させない。
+// #1906 統合時は crate::hook_log::hook_log_event へそのまま置き換えられる。
+mod hook_log {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn home_dir() -> PathBuf {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    pub(super) fn log_file_path() -> PathBuf {
+        match std::env::var_os("HOOK_LOG_FILE") {
+            Some(v) if !v.is_empty() => PathBuf::from(v),
+            _ => home_dir().join(".agents/state/hook-events.jsonl"),
+        }
+    }
+
+    pub(super) fn utc_ymdhms(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+        let days = secs.div_euclid(86_400);
+        let rem = secs.rem_euclid(86_400) as u32;
+        let hour = rem / 3600;
+        let min = (rem % 3600) / 60;
+        let sec = rem % 60;
+
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = y + if m <= 2 { 1 } else { 0 };
+        (year, m as u32, d as u32, hour, min, sec)
+    }
+
+    fn utc_iso_now() -> Option<String> {
+        let secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+        let (y, m, d, hh, mm, ss) = utc_ymdhms(secs);
+        Some(format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"))
+    }
+
+    pub(super) fn sanitize_reason(raw: &str) -> String {
+        raw.bytes()
+            .filter(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'_' | b'.' | b':' | b'/' | b'=' | b'+' | b' ' | b'-')
+            })
+            .take(120)
+            .map(|b| b as char)
+            .collect()
+    }
+
+    pub(super) fn sanitize_session(raw: &str) -> String {
+        raw.bytes()
+            .filter(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            .take(8)
+            .map(|b| b as char)
+            .collect()
+    }
+
+    pub(super) fn sanitize_json_ident(raw: &str) -> String {
+        raw.bytes()
+            .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+            .map(|b| b as char)
+            .collect()
+    }
+
+    pub(super) fn append_event_to(
+        log_path: &Path,
+        hook: &str,
+        event: &str,
+        decision: &str,
+        reason: &str,
+        session_id: &str,
+    ) {
+        if let Some(dir) = log_path.parent() {
+            if !dir.as_os_str().is_empty() && fs::create_dir_all(dir).is_err() {
+                return;
+            }
+        }
+        let Some(ts) = utc_iso_now() else {
+            return;
+        };
+        let h = sanitize_json_ident(hook);
+        let e = sanitize_json_ident(event);
+        let d = sanitize_json_ident(decision);
+        let r = sanitize_reason(reason);
+        let s = sanitize_session(session_id);
+        let line = format!(
+            "{{\"ts\":\"{ts}\",\"hook\":\"{h}\",\"event\":\"{e}\",\"decision\":\"{d}\",\"reason\":\"{r}\",\"session\":\"{s}\"}}\n"
+        );
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    pub(super) fn hook_log_event(
+        hook: &str,
+        event: &str,
+        decision: &str,
+        reason: &str,
+        session_id: &str,
+    ) {
+        append_event_to(&log_file_path(), hook, event, decision, reason, session_id);
+    }
+}
+
+#[derive(Deserialize)]
+struct SessionInput {
+    #[serde(default)]
+    session_id: Option<Value>,
+}
+
+fn extract_session_id(stdin_path: &Path) -> String {
+    let Ok(bytes) = fs::read(stdin_path) else {
+        return String::new();
+    };
+    serde_json::from_slice::<SessionInput>(&bytes)
+        .ok()
+        .and_then(|v| v.session_id)
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
 #[derive(Deserialize)]
 struct Manifest {
     #[serde(default)]
@@ -5321,27 +5452,50 @@ fn parse_child_stdout(e: &Entry, name: String, out_path: &Path) -> Option<Outcom
 }
 
 fn run_children(hooks: &Path, tmp: &Path, stdin_path: &Path, picked: &[Entry]) -> Vec<Option<Outcome>> {
-    run_children_with(
+    run_children_with_log(
         hooks,
         tmp,
         stdin_path,
         picked,
         REAP_GRACE,
         |_i, task| std::thread::Builder::new().spawn(task),
+        hook_log::hook_log_event,
     )
 }
 
+#[cfg(test)]
 fn run_children_with<S>(
     hooks: &Path,
     tmp: &Path,
     stdin_path: &Path,
     picked: &[Entry],
     reap_grace: Duration,
-    mut spawn_thread: S,
+    spawn_thread: S,
 ) -> Vec<Option<Outcome>>
 where
     S: FnMut(usize, Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
 {
+    run_children_with_log(hooks, tmp, stdin_path, picked, reap_grace, spawn_thread, |_, _, _, _, _| {})
+}
+
+fn run_children_with_log<S, L>(
+    hooks: &Path,
+    tmp: &Path,
+    stdin_path: &Path,
+    picked: &[Entry],
+    reap_grace: Duration,
+    mut spawn_thread: S,
+    mut log_event: L,
+) -> Vec<Option<Outcome>>
+where
+    S: FnMut(usize, Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+    L: FnMut(&str, &str, &str, &str, &str),
+{
+    let mut cached_session: Option<String> = None;
+    let mut log_abnormal = |name: &str, decision: &str, reason: &str| {
+        let sid = cached_session.get_or_insert_with(|| extract_session_id(stdin_path));
+        log_event(name, "PreToolUse", decision, reason, sid);
+    };
     // 親環境で SIGCHLD が SIG_IGN 等だとゾンビ保持が無効化されるため、子起動前に SIG_DFL へ戻す
     reset_sigchld_to_default();
     let (tx, rx) = mpsc::channel();
@@ -5404,8 +5558,10 @@ where
         let mut out = Vec::new();
         for (j, e) in picked.iter().enumerate().take(err_idx) {
             if unspawned[j] {
+                let name = e.command.trim_end_matches(".sh").to_string();
+                log_abnormal(&name, "deny", "spawn_failed");
                 out.push(Some(Outcome {
-                    name: e.command.trim_end_matches(".sh").to_string(),
+                    name,
                     decision: Some("deny".into()),
                     reason: format!("bash-gates: {} を起動できない。ファイルの有無と実行権を確認すること", hooks.join(&e.command).display()),
                     ctx: None,
@@ -5414,8 +5570,10 @@ where
             }
         }
         let e = &picked[err_idx];
+        let err_name = e.command.trim_end_matches(".sh").to_string();
+        log_abnormal(&err_name, "deny", "monitor_spawn_failed");
         out.push(Some(Outcome {
-            name: e.command.trim_end_matches(".sh").to_string(),
+            name: err_name,
             decision: Some("deny".into()),
             reason: format!(
                 "bash-gates: {} の監視スレッドを起動できない: {err_msg}",
@@ -5473,6 +5631,7 @@ where
             let name = e.command.trim_end_matches(".sh").to_string();
             // 起動すらできないのは親の故障なので fail_mode によらず deny
             if unspawned[i] {
+                log_abnormal(&name, "deny", "spawn_failed");
                 return Some(Outcome {
                     reason: format!(
                         "bash-gates: {} を起動できない。ファイルの有無と実行権を確認すること",
@@ -5494,8 +5653,18 @@ where
                 }),
                 ChildStatus::Exited(0) => parse_child_stdout(e, name, &tmp.join(format!("{i}.out"))),
                 ChildStatus::Exited(code) => fail_outcome(e, name, format!("終了コード {code}")),
-                ChildStatus::TimedOut => fail_outcome(e, name, format!("timeout ({}秒)", e.timeout)),
-                ChildStatus::Signaled(sig) => fail_outcome(e, name, format!("signal {sig} で終了")),
+                ChildStatus::TimedOut => {
+                    let outcome = fail_outcome(e, name.clone(), format!("timeout ({}秒)", e.timeout));
+                    let decision = if outcome.is_some() { "deny" } else { "allow" };
+                    log_abnormal(&name, decision, &format!("timeout:{}s", e.timeout));
+                    outcome
+                }
+                ChildStatus::Signaled(sig) => {
+                    let outcome = fail_outcome(e, name.clone(), format!("signal {sig} で終了"));
+                    let decision = if outcome.is_some() { "deny" } else { "allow" };
+                    log_abnormal(&name, decision, &format!("signal:{sig}"));
+                    outcome
+                }
                 ChildStatus::WaitFailed | ChildStatus::Pending => {
                     fail_outcome(e, name, "終了コードを取得できない".into())
                 }
@@ -7920,13 +8089,86 @@ mod tests {
                 fail_mode_reason: Some("テスト用".into()),
             },
         ];
-        let out = run_children(Path::new("/nonexistent"), Path::new("/nonexistent"), Path::new("/nonexistent"), &entries);
+        let mut logged: Vec<(String, String, String, String, String)> = Vec::new();
+        let out = run_children_with_log(
+            Path::new("/nonexistent"),
+            Path::new("/nonexistent"),
+            Path::new("/nonexistent"),
+            &entries,
+            REAP_GRACE,
+            |_i, task| std::thread::Builder::new().spawn(task),
+            |h, ev, d, r, sid| logged.push((h.into(), ev.into(), d.into(), r.into(), sid.into())),
+        );
         assert_eq!(out.len(), 2);
         let close = out[0].as_ref().expect("fail_close should deny on checked_add overflow");
         assert_eq!(close.decision.as_deref(), Some("deny"));
         assert!(close.reason.contains("over_close"));
         assert!(close.reason.contains("timeout"));
         assert!(out[1].is_none(), "fail_open should allow on checked_add overflow");
+        assert_eq!(logged.len(), 2, "checked_add overflow も timeout として 1 行ずつ記録すべき");
+        assert_eq!(logged[0].0, "over_close");
+        assert_eq!(logged[0].1, "PreToolUse");
+        assert_eq!(logged[0].2, "deny");
+        assert!(logged[0].3.starts_with("timeout:"));
+        assert_eq!(logged[1].0, "over_open");
+        assert_eq!(logged[1].1, "PreToolUse");
+        assert_eq!(logged[1].2, "allow");
+        assert!(logged[1].3.starts_with("timeout:"));
+    }
+
+    #[test]
+    fn hook_log_matches_dispatcher_schema_and_ignores_write_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "bash-gates-hooklog-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let log_path = dir.join("nested/hook-events.jsonl");
+
+        // 親ディレクトリが無くても自動作成して 1 行書く
+        hook_log::append_event_to(
+            &log_path,
+            "sample-gate",
+            "PreToolUse",
+            "deny",
+            "timeout:90s\"bad\\line\n",
+            "abcdef1234567890",
+        );
+        let content = fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let v: Value = serde_json::from_str(lines[0]).expect("valid JSON line");
+        assert_eq!(v["hook"], "sample-gate");
+        assert_eq!(v["event"], "PreToolUse");
+        assert_eq!(v["decision"], "deny");
+        assert_eq!(v["reason"], "timeout:90sbadline");
+        assert_eq!(v["session"], "abcdef12");
+        let ts = v["ts"].as_str().unwrap();
+        assert_eq!(ts.len(), 20);
+        assert!(ts.ends_with('Z'));
+        // hook-log.sh の awk -F'"' 固定位置互換 (ts=$4, hook=$8, event=$12, decision=$16)
+        let parts: Vec<&str> = lines[0].split('"').collect();
+        assert!(parts.len() >= 17);
+        assert_eq!(parts[3], ts);
+        assert_eq!(parts[7], "sample-gate");
+        assert_eq!(parts[11], "PreToolUse");
+        assert_eq!(parts[15], "deny");
+
+        // 書き込み不能 (ディレクトリ自体を指定) でも panic せず戻る
+        hook_log::append_event_to(&dir, "sample-gate", "PreToolUse", "deny", "spawn_failed", "");
+        let _ = fs::remove_dir_all(&dir);
+
+        // utc_ymdhms 既知エポック確認
+        assert_eq!(hook_log::utc_ymdhms(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(hook_log::utc_ymdhms(1_766_653_787), (2025, 12, 25, 9, 9, 47));
+
+        // reason は 120 文字に切り詰め
+        let long_reason = "a".repeat(200);
+        assert_eq!(hook_log::sanitize_reason(&long_reason).len(), 120);
     }
 
     #[test]
