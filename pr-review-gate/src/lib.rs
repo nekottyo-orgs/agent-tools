@@ -1457,6 +1457,7 @@ fn pr_number_from_edit(cmd: &str) -> Option<String> {
 }
 
 /// `gh pr edit` の対象の番号と、URL で指したときの repo (HOST/OWNER/REPO)。gh は URL の repo を `-R` より優先する。
+/// port や変数を含む URL は、`--repo` に渡しても引けず確認なしで通るので、読めないものとして扱う。
 fn edit_target(cmd: &str) -> Option<(String, Option<String>)> {
     let tokens = bash_post::tokenize(cmd);
     let pr_pos = tokens.iter().position(|t| t == "pr")?;
@@ -1503,8 +1504,10 @@ fn edit_target(cmd: &str) -> Option<(String, Option<String>)> {
         if !tok.is_empty() && tok.chars().all(|c| c.is_ascii_digit()) {
             return Some((tok.to_string(), None));
         }
-        if let Some(caps) =
-            static_regex(r"^https?://([^/]+/[^/]+/[^/]+)/pull/([0-9]+)([/?#]|$)").captures(tok)
+        if let Some(caps) = static_regex(
+            r"^https?://([A-Za-z0-9.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([0-9]+)([/?#]|$)",
+        )
+        .captures(tok)
         {
             return Some((caps[2].to_string(), Some(caps[1].to_string())));
         }
@@ -2083,6 +2086,9 @@ mod tests {
             "gh pr edit --add-reviewer alice",
             "gh pr edit -R o/r --add-reviewer alice",
             "gh pr edit -R o/r --add-reviewer alice --body 'ref https://github.com/o/r/pull/5'",
+            "gh pr edit https://github.com:443/o/r/pull/5 --add-reviewer alice",
+            "gh pr edit https://x@github.com/o/r/pull/5 --add-reviewer alice",
+            "gh pr edit \"https://github.com/$OWNER/$NAME/pull/5\" --add-reviewer alice",
         ] {
             assert_eq!(
                 run_logged(&t.env, &gh, &input("Bash", json!({"command": command}))),
@@ -2168,6 +2174,7 @@ mod tests {
             ("P=repos/o/r/pulls/1/requested_reviewers; gh api \"$P\" -f 'reviewers[]=alice'".to_string(), true),
             ("P=repos/o/r/pulls/1/requested_reviewers; gh api \"/$P\" -f 'reviewers[]=alice'".to_string(), true),
             ("P=repos/o/r/pulls/1/requested_reviewers; gh api \"https://api.github.com/$P\" -f 'reviewers[]=alice'".to_string(), true),
+            ("echo requested_reviewers; gh api `cat p` -f 'reviewers[]=alice'".to_string(), true),
             ("E=requested_reviewers; gh api \"repos/o/r/pulls/1/$E\" -f 'reviewers[]=alice'".to_string(), true),
             ("Q='mutation{requestReviews(input:{})}'; gh api graphql -f query=\"$Q\"".to_string(), true),
             (format!("for n in 1 2; do {path}; done"), false),
