@@ -236,11 +236,7 @@ impl<'a> Gate<'a> {
             if merge_path.is_match(&cmd) && method_put.is_match(&cmd) {
                 return self.deny(session, API_MERGE.to_string(), "api_merge");
             }
-            // 1 行に複数の gh api があるので、method と宛先はコマンドごとに読む
-            if extract_exec_segments(&cmd, &api)
-                .iter()
-                .any(|seg| requests_human_reviewer_via_api(seg))
-            {
+            if requests_human_reviewer_via_api(&cmd, &extract_exec_segments(&cmd, &api)) {
                 if cmd.contains("REVIEW_REQUEST_OK=1") {
                     self.log.log("bypass", "skip_sentinel", session);
                     return None;
@@ -1109,16 +1105,38 @@ fn static_regex_ci(pattern: &str) -> Regex {
         .expect("static regex")
 }
 
-/// 1 つの `gh api` が人間の reviewer を足すか。読み取り (GET) と取り消し (DELETE)、copilot だけの依頼は対象外。
-/// method を省いても、field か --input があれば gh は POST を送る。
-/// 宛先を文字列から読めない形 (--input や変数、node id で指す graphql) は、人間宛てとして扱う。
-fn requests_human_reviewer_via_api(cmd: &str) -> bool {
+/// `gh api` で人間の reviewer を足すコマンドか。`segments` は実行位置から切り出した `gh api`。
+/// 1 行に複数の `gh api` があるので、method と宛先はコマンドごとに読む。
+/// 切り出せない `gh api` (sudo や for の中など) があれば、行全体を見て読み取りと言える場合だけ通す。
+fn requests_human_reviewer_via_api(cmd: &str, segments: &[String]) -> bool {
+    // graphql は宛先が node id で、人間かどうかを読めない
     if static_regex(r"\brequestReviews(ByLogin)?\b").is_match(cmd) {
         return true;
     }
     if !cmd.contains("requested_reviewers") {
         return false;
     }
+    let calls = static_regex(r"[[:space:]]api([[:space:]]|$)")
+        .find_iter(cmd)
+        .count();
+    if calls != segments.len() {
+        return adds_human_reviewer(cmd, false);
+    }
+    segments
+        .iter()
+        // path が変数なら、行のどこかにある requested_reviewers を指すとみなす
+        .filter(|seg| {
+            seg.contains("requested_reviewers")
+                || static_regex(r#"[[:space:]]["']?\$"#).is_match(seg)
+        })
+        .any(|seg| adds_human_reviewer(seg, true))
+}
+
+/// 読み取り (GET) と取り消し (DELETE)、copilot だけの依頼は対象外。
+/// method を省いても、field か --input があれば gh は POST を送る。
+/// 宛先を文字列から読めない形 (--input や変数) は、人間宛てとして扱う。
+/// `single` でなければ、GET や DELETE がどのコマンドの物か分からないので、method では外さない。
+fn adds_human_reviewer(cmd: &str, single: bool) -> bool {
     let method = static_regex_ci(r#"[[:space:]](-X|--method)([[:space:]]+|=)?["']?([A-Z]+)"#)
         .captures_iter(cmd)
         .last()
@@ -1128,7 +1146,8 @@ fn requests_human_reviewer_via_api(cmd: &str) -> bool {
         static_regex(r"(^|[[:space:]])(-f|-F|--field|--raw-field|--input)").is_match(cmd);
     match method.as_deref() {
         Some("POST") => {}
-        Some(_) => return false,
+        Some(_) if single || !has_payload => return false,
+        Some(_) => {}
         None if has_payload => {}
         None => return false,
     }
@@ -2112,7 +2131,7 @@ mod tests {
         ] {
             let command = format!("{path} {args}");
             assert_eq!(
-                requests_human_reviewer_via_api(&command),
+                requests_human_reviewer_via_api(&command, std::slice::from_ref(&command)),
                 denied,
                 "{command}"
             );
@@ -2123,7 +2142,22 @@ mod tests {
             // reviewer の差し替え。先頭の DELETE だけを見ると通ってしまう
             (format!("{path} -X DELETE -f 'reviewers[]=bob' && {path} -X POST -f 'reviewers[]=alice'"), true),
             (format!("curl -X GET https://example.com; {path} -f 'reviewers[]=alice'"), true),
+            // 実行位置から切り出せない形
+            (format!("sudo {path} -f 'reviewers[]=alice'"), true),
+            (format!("sudo {path} -X GET && {path} -X POST -f 'reviewers[]=alice'"), true),
+            (format!("timeout 10 {path} -f 'reviewers[]=alice'"), true),
+            (format!("! {path} -f 'reviewers[]=alice'"), true),
+            (format!("if true; then {path} -f 'reviewers[]=alice'; fi"), true),
+            ("/usr/bin/gh api repos/o/r/pulls/1/requested_reviewers -f 'reviewers[]=alice'".to_string(), true),
+            ("for n in 1 2; do gh api repos/o/r/pulls/$n/requested_reviewers -f 'reviewers[]=alice'; done".to_string(), true),
+            ("P=repos/o/r/pulls/1/requested_reviewers; gh api \"$P\" -f 'reviewers[]=alice'".to_string(), true),
+            ("Q='mutation{requestReviews(input:{})}'; gh api graphql -f query=\"$Q\"".to_string(), true),
+            (format!("for n in 1 2; do {path}; done"), false),
+            (format!("sudo {path} --jq ."), false),
             (format!("{path} --jq . && rm -f /tmp/x"), false),
+            (format!("{path} --jq '.users[].login' | cut -d: -f1"), false),
+            (format!("{path} -f 'reviewers[]=copilot-pull-request-reviewer[bot]' -f 'team_reviewers[]=dev'"), true),
+            (format!("{path} -f 'reviewers[]=copilot-pull-request-reviewer[bot]' --input body.json"), true),
             ("gh api repos/o/r/pulls/$(gh pr view --json number --jq .number)/requested_reviewers -f 'reviewers[]=alice'".to_string(), true),
             ("gh api graphql -f query='mutation{requestReviews(input:{pullRequestId:\"x\",userIds:[\"y\"]}){clientMutationId}}'".to_string(), true),
             ("gh api graphql -f query='{repository(owner:\"o\",name:\"r\"){pullRequest(number:1){reviewRequests(first:9){totalCount}}}}'".to_string(), false),

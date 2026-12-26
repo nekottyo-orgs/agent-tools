@@ -1,4 +1,7 @@
--- GitHub の応答を分類した後の判定。照合後のラベル変更は対象外。
+-- GitHub の応答とコマンドを分類した後の判定。分類そのものと、照合後の変更は対象外で、src/lib.rs のテストで確かめる。
+-- 対応するコード: mayFinish は gate_self_review、mayMerge は handle_bash の merge の分岐と handle_merge_mcp、
+-- mayRequest は requests_human_reviewer_via_api、adds_human_reviewer とその呼び出し元。
+-- 検証: lean pr-review-gate/MergeLabels.lean
 def mayProceed (enabled complete blocked : Bool) : Bool :=
   !enabled || (complete && !blocked)
 
@@ -31,3 +34,22 @@ def mayMerge (pinned : Bool) (author : Author) (recorded : Bool) : Bool :=
 
 theorem merge_requires_pin (author : Author) (recorded : Bool) :
     mayMerge false author recorded = false := rfl
+
+-- gh api での reviewer の依頼。宛先を読めない依頼は、人間宛てと同じに扱う。
+inductive Request where
+  | none
+  | copilotOnly
+  | human
+  | unreadable
+
+def mayRequest (request : Request) (approved : Bool) : Bool :=
+  match request with
+  | .none | .copilotOnly => true
+  | .human | .unreadable => approved
+
+theorem human_request_requires_approval (approved : Bool) :
+    mayRequest .human approved = true ↔ approved = true := by
+  cases approved <;> decide
+
+theorem unreadable_is_treated_as_human (approved : Bool) :
+    mayRequest .unreadable approved = mayRequest .human approved := rfl
