@@ -1135,3 +1135,50 @@ fn missing_watch_does_not_select_first_run() {
         "{text}"
     );
 }
+
+#[test]
+fn kanban_stop_gate_counts_one_file_edited_via_old_and_new_paths_once() {
+    use std::process::{Command, Stdio};
+    let dir = std::env::temp_dir().join(format!("kanban-state-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state = dir.join(".agents/state/kanban");
+    std::fs::create_dir_all(&state).unwrap();
+    std::os::unix::fs::symlink(&state, dir.join(".agents/kanban")).unwrap();
+    std::fs::write(state.join("t.md"), "## Todo\n- [ ] a\n").unwrap();
+    let transcript = dir.join("t.jsonl");
+    let input = dir.join("input");
+    std::fs::write(
+        &input,
+        format!(r#"{{"session_id":"s","transcript_path":{transcript:?}}}"#),
+    )
+    .unwrap();
+    let run = |paths: &[&str]| {
+        let lines: String = paths
+            .iter()
+            .map(|p| {
+                let file = dir.join(p);
+                format!(r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"Edit","input":{{"file_path":{file:?}}}}}]}}}}"#) + "\n"
+            })
+            .collect();
+        std::fs::write(&transcript, lines).unwrap();
+        // 差し戻しの記録が前の回から残ると同じ内容は黙るので、回ごとに repo root を分ける
+        let root = dir.join(format!("repo{}-{}", paths.len(), paths[0].len()));
+        let out = Command::new(env!("CARGO_BIN_EXE_hook-dispatcher"))
+            .args(["--event", "Stop", "--module", "kanban-stop-gate"])
+            .env("HOME", &dir)
+            .env("HOOK_DISPATCHER_REPO_ROOT", root)
+            .env_remove("KANBAN_GATE_KANBAN_DIR")
+            .env_remove("KANBAN_GATE_KANBAN_STATE_DIR")
+            .stdin(Stdio::from(std::fs::File::open(&input).unwrap()))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let (old, new) = (".agents/kanban/t.md", ".agents/state/kanban/t.md");
+    let outs = [run(&[old]), run(&[new]), run(&[old, new])];
+    std::fs::remove_dir_all(&dir).unwrap();
+    for out in outs {
+        assert_eq!(out.matches("t.md").count(), 1, "{out}");
+    }
+}
