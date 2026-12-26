@@ -236,7 +236,7 @@ impl<'a> Gate<'a> {
             if merge_path.is_match(&cmd) && method_put.is_match(&cmd) {
                 return self.deny(session, API_MERGE.to_string(), "api_merge");
             }
-            if requests_human_reviewer_via_api(&cmd) {
+            if requests_human_reviewer_via_api(&cmd, &extract_exec_segments(&cmd, &api)) {
                 if cmd.contains("REVIEW_REQUEST_OK=1") {
                     self.log.log("bypass", "skip_sentinel", session);
                     return None;
@@ -308,22 +308,36 @@ impl<'a> Gate<'a> {
             if !has_human_reviewer(&reviewers) {
                 continue;
             }
-            let Some(pr) = pr_number_from_url(seg).or_else(|| pr_number_from_edit(seg)) else {
+            let Some((pr, url_repo)) = edit_target(seg) else {
                 return self.deny(
                     session,
                     REVIEWER_WITHOUT_NUMBER.to_string(),
                     "reviewer_without_number",
                 );
             };
-            let repo_opt = bash_post::extract_flag_values_tokenized(
+            let repo_flag = bash_post::extract_flag_values_tokenized(
                 seg,
                 "--repo",
                 Some("-R"),
                 bash_post::EDIT_VALUE_FLAGS,
             )
             .into_iter()
-            .last()
-            .unwrap_or_default();
+            .last();
+            // hook の環境には無い指定なので、確かめる PR と依頼先の PR が別になる
+            let repo_from_env = url_repo.is_none()
+                && (cmd.contains("GH_HOST=") || (repo_flag.is_none() && cmd.contains("GH_REPO=")));
+            let repo_opt = url_repo.or(repo_flag).unwrap_or_default();
+            // 変数のままの repo は引けず、確認なしで通る
+            let unreadable = !repo_opt.is_empty()
+                && !static_regex(r"^([A-Za-z0-9.-]+/)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+                    .is_match(&repo_opt);
+            if repo_from_env || unreadable {
+                return self.deny(
+                    session,
+                    REVIEWER_WITHOUT_NUMBER.to_string(),
+                    "reviewer_without_number",
+                );
+            }
             let missing = self.evaluate_conditions(&pr, &repo_opt, session);
             if !missing.is_empty() {
                 return self.deny_with_conditions(session, &pr, &missing);
@@ -478,15 +492,8 @@ impl<'a> Gate<'a> {
     fn handle_merge_mcp(&self, ti: &Value, session: &str) -> Option<String> {
         let pr = jq_empty(ti.get("pullNumber"));
         let repo = format!("{}/{}", jq_empty(ti.get("owner")), jq_empty(ti.get("repo")));
-        self.gate_self_review(
-            &pr,
-            &repo,
-            None,
-            Action::Merge,
-            Method::Default,
-            None,
-            session,
-        )
+        // この tool には head を固定する引数が無い
+        self.deny(session, merge_unpinned(&repo, &pr), "merge_unpinned")
     }
 
     fn handle_update_mcp(&self, ti: &Value, session: &str) -> Option<String> {
@@ -1112,22 +1119,46 @@ fn static_regex_ci(pattern: &str) -> Regex {
         .expect("static regex")
 }
 
-/// `gh api` で人間の reviewer を足す呼び出しか。読み取り (GET) と取り消し (DELETE)、copilot だけの依頼は対象外。
-/// method を省いても、field か --input があれば gh は POST を送る。
-/// 宛先を文字列から読めない形 (--input や変数) は、人間宛てとして扱う。
-fn requests_human_reviewer_via_api(cmd: &str) -> bool {
-    if !static_regex(r"pulls/[^/[:space:]]+/requested_reviewers").is_match(cmd) {
+/// `gh api` で人間の reviewer を足すコマンドか。`segments` は実行位置から切り出した `gh api`。
+/// 1 行に複数の `gh api` があるので、method と宛先はコマンドごとに読む。
+/// 切り出せない `gh api` (sudo や for の中など) があれば、行全体を見て読み取りと言える場合だけ通す。
+fn requests_human_reviewer_via_api(cmd: &str, segments: &[String]) -> bool {
+    // graphql は宛先が node id で、人間かどうかを読めない
+    if static_regex(r"\brequestReviews(ByLogin)?\b").is_match(cmd) {
+        return true;
+    }
+    if !cmd.contains("requested_reviewers") {
         return false;
     }
+    let calls = static_regex(r"[[:space:]]api([[:space:]]|$)")
+        .find_iter(cmd)
+        .count();
+    if calls != segments.len() {
+        return adds_human_reviewer(cmd, false);
+    }
+    segments
+        .iter()
+        // 変数やコマンド置換があれば、行のどこかにある requested_reviewers を指すとみなす
+        .filter(|seg| seg.contains("requested_reviewers") || seg.contains(['$', '`']))
+        .any(|seg| adds_human_reviewer(seg, true))
+}
+
+/// 読み取り (GET) と取り消し (DELETE)、copilot だけの依頼は対象外。
+/// method を省いても、field か --input があれば gh は POST を送る。
+/// 宛先を文字列から読めない形 (--input や変数) は、人間宛てとして扱う。
+/// `single` でなければ、GET や DELETE がどのコマンドの物か分からないので、method では外さない。
+fn adds_human_reviewer(cmd: &str, single: bool) -> bool {
     let method = static_regex_ci(r#"[[:space:]](-X|--method)([[:space:]]+|=)?["']?([A-Z]+)"#)
-        .captures(cmd)
+        .captures_iter(cmd)
+        .last()
         .and_then(|c| c.get(3))
         .map(|m| m.as_str().to_ascii_uppercase());
     let has_payload =
         static_regex(r"(^|[[:space:]])(-f|-F|--field|--raw-field|--input)").is_match(cmd);
     match method.as_deref() {
         Some("POST") => {}
-        Some(_) => return false,
+        Some(_) if single || !has_payload => return false,
+        Some(_) => {}
         None if has_payload => {}
         None => return false,
     }
@@ -1414,18 +1445,6 @@ fn trim_outer_whitespace(cmd: &str) -> String {
     lines.join("\n").trim_end_matches('\n').to_string()
 }
 
-fn pr_number_from_url(cmd: &str) -> Option<String> {
-    let re = static_regex(r".*/pull/([0-9]+).*");
-    for line in cmd.split('\n') {
-        if let Some(caps) = re.captures(line) {
-            if let Some(m) = caps.get(1) {
-                return Some(m.as_str().to_string());
-            }
-        }
-    }
-    None
-}
-
 /// Shell redirection token: 0 = not a redirection, 1 = attached target in the
 /// same token (`>out`, `2>&1`), 2 = bare operator whose target is next (`>`).
 fn redirect_token_skip(tok: &str) -> usize {
@@ -1446,7 +1465,14 @@ fn redirect_token_skip(tok: &str) -> usize {
     0
 }
 
+#[cfg(test)]
 fn pr_number_from_edit(cmd: &str) -> Option<String> {
+    edit_target(cmd).map(|(number, _)| number)
+}
+
+/// `gh pr edit` の対象の番号と、URL で指したときの repo (HOST/OWNER/REPO)。gh は URL の repo を `-R` より優先する。
+/// port や変数を含む URL は、`--repo` に渡しても引けず確認なしで通るので、読めないものとして扱う。
+fn edit_target(cmd: &str) -> Option<(String, Option<String>)> {
     let tokens = bash_post::tokenize(cmd);
     let pr_pos = tokens.iter().position(|t| t == "pr")?;
     let mut i = pr_pos + 1;
@@ -1490,7 +1516,14 @@ fn pr_number_from_edit(cmd: &str) -> Option<String> {
             continue;
         }
         if !tok.is_empty() && tok.chars().all(|c| c.is_ascii_digit()) {
-            return Some(tok.to_string());
+            return Some((tok.to_string(), None));
+        }
+        if let Some(caps) = static_regex(
+            r"^https?://([A-Za-z0-9.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([0-9]+)([/?#]|$)",
+        )
+        .captures(tok)
+        {
+            return Some((caps[2].to_string(), Some(caps[1].to_string())));
         }
         i += 1;
     }
@@ -1902,18 +1935,11 @@ mod tests {
                     Some("me".into())
                 }
             });
-            for request in [
-                input(
-                    "Bash",
-                    json!({"command":"gh pr merge 1 -R o/r --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"}),
-                ),
-                input(
-                    "mcp__plugin_github_github__merge_pull_request",
-                    json!({"owner":"o","repo":"r","pullNumber":1}),
-                ),
-            ] {
-                assert_eq!(run(&t.env, &gh, &request).is_some(), denied);
-            }
+            let request = input(
+                "Bash",
+                json!({"command":"gh pr merge 1 -R o/r --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"}),
+            );
+            assert_eq!(run(&t.env, &gh, &request).is_some(), denied);
         }
     }
 
@@ -2004,7 +2030,7 @@ mod tests {
                     "mcp__plugin_github_github__merge_pull_request",
                     json!({"owner": "o", "repo": "r", "pullNumber": 1}),
                 ),
-                "self_review_unavailable",
+                "merge_unpinned",
             ),
         ] {
             assert_eq!(run_logged(&t.env, &gh, &request), events("deny", token));
@@ -2073,6 +2099,19 @@ mod tests {
         for command in [
             "gh pr edit --add-reviewer alice",
             "gh pr edit -R o/r --add-reviewer alice",
+            "gh pr edit -R o/r --add-reviewer alice --body 'ref https://github.com/o/r/pull/5'",
+            "gh pr edit https://github.com:443/o/r/pull/5 --add-reviewer alice",
+            "gh pr edit 5 -R \"$OWNER/$NAME\" --add-reviewer alice",
+            "gh pr edit 5 --repo $REPO --add-reviewer alice",
+            "GH_REPO=other/repo gh pr edit 5 --add-reviewer alice",
+            "export GH_REPO=$REPO; gh pr edit 5 --add-reviewer alice",
+            "GH_HOST=ghe.example.com gh pr edit 5 -R o/r --add-reviewer alice",
+            // diff-scan が mail address とみなすので、分けて書く
+            concat!(
+                "gh pr edit https://x",
+                "@github.com/o/r/pull/5 --add-reviewer alice"
+            ),
+            "gh pr edit \"https://github.com/$OWNER/$NAME/pull/5\" --add-reviewer alice",
         ] {
             assert_eq!(
                 run_logged(&t.env, &gh, &input("Bash", json!({"command": command}))),
@@ -2091,6 +2130,28 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn edit_by_url_checks_the_pr_of_the_url() {
+        let t = test_env();
+        for command in [
+            "gh pr edit https://github.com/other/repo/pull/5 --add-reviewer alice",
+            "gh pr edit https://github.com/other/repo/pull/5 -R o/r --add-reviewer alice",
+        ] {
+            let gh = FnGh(|args: &[String]| {
+                assert_eq!(
+                    args[..5],
+                    ["pr", "view", "5", "--repo", "github.com/other/repo"]
+                );
+                None
+            });
+            assert_eq!(
+                run_logged(&t.env, &gh, &input("Bash", json!({"command": command})))[0],
+                events("allow", "conditions_unavailable")[0],
+                "{command}"
+            );
+        }
     }
 
     #[test]
@@ -2114,13 +2175,43 @@ mod tests {
         ] {
             let command = format!("{path} {args}");
             assert_eq!(
-                requests_human_reviewer_via_api(&command),
+                requests_human_reviewer_via_api(&command, std::slice::from_ref(&command)),
                 denied,
                 "{command}"
             );
         }
         let t = test_env();
         let gh = FnGh(|_: &[String]| None);
+        for (command, denied) in [
+            // reviewer の差し替え。先頭の DELETE だけを見ると通ってしまう
+            (format!("{path} -X DELETE -f 'reviewers[]=bob' && {path} -X POST -f 'reviewers[]=alice'"), true),
+            (format!("curl -X GET https://example.com; {path} -f 'reviewers[]=alice'"), true),
+            // 実行位置から切り出せない形
+            (format!("sudo {path} -f 'reviewers[]=alice'"), true),
+            (format!("sudo {path} -X GET && {path} -X POST -f 'reviewers[]=alice'"), true),
+            (format!("timeout 10 {path} -f 'reviewers[]=alice'"), true),
+            (format!("! {path} -f 'reviewers[]=alice'"), true),
+            (format!("if true; then {path} -f 'reviewers[]=alice'; fi"), true),
+            ("/usr/bin/gh api repos/o/r/pulls/1/requested_reviewers -f 'reviewers[]=alice'".to_string(), true),
+            ("for n in 1 2; do gh api repos/o/r/pulls/$n/requested_reviewers -f 'reviewers[]=alice'; done".to_string(), true),
+            ("P=repos/o/r/pulls/1/requested_reviewers; gh api \"$P\" -f 'reviewers[]=alice'".to_string(), true),
+            ("P=repos/o/r/pulls/1/requested_reviewers; gh api \"/$P\" -f 'reviewers[]=alice'".to_string(), true),
+            ("P=repos/o/r/pulls/1/requested_reviewers; gh api \"https://api.github.com/$P\" -f 'reviewers[]=alice'".to_string(), true),
+            ("echo requested_reviewers; gh api `cat p` -f 'reviewers[]=alice'".to_string(), true),
+            ("E=requested_reviewers; gh api \"repos/o/r/pulls/1/$E\" -f 'reviewers[]=alice'".to_string(), true),
+            ("Q='mutation{requestReviews(input:{})}'; gh api graphql -f query=\"$Q\"".to_string(), true),
+            (format!("for n in 1 2; do {path}; done"), false),
+            (format!("sudo {path} --jq ."), false),
+            (format!("{path} --jq . && rm -f /tmp/x"), false),
+            (format!("{path} --jq '.users[].login' | cut -d: -f1"), false),
+            (format!("{path} -f 'reviewers[]=copilot-pull-request-reviewer[bot]' -f 'team_reviewers[]=dev'"), true),
+            (format!("{path} -f 'reviewers[]=copilot-pull-request-reviewer[bot]' --input body.json"), true),
+            ("gh api repos/o/r/pulls/$(gh pr view --json number --jq .number)/requested_reviewers -f 'reviewers[]=alice'".to_string(), true),
+            ("gh api graphql -f query='mutation{requestReviews(input:{pullRequestId:\"x\",userIds:[\"y\"]}){clientMutationId}}'".to_string(), true),
+            ("gh api graphql -f query='{repository(owner:\"o\",name:\"r\"){pullRequest(number:1){reviewRequests(first:9){totalCount}}}}'".to_string(), false),
+        ] {
+            assert_eq!(run(&t.env, &gh, &input("Bash", json!({"command": command}))).is_some(), denied, "{command}");
+        }
         let command = format!("{path} -f 'reviewers[]=alice'");
         assert_eq!(
             run_logged(&t.env, &gh, &input("Bash", json!({"command": command}))),
@@ -2671,7 +2762,7 @@ mod tests {
     #[test]
     fn pr_number_extraction() {
         assert_eq!(
-            pr_number_from_url("gh pr edit https://github.com/o/r/pull/42 --add-reviewer x"),
+            pr_number_from_edit("gh pr edit https://github.com/o/r/pull/42 --add-reviewer x"),
             Some("42".into())
         );
         assert_eq!(

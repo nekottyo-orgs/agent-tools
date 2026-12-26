@@ -48,7 +48,7 @@ pub const SELF_REVIEW_UNAVAILABLE: &str =
 
 pub fn merge_unpinned(repo: &str, number: &str) -> String {
     format!(
-        "gh pr merge には --match-head-commit が要る (確認した後に push された commit を取り込まないため)。
+        "merge には --match-head-commit での head の固定が要る (確認した後に push された commit を取り込まないため)。MCP の merge_pull_request は固定できないので使わない。
 
 対処:
   1. gh pr view {number} -R {repo} --json headRefOid --jq .headRefOid で現 head の SHA を引き、CI とレビューがその head のものか確かめる。
@@ -57,15 +57,15 @@ pub fn merge_unpinned(repo: &str, number: &str) -> String {
     )
 }
 
-pub const REVIEWER_WITHOUT_NUMBER: &str = "人間の reviewer を足す PR の番号を読めず、レビュー可能かを確かめられない。
+pub const REVIEWER_WITHOUT_NUMBER: &str = "人間の reviewer を足す PR の番号か repo を読めず (変数のまま、GH_REPO での指定など)、レビュー可能かを確かめられない。
 
 対処:
-  - gh pr edit <番号> -R <owner>/<repo> --add-reviewer <人> のように、番号と -R を明示して再実行する。
+  - gh pr edit <番号> -R <owner>/<repo> --add-reviewer <人> のように、番号と -R を文字で書いて再実行する。
   - Copilot にレビューを依頼するだけなら止まらない (--add-reviewer @copilot)。
   - ユーザーが明示的に許可した場合に限り、コマンド先頭に REVIEW_REQUEST_OK=1 を付けて再実行してよい。
 決定の経緯: adr/093-pr-review-request-gate.md";
 
-pub const API_REVIEWER: &str = "gh api の requested_reviewers で人間の reviewer を足さないこと (レビュー可能かを確かめられない)。
+pub const API_REVIEWER: &str = "gh api (requested_reviewers と graphql の requestReviews) で人間の reviewer を足さないこと (レビュー可能かを確かめられない)。
 
 対処:
   - gh pr edit <番号> -R <owner>/<repo> --add-reviewer <人> を使う (条件を満たしていれば通る)。
