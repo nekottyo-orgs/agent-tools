@@ -324,6 +324,17 @@ impl<'a> Gate<'a> {
             .into_iter()
             .last();
             let repo_opt = url_repo.or(repo_flag).unwrap_or_default();
+            // 変数のままの repo は引けず、確認なしで通る
+            if !repo_opt.is_empty()
+                && !static_regex(r"^([A-Za-z0-9.-]+/)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+                    .is_match(&repo_opt)
+            {
+                return self.deny(
+                    session,
+                    REVIEWER_WITHOUT_NUMBER.to_string(),
+                    "reviewer_without_number",
+                );
+            }
             let missing = self.evaluate_conditions(&pr, &repo_opt, session);
             if !missing.is_empty() {
                 return self.deny_with_conditions(session, &pr, &missing);
@@ -2087,6 +2098,8 @@ mod tests {
             "gh pr edit -R o/r --add-reviewer alice",
             "gh pr edit -R o/r --add-reviewer alice --body 'ref https://github.com/o/r/pull/5'",
             "gh pr edit https://github.com:443/o/r/pull/5 --add-reviewer alice",
+            "gh pr edit 5 -R \"$OWNER/$NAME\" --add-reviewer alice",
+            "gh pr edit 5 --repo $REPO --add-reviewer alice",
             "gh pr edit https://x@github.com/o/r/pull/5 --add-reviewer alice",
             "gh pr edit \"https://github.com/$OWNER/$NAME/pull/5\" --add-reviewer alice",
         ] {

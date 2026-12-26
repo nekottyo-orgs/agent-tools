@@ -57,10 +57,10 @@ pub fn merge_unpinned(repo: &str, number: &str) -> String {
     )
 }
 
-pub const REVIEWER_WITHOUT_NUMBER: &str = "人間の reviewer を足す PR の番号を読めず、レビュー可能かを確かめられない。
+pub const REVIEWER_WITHOUT_NUMBER: &str = "人間の reviewer を足す PR の番号か repo を読めず (変数のままなど)、レビュー可能かを確かめられない。
 
 対処:
-  - gh pr edit <番号> -R <owner>/<repo> --add-reviewer <人> のように、番号と -R を明示して再実行する。
+  - gh pr edit <番号> -R <owner>/<repo> --add-reviewer <人> のように、番号と -R を文字で書いて再実行する。
   - Copilot にレビューを依頼するだけなら止まらない (--add-reviewer @copilot)。
   - ユーザーが明示的に許可した場合に限り、コマンド先頭に REVIEW_REQUEST_OK=1 を付けて再実行してよい。
 決定の経緯: adr/093-pr-review-request-gate.md";
