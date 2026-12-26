@@ -1259,7 +1259,7 @@ fn differential_normal_canonical_and_safe_commands_are_allowed() {
         ),
         (
             "canonical merge with review note",
-            "gh pr merge 1 -R owner/repo --squash",
+            "gh pr merge 1 -R owner/repo --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567",
         ),
         (
             "canonical ready with review note",

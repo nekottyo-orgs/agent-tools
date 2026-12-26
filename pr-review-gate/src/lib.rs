@@ -35,9 +35,9 @@ use gh::{run_command_with_timeout, CommandGh, ExecResult, GhRunner};
 use hooklog::{EventLog, FileLog, LogConfig};
 use messages::{
     coderabbit_pending, conditions_unmet, deploy_body_create_deny, deploy_body_draft_context,
-    deploy_body_missing, merge_auto, self_review_missing, API_MERGE, CODERABBIT_READ_TIMEOUT,
-    CODERABBIT_STATE_OUTDATED, GRAPHQL_MERGE, NO_DRAFT, NO_DRAFT_MCP, REVIEWER_AT_CREATE,
-    SELF_REVIEW_NONCANONICAL,
+    deploy_body_missing, merge_auto, merge_unpinned, self_review_missing, API_MERGE, API_REVIEWER,
+    CODERABBIT_READ_TIMEOUT, CODERABBIT_STATE_OUTDATED, GRAPHQL_MERGE, NO_DRAFT, NO_DRAFT_MCP,
+    REVIEWER_AT_CREATE, REVIEWER_WITHOUT_NUMBER, SELF_REVIEW_NONCANONICAL, SELF_REVIEW_UNAVAILABLE,
 };
 
 const GH_PREFIX: &str = r"(^|[^[:alnum:]_.-])gh([[:space:]]+-[^[:space:]]+([[:space:]]+[^-][^[:space:]]*)?)*[[:space:]]+";
@@ -200,6 +200,13 @@ impl<'a> Gate<'a> {
                     "merge_auto",
                 );
             }
+            if canon.action == Action::Merge && !canon.undo && canon.pinned.is_none() {
+                return self.deny(
+                    session,
+                    merge_unpinned(&canon.repo, &canon.number),
+                    "merge_unpinned",
+                );
+            }
             if !canon.undo {
                 return self.gate_self_review(
                     &canon.number,
@@ -228,6 +235,13 @@ impl<'a> Gate<'a> {
             let method_put = static_regex_ci(r#"(-X|--method)([[:space:]]+|=)?["']?PUT"#);
             if merge_path.is_match(&cmd) && method_put.is_match(&cmd) {
                 return self.deny(session, API_MERGE.to_string(), "api_merge");
+            }
+            if requests_human_reviewer_via_api(&cmd, &extract_exec_segments(&cmd, &api)) {
+                if cmd.contains("REVIEW_REQUEST_OK=1") {
+                    self.log.log("bypass", "skip_sentinel", session);
+                    return None;
+                }
+                return self.deny(session, API_REVIEWER.to_string(), "api_reviewer");
             }
         }
 
@@ -294,19 +308,37 @@ impl<'a> Gate<'a> {
             if !has_human_reviewer(&reviewers) {
                 continue;
             }
-            let Some(pr) = pr_number_from_url(seg).or_else(|| pr_number_from_edit(seg)) else {
-                continue;
+            let Some((pr, url_repo)) = edit_target(seg) else {
+                return self.deny(
+                    session,
+                    REVIEWER_WITHOUT_NUMBER.to_string(),
+                    "reviewer_without_number",
+                );
             };
-            let repo_opt = bash_post::extract_flag_values_tokenized(
+            let repo_flag = bash_post::extract_flag_values_tokenized(
                 seg,
                 "--repo",
                 Some("-R"),
                 bash_post::EDIT_VALUE_FLAGS,
             )
             .into_iter()
-            .last()
-            .unwrap_or_default();
-            let missing = self.evaluate_conditions(&pr, &repo_opt);
+            .last();
+            // hook の環境には無い指定なので、確かめる PR と依頼先の PR が別になる
+            let repo_from_env = url_repo.is_none()
+                && (cmd.contains("GH_HOST=") || (repo_flag.is_none() && cmd.contains("GH_REPO=")));
+            let repo_opt = url_repo.or(repo_flag).unwrap_or_default();
+            // 変数のままの repo は引けず、確認なしで通る
+            let unreadable = !repo_opt.is_empty()
+                && !static_regex(r"^([A-Za-z0-9.-]+/)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+                    .is_match(&repo_opt);
+            if repo_from_env || unreadable {
+                return self.deny(
+                    session,
+                    REVIEWER_WITHOUT_NUMBER.to_string(),
+                    "reviewer_without_number",
+                );
+            }
+            let missing = self.evaluate_conditions(&pr, &repo_opt, session);
             if !missing.is_empty() {
                 return self.deny_with_conditions(session, &pr, &missing);
             }
@@ -460,15 +492,8 @@ impl<'a> Gate<'a> {
     fn handle_merge_mcp(&self, ti: &Value, session: &str) -> Option<String> {
         let pr = jq_empty(ti.get("pullNumber"));
         let repo = format!("{}/{}", jq_empty(ti.get("owner")), jq_empty(ti.get("repo")));
-        self.gate_self_review(
-            &pr,
-            &repo,
-            None,
-            Action::Merge,
-            Method::Default,
-            None,
-            session,
-        )
+        // この tool には head を固定する引数が無い
+        self.deny(session, merge_unpinned(&repo, &pr), "merge_unpinned")
     }
 
     fn handle_update_mcp(&self, ti: &Value, session: &str) -> Option<String> {
@@ -504,7 +529,7 @@ impl<'a> Gate<'a> {
         } else {
             String::new()
         };
-        let missing = self.evaluate_conditions(&pr, &repo_opt);
+        let missing = self.evaluate_conditions(&pr, &repo_opt, session);
         if !missing.is_empty() {
             return self.deny_with_conditions(session, &pr, &missing);
         }
@@ -573,7 +598,11 @@ impl<'a> Gate<'a> {
                         "self_review_pinned_unavailable",
                     );
                 }
-                return None;
+                return self.deny(
+                    session,
+                    SELF_REVIEW_UNAVAILABLE.to_string(),
+                    "self_review_unavailable",
+                );
             }
         };
 
@@ -674,9 +703,15 @@ impl<'a> Gate<'a> {
                     "self_review_pinned_unavailable",
                 );
             }
-            return None;
+            return self.deny(
+                session,
+                SELF_REVIEW_UNAVAILABLE.to_string(),
+                "self_review_unavailable",
+            );
         }
         if me != author {
+            // 他人の PR は self review の対象外。通した理由だけを残す。
+            self.allow(session, "other_author");
             return None;
         }
 
@@ -691,7 +726,11 @@ impl<'a> Gate<'a> {
                         "self_review_pinned_unavailable",
                     );
                 }
-                return None;
+                return self.deny(
+                    session,
+                    SELF_REVIEW_UNAVAILABLE.to_string(),
+                    "self_review_unavailable",
+                );
             }
         };
         let name = caps.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -940,7 +979,7 @@ impl<'a> Gate<'a> {
             .join(format!("pr-{number}.md"))
     }
 
-    fn evaluate_conditions(&self, pr: &str, repo: &str) -> String {
+    fn evaluate_conditions(&self, pr: &str, repo: &str, session: &str) -> String {
         let mut args: Vec<String> = vec!["pr".into(), "view".into(), pr.into()];
         if !repo.is_empty() {
             args.push("--repo".into());
@@ -951,11 +990,17 @@ impl<'a> Gate<'a> {
 
         let pr_json = match self.gh.run(&args) {
             Some(s) => s,
-            None => return String::new(),
+            None => {
+                self.allow(session, "conditions_unavailable");
+                return String::new();
+            }
         };
         let pr_value: Value = match serde_json::from_str(&pr_json) {
             Ok(v) => v,
-            Err(_) => return String::new(),
+            Err(_) => {
+                self.allow(session, "conditions_unavailable");
+                return String::new();
+            }
         };
 
         let mut missing: Vec<String> = Vec::new();
@@ -1072,6 +1117,63 @@ fn static_regex_ci(pattern: &str) -> Regex {
         .case_insensitive(true)
         .build()
         .expect("static regex")
+}
+
+/// `gh api` で人間の reviewer を足すコマンドか。`segments` は実行位置から切り出した `gh api`。
+/// 1 行に複数の `gh api` があるので、method と宛先はコマンドごとに読む。
+/// 切り出せない `gh api` (sudo や for の中など) があれば、行全体を見て読み取りと言える場合だけ通す。
+fn requests_human_reviewer_via_api(cmd: &str, segments: &[String]) -> bool {
+    // graphql は宛先が node id で、人間かどうかを読めない
+    if static_regex(r"\brequestReviews(ByLogin)?\b").is_match(cmd) {
+        return true;
+    }
+    if !cmd.contains("requested_reviewers") {
+        return false;
+    }
+    let calls = static_regex(r"[[:space:]]api([[:space:]]|$)")
+        .find_iter(cmd)
+        .count();
+    if calls != segments.len() {
+        return adds_human_reviewer(cmd, false);
+    }
+    segments
+        .iter()
+        // 変数やコマンド置換があれば、行のどこかにある requested_reviewers を指すとみなす
+        .filter(|seg| seg.contains("requested_reviewers") || seg.contains(['$', '`']))
+        .any(|seg| adds_human_reviewer(seg, true))
+}
+
+/// 読み取り (GET) と取り消し (DELETE)、copilot だけの依頼は対象外。
+/// method を省いても、field か --input があれば gh は POST を送る。
+/// 宛先を文字列から読めない形 (--input や変数) は、人間宛てとして扱う。
+/// `single` でなければ、GET や DELETE がどのコマンドの物か分からないので、method では外さない。
+fn adds_human_reviewer(cmd: &str, single: bool) -> bool {
+    let method = static_regex_ci(r#"[[:space:]](-X|--method)([[:space:]]+|=)?["']?([A-Z]+)"#)
+        .captures_iter(cmd)
+        .last()
+        .and_then(|c| c.get(3))
+        .map(|m| m.as_str().to_ascii_uppercase());
+    let has_payload =
+        static_regex(r"(^|[[:space:]])(-f|-F|--field|--raw-field|--input)").is_match(cmd);
+    match method.as_deref() {
+        Some("POST") => {}
+        Some(_) if single || !has_payload => return false,
+        Some(_) => {}
+        None if has_payload => {}
+        None => return false,
+    }
+    let logins: Vec<String> = static_regex(r#"[^_]reviewers\[\]=([^[:space:]"']*)"#)
+        .captures_iter(cmd)
+        .filter_map(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .collect();
+    let only_copilot = !logins.is_empty()
+        && !cmd.contains("team_reviewers")
+        && !cmd.contains("--input")
+        && !logins
+            .iter()
+            .any(|login| login.is_empty() || has_human_reviewer(login));
+    !only_copilot
 }
 
 fn deploy_url_repo(url: &str) -> Option<String> {
@@ -1343,18 +1445,6 @@ fn trim_outer_whitespace(cmd: &str) -> String {
     lines.join("\n").trim_end_matches('\n').to_string()
 }
 
-fn pr_number_from_url(cmd: &str) -> Option<String> {
-    let re = static_regex(r".*/pull/([0-9]+).*");
-    for line in cmd.split('\n') {
-        if let Some(caps) = re.captures(line) {
-            if let Some(m) = caps.get(1) {
-                return Some(m.as_str().to_string());
-            }
-        }
-    }
-    None
-}
-
 /// Shell redirection token: 0 = not a redirection, 1 = attached target in the
 /// same token (`>out`, `2>&1`), 2 = bare operator whose target is next (`>`).
 fn redirect_token_skip(tok: &str) -> usize {
@@ -1375,7 +1465,14 @@ fn redirect_token_skip(tok: &str) -> usize {
     0
 }
 
+#[cfg(test)]
 fn pr_number_from_edit(cmd: &str) -> Option<String> {
+    edit_target(cmd).map(|(number, _)| number)
+}
+
+/// `gh pr edit` の対象の番号と、URL で指したときの repo (HOST/OWNER/REPO)。gh は URL の repo を `-R` より優先する。
+/// port や変数を含む URL は、`--repo` に渡しても引けず確認なしで通るので、読めないものとして扱う。
+fn edit_target(cmd: &str) -> Option<(String, Option<String>)> {
     let tokens = bash_post::tokenize(cmd);
     let pr_pos = tokens.iter().position(|t| t == "pr")?;
     let mut i = pr_pos + 1;
@@ -1419,7 +1516,14 @@ fn pr_number_from_edit(cmd: &str) -> Option<String> {
             continue;
         }
         if !tok.is_empty() && tok.chars().all(|c| c.is_ascii_digit()) {
-            return Some(tok.to_string());
+            return Some((tok.to_string(), None));
+        }
+        if let Some(caps) = static_regex(
+            r"^https?://([A-Za-z0-9.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([0-9]+)([/?#]|$)",
+        )
+        .captures(tok)
+        {
+            return Some((caps[2].to_string(), Some(caps[1].to_string())));
         }
         i += 1;
     }
@@ -1783,7 +1887,7 @@ mod tests {
                     json!({
                         "url": "https://github.com/o/r/pull/1",
                         "author": {"login": "me"},
-                        "headRefOid": "abcdef123456"
+                        "headRefOid": "0123456789abcdef0123456789abcdef01234567"
                     })
                     .to_string(),
                 )
@@ -1794,9 +1898,12 @@ mod tests {
         let got = run(
             &t.env,
             &gh,
-            &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"})),
+            &input(
+                "Bash",
+                json!({"command": "gh pr merge 1 -R o/r --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"}),
+            ),
         );
-        assert!(got.unwrap().contains("abcdef1"));
+        assert!(got.unwrap().contains("0123456"));
     }
 
     #[test]
@@ -1807,7 +1914,7 @@ mod tests {
         assert!(run(
             &t.env,
             &unavailable,
-            &input("Bash", json!({"command":"gh pr merge 1 -R o/r --squash"}))
+            &input("Bash", json!({"command":"gh pr merge 1 -R o/r --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"}))
         )
         .is_some());
         for (labels, denied) in [
@@ -1823,20 +1930,16 @@ mod tests {
             let gh = FnGh(|args: &[String]| {
                 if args[0] == "pr" {
                     assert!(args.last().unwrap().contains("labels"));
-                    Some(json!({"labels":labels, "author":{"login":"other"}}).to_string())
+                    Some(json!({"labels":labels, "author":{"login":"other"}, "headRefOid":"0123456789abcdef0123456789abcdef01234567"}).to_string())
                 } else {
                     Some("me".into())
                 }
             });
-            for request in [
-                input("Bash", json!({"command":"gh pr merge 1 -R o/r --squash"})),
-                input(
-                    "mcp__plugin_github_github__merge_pull_request",
-                    json!({"owner":"o","repo":"r","pullNumber":1}),
-                ),
-            ] {
-                assert_eq!(run(&t.env, &gh, &request).is_some(), denied);
-            }
+            let request = input(
+                "Bash",
+                json!({"command":"gh pr merge 1 -R o/r --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"}),
+            );
+            assert_eq!(run(&t.env, &gh, &request).is_some(), denied);
         }
     }
 
@@ -1846,7 +1949,7 @@ mod tests {
         std::fs::create_dir_all(t.env.reviews_root.join("r/reviews")).unwrap();
         std::fs::write(
             t.env.reviews_root.join("r/reviews/pr-1.md"),
-            "---\nhead_sha: abcdef123456\n---\n",
+            "---\nhead_sha: 0123456789abcdef0123456789abcdef01234567\n---\n",
         )
         .unwrap();
         let gh = FnGh(|args: &[String]| {
@@ -1855,7 +1958,7 @@ mod tests {
                     json!({
                         "url": "https://github.com/o/r/pull/1",
                         "author": {"login": "me"},
-                        "headRefOid": "abcdef123456"
+                        "headRefOid": "0123456789abcdef0123456789abcdef01234567"
                     })
                     .to_string(),
                 )
@@ -1867,7 +1970,10 @@ mod tests {
             run(
                 &t.env,
                 &gh,
-                &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"}),),
+                &input(
+                    "Bash",
+                    json!({"command": "gh pr merge 1 -R o/r --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"}),
+                ),
             ),
             None
         );
@@ -1882,7 +1988,7 @@ mod tests {
                     json!({
                         "url": "https://github.com/o/r/pull/1",
                         "author": {"login": "someone"},
-                        "headRefOid": "abcdef123456"
+                        "headRefOid": "0123456789abcdef0123456789abcdef01234567"
                     })
                     .to_string(),
                 )
@@ -1894,22 +2000,226 @@ mod tests {
             run(
                 &t.env,
                 &gh,
-                &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"}),),
+                &input(
+                    "Bash",
+                    json!({"command": "gh pr merge 1 -R o/r --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"}),
+                ),
             ),
             None
         );
     }
 
     #[test]
-    fn gh_failure_on_self_review_fails_open() {
+    fn gh_failure_on_self_review_is_denied() {
         let t = test_env();
         let gh = FnGh(|_: &[String]| None);
+        for (request, token) in [
+            (
+                input("Bash", json!({"command": "gh pr ready 1 -R o/r"})),
+                "self_review_unavailable",
+            ),
+            (
+                input(
+                    "Bash",
+                    json!({"command": "gh pr merge 1 -R o/r --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"}),
+                ),
+                "self_review_pinned_unavailable",
+            ),
+            (
+                input(
+                    "mcp__plugin_github_github__merge_pull_request",
+                    json!({"owner": "o", "repo": "r", "pullNumber": 1}),
+                ),
+                "merge_unpinned",
+            ),
+        ] {
+            assert_eq!(run_logged(&t.env, &gh, &request), events("deny", token));
+        }
+    }
+
+    #[test]
+    fn unpinned_merge_is_denied_with_runnable_example() {
+        let t = test_env();
+        let gh = FnGh(|_: &[String]| None);
+        let request = input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"}));
+        let got = run(&t.env, &gh, &request).unwrap();
+        assert!(
+            got.contains("gh pr merge 1 -R o/r --squash --match-head-commit"),
+            "{got}"
+        );
+        assert_eq!(
+            run_logged(&t.env, &gh, &request),
+            events("deny", "merge_unpinned")
+        );
         assert_eq!(
             run(
                 &t.env,
                 &gh,
-                &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"}),),
+                &input(
+                    "Bash",
+                    json!({"command": "gh pr merge 1 -R o/r --disable-auto"})
+                ),
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn ready_viewer_failure_is_denied() {
+        let t = test_env();
+        let gh = FnGh(|args: &[String]| {
+            if args.first().map(String::as_str) == Some("pr") {
+                Some(
+                    json!({
+                        "url": "https://github.com/o/r/pull/1",
+                        "author": {"login": "me"},
+                        "headRefOid": "0123456789abcdef0123456789abcdef01234567",
+                        "body": ""
+                    })
+                    .to_string(),
+                )
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            run_logged(
+                &t.env,
+                &gh,
+                &input("Bash", json!({"command": "gh pr ready 1 -R o/r"})),
+            ),
+            events("deny", "self_review_unavailable")
+        );
+    }
+
+    #[test]
+    fn edit_human_reviewer_without_number_is_denied() {
+        let t = test_env();
+        let gh = FnGh(|_: &[String]| None);
+        for command in [
+            "gh pr edit --add-reviewer alice",
+            "gh pr edit -R o/r --add-reviewer alice",
+            "gh pr edit -R o/r --add-reviewer alice --body 'ref https://github.com/o/r/pull/5'",
+            "gh pr edit https://github.com:443/o/r/pull/5 --add-reviewer alice",
+            "gh pr edit 5 -R \"$OWNER/$NAME\" --add-reviewer alice",
+            "gh pr edit 5 --repo $REPO --add-reviewer alice",
+            "GH_REPO=other/repo gh pr edit 5 --add-reviewer alice",
+            "export GH_REPO=$REPO; gh pr edit 5 --add-reviewer alice",
+            "GH_HOST=ghe.example.com gh pr edit 5 -R o/r --add-reviewer alice",
+            // diff-scan が mail address とみなすので、分けて書く
+            concat!(
+                "gh pr edit https://x",
+                "@github.com/o/r/pull/5 --add-reviewer alice"
+            ),
+            "gh pr edit \"https://github.com/$OWNER/$NAME/pull/5\" --add-reviewer alice",
+        ] {
+            assert_eq!(
+                run_logged(&t.env, &gh, &input("Bash", json!({"command": command}))),
+                events("deny", "reviewer_without_number"),
+                "{command}"
+            );
+        }
+        assert_eq!(
+            run(
+                &t.env,
+                &gh,
+                &input(
+                    "Bash",
+                    json!({"command": "gh pr edit --add-reviewer @copilot"})
+                ),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn edit_by_url_checks_the_pr_of_the_url() {
+        let t = test_env();
+        for command in [
+            "gh pr edit https://github.com/other/repo/pull/5 --add-reviewer alice",
+            "gh pr edit https://github.com/other/repo/pull/5 -R o/r --add-reviewer alice",
+        ] {
+            let gh = FnGh(|args: &[String]| {
+                assert_eq!(
+                    args[..5],
+                    ["pr", "view", "5", "--repo", "github.com/other/repo"]
+                );
+                None
+            });
+            assert_eq!(
+                run_logged(&t.env, &gh, &input("Bash", json!({"command": command})))[0],
+                events("allow", "conditions_unavailable")[0],
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn api_reviewer_request_is_denied_only_for_humans() {
+        let path = "gh api repos/o/r/pulls/1/requested_reviewers";
+        for (args, denied) in [
+            ("-X POST -f 'reviewers[]=alice'", true),
+            ("-f 'reviewers[]=alice'", true),
+            ("--method POST --input body.json", true),
+            ("-f 'team_reviewers[]=core'", true),
+            (
+                "-f 'reviewers[]=copilot-pull-request-reviewer' -f 'reviewers[]=alice'",
+                true,
+            ),
+            (
+                "-X POST -f 'reviewers[]=copilot-pull-request-reviewer'",
+                false,
+            ),
+            ("", false),
+            ("-X DELETE -f 'reviewers[]=alice'", false),
+        ] {
+            let command = format!("{path} {args}");
+            assert_eq!(
+                requests_human_reviewer_via_api(&command, std::slice::from_ref(&command)),
+                denied,
+                "{command}"
+            );
+        }
+        let t = test_env();
+        let gh = FnGh(|_: &[String]| None);
+        for (command, denied) in [
+            // reviewer の差し替え。先頭の DELETE だけを見ると通ってしまう
+            (format!("{path} -X DELETE -f 'reviewers[]=bob' && {path} -X POST -f 'reviewers[]=alice'"), true),
+            (format!("curl -X GET https://example.com; {path} -f 'reviewers[]=alice'"), true),
+            // 実行位置から切り出せない形
+            (format!("sudo {path} -f 'reviewers[]=alice'"), true),
+            (format!("sudo {path} -X GET && {path} -X POST -f 'reviewers[]=alice'"), true),
+            (format!("timeout 10 {path} -f 'reviewers[]=alice'"), true),
+            (format!("! {path} -f 'reviewers[]=alice'"), true),
+            (format!("if true; then {path} -f 'reviewers[]=alice'; fi"), true),
+            ("/usr/bin/gh api repos/o/r/pulls/1/requested_reviewers -f 'reviewers[]=alice'".to_string(), true),
+            ("for n in 1 2; do gh api repos/o/r/pulls/$n/requested_reviewers -f 'reviewers[]=alice'; done".to_string(), true),
+            ("P=repos/o/r/pulls/1/requested_reviewers; gh api \"$P\" -f 'reviewers[]=alice'".to_string(), true),
+            ("P=repos/o/r/pulls/1/requested_reviewers; gh api \"/$P\" -f 'reviewers[]=alice'".to_string(), true),
+            ("P=repos/o/r/pulls/1/requested_reviewers; gh api \"https://api.github.com/$P\" -f 'reviewers[]=alice'".to_string(), true),
+            ("echo requested_reviewers; gh api `cat p` -f 'reviewers[]=alice'".to_string(), true),
+            ("E=requested_reviewers; gh api \"repos/o/r/pulls/1/$E\" -f 'reviewers[]=alice'".to_string(), true),
+            ("Q='mutation{requestReviews(input:{})}'; gh api graphql -f query=\"$Q\"".to_string(), true),
+            (format!("for n in 1 2; do {path}; done"), false),
+            (format!("sudo {path} --jq ."), false),
+            (format!("{path} --jq . && rm -f /tmp/x"), false),
+            (format!("{path} --jq '.users[].login' | cut -d: -f1"), false),
+            (format!("{path} -f 'reviewers[]=copilot-pull-request-reviewer[bot]' -f 'team_reviewers[]=dev'"), true),
+            (format!("{path} -f 'reviewers[]=copilot-pull-request-reviewer[bot]' --input body.json"), true),
+            ("gh api repos/o/r/pulls/$(gh pr view --json number --jq .number)/requested_reviewers -f 'reviewers[]=alice'".to_string(), true),
+            ("gh api graphql -f query='mutation{requestReviews(input:{pullRequestId:\"x\",userIds:[\"y\"]}){clientMutationId}}'".to_string(), true),
+            ("gh api graphql -f query='{repository(owner:\"o\",name:\"r\"){pullRequest(number:1){reviewRequests(first:9){totalCount}}}}'".to_string(), false),
+        ] {
+            assert_eq!(run(&t.env, &gh, &input("Bash", json!({"command": command}))).is_some(), denied, "{command}");
+        }
+        let command = format!("{path} -f 'reviewers[]=alice'");
+        assert_eq!(
+            run_logged(&t.env, &gh, &input("Bash", json!({"command": command}))),
+            events("deny", "api_reviewer")
+        );
+        let command = format!("REVIEW_REQUEST_OK=1 {path} -f 'reviewers[]=alice'");
+        assert_eq!(
+            run(&t.env, &gh, &input("Bash", json!({"command": command}))),
             None
         );
     }
@@ -1980,7 +2290,7 @@ mod tests {
         let mut t = test_env();
         t.env.deploy_repo = "acme/widget".to_string();
         let gh = FnGh(self_review_gh(
-            "abcdef123456",
+            "0123456789abcdef0123456789abcdef01234567",
             "https://github.com/acme/widget/pull/1",
         ));
         let got = run(
@@ -1997,14 +2307,19 @@ mod tests {
     fn ready_allows_complete_deploy_body_for_target_repo() {
         let mut t = test_env();
         t.env.deploy_repo = "acme/widget".to_string();
-        write_review_note(&t, "widget", "1", "abcdef123456");
+        write_review_note(
+            &t,
+            "widget",
+            "1",
+            "0123456789abcdef0123456789abcdef01234567",
+        );
         let gh = FnGh(move |args: &[String]| {
             if args.first().map(String::as_str) == Some("pr") {
                 Some(
                     json!({
                         "url": "https://github.com/acme/widget/pull/1",
                         "author": {"login": "me"},
-                        "headRefOid": "abcdef123456",
+                        "headRefOid": "0123456789abcdef0123456789abcdef01234567",
                         "body": "## deploy 後の確認\n\n### 期待する観測結果\n- p95: 100ms\n\n### デプロイ前後の比較\n- p95: 120ms -> 100ms\n\n### 事前確認\n- 結果: OK\n"
                     })
                     .to_string(),
@@ -2027,9 +2342,9 @@ mod tests {
     fn ready_does_not_check_deploy_body_for_other_repos() {
         let mut t = test_env();
         t.env.deploy_repo = "acme/widget".to_string();
-        write_review_note(&t, "repo", "1", "abcdef123456");
+        write_review_note(&t, "repo", "1", "0123456789abcdef0123456789abcdef01234567");
         let gh = FnGh(self_review_gh(
-            "abcdef123456",
+            "0123456789abcdef0123456789abcdef01234567",
             "https://github.com/other/repo/pull/1",
         ));
         assert_eq!(
@@ -2099,7 +2414,7 @@ mod tests {
     #[test]
     fn coderabbit_pending_denies_merge() {
         let mut t = test_env();
-        write_review_note(&t, "r", "1", "abcdef123456");
+        write_review_note(&t, "r", "1", "0123456789abcdef0123456789abcdef01234567");
         let script = t._dir.join("cr-state.sh");
         std::fs::write(
             &script,
@@ -2113,13 +2428,16 @@ mod tests {
         }
         t.env.coderabbit_state_bin = script.display().to_string();
         let gh = FnGh(self_review_gh(
-            "abcdef123456",
+            "0123456789abcdef0123456789abcdef01234567",
             "https://github.com/o/r/pull/1",
         ));
         let got = run(
             &t.env,
             &gh,
-            &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"})),
+            &input(
+                "Bash",
+                json!({"command": "gh pr merge 1 -R o/r --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"}),
+            ),
         );
         let got = got.unwrap();
         assert!(got.contains("review running"), "{got}");
@@ -2128,7 +2446,7 @@ mod tests {
     #[test]
     fn coderabbit_timeout_denies_for_strict_owner() {
         let mut t = test_env();
-        write_review_note(&t, "r", "1", "abcdef123456");
+        write_review_note(&t, "r", "1", "0123456789abcdef0123456789abcdef01234567");
         let script = t._dir.join("cr-timeout.sh");
         std::fs::write(&script, "#!/bin/sh\nsleep 3\n").unwrap();
         #[cfg(unix)]
@@ -2140,13 +2458,16 @@ mod tests {
         t.env.gh_timeout = Duration::from_millis(100);
         t.env.coderabbit_strict_owners = vec!["o".to_string()];
         let gh = FnGh(self_review_gh(
-            "abcdef123456",
+            "0123456789abcdef0123456789abcdef01234567",
             "https://github.com/o/r/pull/1",
         ));
         let got = run(
             &t.env,
             &gh,
-            &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"})),
+            &input(
+                "Bash",
+                json!({"command": "gh pr merge 1 -R o/r --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"}),
+            ),
         );
         assert!(got.unwrap().contains("時間制限"));
     }
@@ -2154,7 +2475,7 @@ mod tests {
     #[test]
     fn coderabbit_descendant_stdout_timeout_denies_for_strict_owner() {
         let mut t = test_env();
-        write_review_note(&t, "r", "1", "abcdef123456");
+        write_review_note(&t, "r", "1", "0123456789abcdef0123456789abcdef01234567");
         let script = t._dir.join("cr-descendant-timeout.sh");
         write_exec_script(
             &script,
@@ -2164,14 +2485,17 @@ mod tests {
         t.env.gh_timeout = Duration::from_millis(100);
         t.env.coderabbit_strict_owners = vec!["o".to_string()];
         let gh = FnGh(self_review_gh(
-            "abcdef123456",
+            "0123456789abcdef0123456789abcdef01234567",
             "https://github.com/o/r/pull/1",
         ));
         assert_eq!(
             run_logged(
                 &t.env,
                 &gh,
-                &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"})),
+                &input(
+                    "Bash",
+                    json!({"command": "gh pr merge 1 -R o/r --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"})
+                ),
             ),
             events("deny", "coderabbit_read_timeout")
         );
@@ -2180,17 +2504,20 @@ mod tests {
     #[test]
     fn coderabbit_check_is_skipped_without_state_bin() {
         let mut t = test_env();
-        write_review_note(&t, "r", "1", "abcdef123456");
+        write_review_note(&t, "r", "1", "0123456789abcdef0123456789abcdef01234567");
         t.env.coderabbit_state_bin = "/nonexistent/coderabbit-state".to_string();
         let gh = FnGh(self_review_gh(
-            "abcdef123456",
+            "0123456789abcdef0123456789abcdef01234567",
             "https://github.com/o/r/pull/1",
         ));
         assert_eq!(
             run(
                 &t.env,
                 &gh,
-                &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"})),
+                &input(
+                    "Bash",
+                    json!({"command": "gh pr merge 1 -R o/r --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"})
+                ),
             ),
             None
         );
@@ -2266,7 +2593,7 @@ mod tests {
                     json!({
                         "url": "https://github.com/o/r/pull/1",
                         "author": {"login": "me"},
-                        "headRefOid": "abcdef123456"
+                        "headRefOid": "0123456789abcdef0123456789abcdef01234567"
                     })
                     .to_string(),
                 )
@@ -2303,7 +2630,7 @@ mod tests {
                 Some(
                     json!({
                         "headRefName": "feature/x",
-                        "headRefOid": "abcdef123456",
+                        "headRefOid": "0123456789abcdef0123456789abcdef01234567",
                         "statusCheckRollup": [],
                         "reviews": []
                     })
@@ -2435,7 +2762,7 @@ mod tests {
     #[test]
     fn pr_number_extraction() {
         assert_eq!(
-            pr_number_from_url("gh pr edit https://github.com/o/r/pull/42 --add-reviewer x"),
+            pr_number_from_edit("gh pr edit https://github.com/o/r/pull/42 --add-reviewer x"),
             Some("42".into())
         );
         assert_eq!(
@@ -2552,7 +2879,7 @@ mod tests {
                     json!({
                         "url": "https://github.com/o/r/pull/1",
                         "author": {"login": "me"},
-                        "headRefOid": "abcdef123456"
+                        "headRefOid": "0123456789abcdef0123456789abcdef01234567"
                     })
                     .to_string(),
                 )
@@ -2560,7 +2887,10 @@ mod tests {
                 Some("me\n".to_string())
             }
         });
-        let raw = input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"}));
+        let raw = input(
+            "Bash",
+            json!({"command": "gh pr merge 1 -R o/r --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"}),
+        );
         assert_eq!(
             run_logged(&t.env, &gh, &raw),
             events("deny", "self_review_missing")
@@ -2569,7 +2899,7 @@ mod tests {
         std::fs::create_dir_all(t.env.reviews_root.join("r/reviews")).unwrap();
         std::fs::write(
             t.env.reviews_root.join("r/reviews/pr-1.md"),
-            "head_sha: abcdef123456\n",
+            "head_sha: 0123456789abcdef0123456789abcdef01234567\n",
         )
         .unwrap();
         assert_eq!(
@@ -3096,16 +3426,6 @@ mod tests {
             ),
             events("deny", "self_review_pinned_unavailable")
         );
-
-        // Without pinned SHA, viewer lookup failure fails open (allow)
-        assert_eq!(
-            run(
-                &t.env,
-                &gh,
-                &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"})),
-            ),
-            None
-        );
     }
 
     // REST の認証ユーザー照会は失敗し、GraphQL の viewer だけが通る gh。
@@ -3137,10 +3457,10 @@ mod tests {
 
     #[test]
     fn merge_resolves_author_via_graphql_viewer() {
-        // #1239: REST が利用上限でも作者を照合でき、固定 SHA の有無に関わらず記録を要求する。
+        // #1239: REST が利用上限でも作者を照合でき、merge と ready のどちらでも記録を要求する。
         let sha = "0123456789abcdef0123456789abcdef01234567";
         let pinned = format!("gh pr merge 1 -R o/r --squash --match-head-commit {sha}");
-        for cmd in [pinned.as_str(), "gh pr merge 1 -R o/r --squash"] {
+        for cmd in [pinned.as_str(), "gh pr ready 1 -R o/r"] {
             let t = test_env();
             let gh = viewer_gh("me", sha);
             let i = input("Bash", json!({ "command": cmd }));
@@ -3393,7 +3713,7 @@ mod tests {
     #[test]
     fn coderabbit_pending_expands_wait_repo_and_number() {
         let mut t = test_env();
-        write_review_note(&t, "r", "1", "abcdef123456");
+        write_review_note(&t, "r", "1", "0123456789abcdef0123456789abcdef01234567");
         let script = t._dir.join("cr-pending.sh");
         write_exec_script(
             &script,
@@ -3401,13 +3721,13 @@ mod tests {
         );
         t.env.coderabbit_state_bin = script.display().to_string();
         let gh = FnGh(self_review_gh(
-            "abcdef123456",
+            "0123456789abcdef0123456789abcdef01234567",
             "https://github.com/o/r/pull/1",
         ));
         let got = run(
             &t.env,
             &gh,
-            &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash"})),
+            &input("Bash", json!({"command": "gh pr merge 1 -R o/r --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"})),
         )
         .unwrap();
         assert!(got.contains("--wait o/r 1"), "{got}");
@@ -3483,7 +3803,7 @@ mod tests {
                 Some(
                     json!({
                         "headRefName": "feature/x",
-                        "headRefOid": "abcdef123456",
+                        "headRefOid": "0123456789abcdef0123456789abcdef01234567",
                         "statusCheckRollup": [{"conclusion": "SUCCESS"}],
                         "reviews": []
                     })
@@ -3544,7 +3864,7 @@ mod tests {
                 Some(
                     json!({
                         "headRefName": "feature/x",
-                        "headRefOid": "abcdef123456",
+                        "headRefOid": "0123456789abcdef0123456789abcdef01234567",
                         "statusCheckRollup": [{"state": "ERROR"}],
                         "reviews": [{"author": {"login": "Copilot"}}]
                     })
@@ -3573,7 +3893,7 @@ mod tests {
                 Some(
                     json!({
                         "headRefName": "feature/x",
-                        "headRefOid": "abcdef123456",
+                        "headRefOid": "0123456789abcdef0123456789abcdef01234567",
                         "statusCheckRollup": [{"__typename": "CheckRun", "status": "IN_PROGRESS", "conclusion": ""}],
                         "reviews": [{"author": {"login": "Copilot"}}]
                     })

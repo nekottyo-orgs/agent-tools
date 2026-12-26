@@ -24,7 +24,7 @@ pub fn conditions_unmet(pr: &str, listed: &str) -> String {
 }
 
 pub const SELF_REVIEW_NONCANONICAL: &str = "自分の PR の draft 解除 / merge は、PR 番号と -R を明示した単独のコマンドでだけ照合する。
-gh pr merge <番号> -R <owner>/<repo> --squash のように、PR 番号と -R を明示した単独のコマンドにする。本文は付けない (--body / --subject は使えない)。
+gh pr merge <番号> -R <owner>/<repo> --squash --match-head-commit <現 head の 40 桁の SHA> のように、PR 番号と -R を明示した単独のコマンドにする。本文は付けない (--body / --subject は使えない)。
 
 cd・環境変数の前置・&& や ; での連結・引用符を含む形は、hook 側で PR を確実に特定できない
 (別の PR を引くか gh が失敗して、記録の無い merge が通る)。
@@ -35,8 +35,42 @@ gh pr ready / gh pr merge を使えば、現 head の /review-repo の記録を�
 決定の経緯: adr/093-pr-review-request-gate.md の追補 (2026-11-26)";
 
 pub const API_MERGE: &str = "gh api の PUT .../pulls/<N>/merge は使わない (repo の展開が cwd・環境変数に依存し、/review-repo の記録を照合できない)。
-gh pr merge <番号> -R <owner>/<repo> --squash のように、PR 番号と -R を明示した単独のコマンドにする。本文は付けない (--body / --subject は使えない)。
+gh pr merge <番号> -R <owner>/<repo> --squash --match-head-commit <現 head の 40 桁の SHA> のように、PR 番号と -R を明示した単独のコマンドにする。本文は付けない (--body / --subject は使えない)。
 決定の経緯: adr/093-pr-review-request-gate.md の追補 (2026-11-26)";
+
+pub const SELF_REVIEW_UNAVAILABLE: &str =
+    "PR の情報か作者を取得できず、draft 解除 / merge の前の /review-repo の記録を照合できない。
+
+対処:
+  - gh auth status と通信を確かめてから、同じコマンドを再実行する。
+  - 急ぐときは、人が GitHub の画面から ready / merge する。
+決定の経緯: adr/093-pr-review-request-gate.md";
+
+pub fn merge_unpinned(repo: &str, number: &str) -> String {
+    format!(
+        "merge には --match-head-commit での head の固定が要る (確認した後に push された commit を取り込まないため)。MCP の merge_pull_request は固定できないので使わない。
+
+対処:
+  1. gh pr view {number} -R {repo} --json headRefOid --jq .headRefOid で現 head の SHA を引き、CI とレビューがその head のものか確かめる。
+  2. gh pr merge {number} -R {repo} --squash --match-head-commit <現 head の 40 桁の SHA> を単独で実行する。
+決定の経緯: adr/093-pr-review-request-gate.md"
+    )
+}
+
+pub const REVIEWER_WITHOUT_NUMBER: &str = "人間の reviewer を足す PR の番号か repo を読めず (変数のまま、GH_REPO での指定など)、レビュー可能かを確かめられない。
+
+対処:
+  - gh pr edit <番号> -R <owner>/<repo> --add-reviewer <人> のように、番号と -R を文字で書いて再実行する。
+  - Copilot にレビューを依頼するだけなら止まらない (--add-reviewer @copilot)。
+  - ユーザーが明示的に許可した場合に限り、コマンド先頭に REVIEW_REQUEST_OK=1 を付けて再実行してよい。
+決定の経緯: adr/093-pr-review-request-gate.md";
+
+pub const API_REVIEWER: &str = "gh api (requested_reviewers と graphql の requestReviews) で人間の reviewer を足さないこと (レビュー可能かを確かめられない)。
+
+対処:
+  - gh pr edit <番号> -R <owner>/<repo> --add-reviewer <人> を使う (条件を満たしていれば通る)。
+  - ユーザーが明示的に許可した場合に限り、コマンド先頭に REVIEW_REQUEST_OK=1 を付けて再実行してよい。
+決定の経緯: adr/093-pr-review-request-gate.md";
 
 pub fn self_review_missing(number: &str, head7: &str, note: &str) -> String {
     format!(
