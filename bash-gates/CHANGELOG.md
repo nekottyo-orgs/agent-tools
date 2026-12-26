@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.2.9](https://github.com/nekottyo-orgs/agent-tools/compare/bash-gates/v0.2.8...bash-gates/v0.2.9) - 2026-12-26
+
+### Changes
+- fix(bash-gates): record child timeout, signal, and spawn failures to hook-events.jsonl by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/172
+
 ## [v0.2.8](https://github.com/nekottyo-orgs/agent-tools/compare/bash-gates/v0.2.7...bash-gates/v0.2.8) - 2026-12-18
 
 ### Changes
