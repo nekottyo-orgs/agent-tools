@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.1.5](https://github.com/nekottyo-orgs/agent-tools/compare/pr-review-gate/v0.1.4...pr-review-gate/v0.1.5) - 2026-12-26
+
+### Changes
+- fix(pr-review-gate): PR の情報を引けないときは拒否し、merge に head の固定を必須にする by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/177
+
 ## [v0.1.4](https://github.com/nekottyo-orgs/agent-tools/compare/pr-review-gate/v0.1.3...pr-review-gate/v0.1.4) - 2026-12-23
 
 ### Changes
