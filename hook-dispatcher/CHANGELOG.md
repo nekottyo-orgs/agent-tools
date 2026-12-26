@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.1.5](https://github.com/nekottyo-orgs/agent-tools/compare/hook-dispatcher/v0.1.4...hook-dispatcher/v0.1.5) - 2026-12-26
+
+### Changes
+- fix(hook-dispatcher): 移行後の state/kanban の編集も kanban-stop-gate で拾う by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/173
+
 ## [v0.1.4](https://github.com/nekottyo-orgs/agent-tools/compare/hook-dispatcher/v0.1.3...hook-dispatcher/v0.1.4) - 2026-12-23
 
 ### Changes
