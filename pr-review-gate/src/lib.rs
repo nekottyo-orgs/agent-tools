@@ -297,6 +297,7 @@ impl<'a> Gate<'a> {
         }
 
         let mut edit_checked = false;
+        let mut edit_unavailable = false;
         for seg in &edit_segs {
             let reviewers = bash_post::extract_flag_values_tokenized(
                 seg,
@@ -331,7 +332,7 @@ impl<'a> Gate<'a> {
                 && repo_flag.is_none()
                 && cmdpos_line(
                     &cmd,
-                    r"(^|[[:space:]])(cd|pushd)([[:space:]]|$)",
+                    r"(^|[^[:alnum:]_./-])(cd|pushd)([[:space:];&|)<>]|$)",
                     Mode::Execute,
                 )
                 .is_some();
@@ -348,6 +349,7 @@ impl<'a> Gate<'a> {
                 );
             }
             let Some(missing) = self.evaluate_conditions(&pr, &repo_opt, session) else {
+                edit_unavailable = true;
                 continue;
             };
             if !missing.is_empty() {
@@ -356,7 +358,7 @@ impl<'a> Gate<'a> {
             edit_checked = true;
         }
 
-        if is_create || edit_checked {
+        if is_create || (edit_checked && !edit_unavailable) {
             self.allow(session, "ok");
         }
         if let Some(context) = deploy_context {
@@ -2129,6 +2131,13 @@ mod tests {
             "cd ../other; gh pr edit 5 --add-reviewer alice",
             "(cd ../other && gh pr edit 5 --add-reviewer alice)",
             "pushd ../other && gh pr edit 5 --add-reviewer alice",
+            "true;cd ../other; gh pr edit 5 --add-reviewer alice",
+            "true&&cd ../other&&gh pr edit 5 --add-reviewer alice",
+            "(cd ../other && gh pr edit 5 --add-reviewer alice) 2>&1",
+            "out=$(cd ../other && gh pr edit 5 --add-reviewer alice)",
+            "(cd ../other\ngh pr edit 5 --add-reviewer alice)",
+            "cd; gh pr edit 5 --add-reviewer alice",
+            "gh pr edit 5 --add-reviewer alice && cd ../other",
         ] {
             assert_eq!(
                 run_logged(&t.env, &gh, &input("Bash", json!({"command": command}))),
