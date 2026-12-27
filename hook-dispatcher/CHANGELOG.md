@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.1.6](https://github.com/nekottyo-orgs/agent-tools/compare/hook-dispatcher/v0.1.5...hook-dispatcher/v0.1.6) - 2026-12-27
+
+### Changes
+- fix(hook-dispatcher): 窓口向けの差し戻しから担当と定期通知の受領を外す by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/184
+- fix(hook-dispatcher): 引用符の外を確実に読める受領だけを通す by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/188
+
 ## [v0.1.5](https://github.com/nekottyo-orgs/agent-tools/compare/hook-dispatcher/v0.1.4...hook-dispatcher/v0.1.5) - 2026-12-26
 
 ### Changes
