@@ -1268,7 +1268,9 @@ fn board_update_gate_reads_acks_as_the_front_desk_writes_them() {
         ("引用符と full path の ack", ack.clone(), no_task.as_str(), false),
         ("cd を前置した ack", format!("cd '/r' && {ack}"), &no_task, false),
         ("cd を前置した task の書き込み", format!("cd '/r' && '{inbox}' ack --run 'r1' --task-id t --result 'x' '{new}/{info}'"), &wrote, false),
-        ("= でつないだ引用符の値", format!("'{inbox}' ack --run r1 --task-id t --result='x y' '{new}/{info}'"), &wrote, false),
+        ("= でつないだ引用符の値", format!("'{inbox}' ack --run r1 --task-id t --result='x y' --remaining PR#1 '{new}/{info}'"), &wrote, false),
+        ("二重引用符の中の括弧", format!("'{inbox}' ack --run r1 --no-reply \"停止 (人の操作)\" '{new}/{drift}'"), &no_task, false),
+        ("${HOME}/ の展開", format!("'{inbox}' ack --run r1 --task-id t --result \"${{HOME}}/x\" '{new}/{info}'"), &wrote, false),
         // ここから下は今までどおり差し戻す
         ("task が残る通知", ack.clone(), &open_task, true),
         ("担当の報告", ack.replace(drift, info), &info_out, true),
@@ -1286,6 +1288,11 @@ fn board_update_gate_reads_acks_as_the_front_desk_writes_them() {
         ("$'' の中の引用符", format!("'{inbox}' ack --run r1 --no-reply $'\\''' >'$(true) '/d'/{drift}"), &no_task, true),
         ("引用符の外の区切り", format!("'{inbox}' ack --run r1 --no-reply a' >'; true '/d'/{drift}"), &no_task, true),
         ("task の書き込みに混ざる置換", format!("'{inbox}' ack --run r1 --task-id t --result a' >'$(true) '{new}/{info}'"), &wrote, true),
+        ("バッククォートの置換を含む理由", format!("'{inbox}' ack --run r1 --no-reply `x` '{new}/{drift}'"), &no_task, true),
+        ("入れ子の引用符がある展開", format!("'{inbox}' ack --run r1 --no-reply a\"${{x-\"'\"}}\"; true x\\' '{new}/{drift}'"), &no_task, true),
+        ("redirect 先の $''", format!("'{inbox}' ack --run r1 --task-id t --result x '{new}/{info}' 2> $'/n/\\'' ; true \\'"), &wrote, true),
+        ("エスケープした引用符で隠れる改行", format!("'{inbox}' ack --run r1 --task-id t --result x\\' '{new}/{info}'\ntrue \\'"), &wrote, true),
+        ("コメントで隠れる改行", format!("'{inbox}' ack --run r1 --task-id t --result x '{new}/{info}' #'\ntrue #'"), &wrote, true),
         ("偽の script", format!("cd '/r' && {}", ack.replace(&inbox, "/x/run-inbox.sh")), &no_task, true),
     ];
     let got: Vec<_> = cases.iter().map(|(name, cmd, out, _)| (*name, blocked(cmd.clone(), out))).collect();

@@ -1475,13 +1475,14 @@ fn shell_tokens(s: &str) -> Vec<String> {
 fn match_redirect(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     let mut pos = 0;
-    if b.first() == Some(&b'&') {
+    // シェルが 1 語と読むのは `&>` だけで、`&2>` や `&<` の `&` は区切り
+    if s.starts_with("&>") {
         pos += 1;
     }
     while pos < b.len() && b[pos].is_ascii_digit() {
         pos += 1;
     }
-    // Note: if only '&' or digits without '>'/'<', not a redirect
+    // Note: if only digits without '>'/'<', not a redirect
     let rest = &s[pos..];
     for op in ["<<<", "<<", ">>", "<>", ">|", "<&", ">&", ">", "<"] {
         if rest.starts_with(op) {
@@ -1659,19 +1660,42 @@ fn drop_leading_cd(raw: &mut Vec<String>) {
     }
 }
 
+/// shell_tokens の区切り方がシェルと一致する command だけを通す。展開の入れ子、`$'…'`、コメント、
+/// 引用符の外の改行は区切りの位置を変えるので、読まずに差し戻す側へ倒す。
+fn is_plain_command(cmd: &str) -> bool {
+    let b = cmd.as_bytes();
+    let (mut quote, mut i) = (0, 0);
+    while i < b.len() {
+        let next = b.get(i + 1).copied().unwrap_or(0);
+        match (quote, b[i]) {
+            (b'\'', c) => {
+                if c == b'\'' {
+                    quote = 0;
+                }
+            }
+            (_, b'\\') if next == b'\n' => return false,
+            (_, b'\\') => i += 1,
+            (_, b'`') => return false,
+            (0, b'$') if matches!(next, b'\'' | b'"') => return false,
+            (_, b'$') if matches!(next, b'(' | b'[' | b'{') && !cmd[i..].starts_with("${HOME}/") => return false,
+            (b'"', b'"') => quote = 0,
+            (0, b'\'' | b'"') => quote = b[i],
+            (0, b'\n' | b'(' | b')') => return false,
+            (0, b'#') if i == 0 || b" \t;&|<>".contains(&b[i - 1]) => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    quote == 0
+}
+
 fn is_ack_only(cmd: &str, home: &str, canonical: &[String]) -> bool {
-    if cmd.contains('\n') {
+    if cmd.contains('\n') || !is_plain_command(cmd) {
         return false;
     }
     let mut raw = shell_tokens(cmd);
     drop_leading_cd(&mut raw);
     if raw.iter().any(|t| is_separator_tok(t)) {
-        return false;
-    }
-    // $'…' の中の \' は shell_tokens が閉じ引用符と読むので、語ごと受け付けない
-    if raw.iter().any(|t| {
-        !t.starts_with('\'') && ["$(", "$'", "`", ")"].iter().any(|s| t.contains(s))
-    }) {
         return false;
     }
     let nr = drop_redirects(&raw);
@@ -1718,44 +1742,8 @@ fn is_periodic_ack(cmd: &str, home: &str, canonical: &[String]) -> bool {
     true
 }
 
-fn strip_quoted_spans(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'"' {
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\\' && i + 1 < b.len() {
-                    i += 2;
-                } else if b[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push('Q');
-        } else if b[i] == b'\'' {
-            i += 1;
-            while i < b.len() && b[i] != b'\'' {
-                i += 1;
-            }
-            if i < b.len() {
-                i += 1;
-            }
-            out.push('Q');
-        } else {
-            let ch = s[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
 fn is_inbox_task_call(cmd: &str, home: &str, canonical: &[String]) -> bool {
-    if strip_quoted_spans(cmd).contains('\n') {
+    if !is_plain_command(cmd) {
         return false;
     }
     let mut raw = shell_tokens(cmd);
@@ -1764,11 +1752,6 @@ fn is_inbox_task_call(cmd: &str, home: &str, canonical: &[String]) -> bool {
         return false;
     }
     let nr = drop_redirects(&raw);
-    if nr.iter().any(|t| {
-        !t.starts_with('\'') && (t.contains("$(") || t.contains("$'") || t.contains('`'))
-    }) {
-        return false;
-    }
     let t: Vec<&str> = nr.iter().map(|s| dequote(s)).collect();
     if t.len() < 3 {
         return false;
@@ -2812,6 +2795,54 @@ impl HookModule for WorkerInboxStop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 単独の受領と読んだ command を bash に実行させ、後ろの command (MARK) が動かないことを確かめる。
+    /// 区切り方の一致は読解だけでは漏れたので、生成した入力で実シェルと照合する。
+    #[test]
+    fn accepted_acks_run_no_other_command_in_bash() {
+        const PARTS: [&str; 31] = [
+            "'", "\"", "\\", "$", "(", ")", "{", "}", "`", "#", " ", "\n", "&", ">", "<", "2", "x", "\\\n", "[",
+            "${HOME}/", "; MARK ", "& MARK ", "\nMARK ", "(echo \"'\")", "\"$\\\n(echo \"'\")\"",
+            "a\"${x-\"'\"}\"", "$'\\''", "$(MARK)", "<(MARK)", "`MARK`", "; MARK \\'",
+        ];
+        let canonical = ["/r/run-inbox.sh".to_string()];
+        let mut seed: u64 = 1;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let mut cmds = Vec::new();
+        for _ in 0..400_000 {
+            let mut body = String::new();
+            for _ in 0..=next(9) {
+                body.push_str(PARTS[next(PARTS.len())]);
+            }
+            let cmd = format!("/r/run-inbox.sh ack --task-id t --result {body} '/m'");
+            if body.contains("MARK")
+                && (is_inbox_task_call(&cmd, "/h", &canonical) || is_ack_only(&cmd, "/h", &canonical))
+            {
+                cmds.push(cmd);
+            }
+        }
+        assert!(cmds.len() > 1000, "照合した入力が少なすぎる: {}", cmds.len());
+        // 照合が動いていれば、この 1 件だけが検出される
+        cmds.push("MARK".to_string());
+        let dir = std::env::temp_dir().join(format!("ack-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cmds"), cmds.join("\0") + "\0").unwrap();
+        let script = r#"function /r/run-inbox.sh { :; }
+            MARK() { printf '%s\0' "$c" >&9; }
+            while IFS= read -r -d '' c <&8; do (eval "$c"; wait) </dev/null >/dev/null 2>&1; done 8<cmds 9>hits"#;
+        std::process::Command::new("bash")
+            .args(["--norc", "--noprofile", "-c", script])
+            .current_dir(&dir)
+            .env("HOME", "/h")
+            .status()
+            .unwrap();
+        let hits = std::fs::read_to_string(dir.join("hits")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(hits.split_terminator('\0').collect::<Vec<_>>(), ["MARK"]);
+    }
 
     #[test]
     fn has_cue_ref_in_message_handles_multibyte_boundaries_without_panic() {
