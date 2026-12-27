@@ -1168,7 +1168,11 @@ fn frontdesk_gates_pass_only_registered_workers_in_the_same_pane() {
         r#"[ "$*" = "session list --open-only" ] || exit 1
 echo '{"sessions":[{"role":"frontdesk","native_session_id":"desk"},{"role":"worker","native_session_id":"w"},{"role":"cue_worker","native_session_id":"cw"}]}'"#,
     );
-    let failing = cue("cue-ng", "exit 1");
+    // 担当の一覧を出したうえで失敗する。終了コードを見ない判定なら通ってしまう
+    let failing = cue(
+        "cue-ng",
+        r#"echo '{"sessions":[{"role":"worker","native_session_id":"w"}]}'; exit 1"#,
+    );
     let run = |module: &str, session: &str, cue: &std::path::Path| {
         let input = dir.join("input");
         std::fs::write(
@@ -1209,6 +1213,75 @@ echo '{"sessions":[{"role":"frontdesk","native_session_id":"desk"},{"role":"work
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(got, [true, false, false, true, true].repeat(2));
     assert_eq!(log.matches("registered_worker").count(), 4, "{log}");
+}
+
+#[test]
+fn board_update_gate_reads_acks_as_the_front_desk_writes_them() {
+    use std::process::{Command, Stdio};
+    let dir = std::env::temp_dir().join(format!("board-ack-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let inbox = dir.join("run-inbox.sh");
+    std::fs::write(&inbox, "echo '{\"run\":\"r1\"}'\n").unwrap();
+    let inbox = inbox.display().to_string();
+    let new = dir.join("inbox/new").display().to_string();
+    let drift = "1-1798050064732471-drift-unknown-a.msg";
+    let info = "1-1798050064732471-info-w1:p1-a.msg";
+    let no_task = format!("判定: cur へ移動 1 件 [{drift}]\nperiodic: drift {drift}\ntask (from unknown): 無し。理由を書く");
+    let open_task = no_task.replace("無し。理由を書く", "t1 [worker] x");
+    let info_out = format!("判定: cur へ移動 1 件 [{info}]\ntask (from w1:p1): 無し。理由を書く");
+    let wrote = format!("判定: cur へ移動 1 件 [{info}]\ncue-task: {{\"id\":\"t\",\"title\":\"t\",\"created_at\":\"c\",\"updated_at\":\"u\"}}");
+    let blocked = |cmd: String, out: &str| {
+        let transcript = dir.join("t.jsonl");
+        std::fs::write(
+            &transcript,
+            [
+                r#"{"type":"user","message":{"role":"user","content":"x"}}"#.to_string(),
+                format!(r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"c1","name":"Bash","input":{{"command":{cmd:?}}}}}]}}}}"#),
+                format!(r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"c1","content":{out:?}}}]}}}}"#),
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let input = dir.join("input");
+        std::fs::write(
+            &input,
+            format!(r#"{{"hook_event_name":"Stop","session_id":"desk","transcript_path":{transcript:?}}}"#),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_hook-dispatcher"))
+            .args(["--event", "Stop", "--module", "board-update-gate"])
+            .env("HOME", &dir)
+            .env("HERDR_PANE_ID", "p1")
+            .env("HOOK_LOG_FILE", dir.join("events.jsonl"))
+            .env("BOARD_UPDATE_GATE_RUN_INBOX", &inbox)
+            .env("DECISION_INBOX_BIN", "false")
+            .stdin(Stdio::from(std::fs::File::open(&input).unwrap()))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().contains("block")
+    };
+    let ack = format!("'{inbox}' ack --run 'r1' --no-reply '停止 (人の操作) の通知' '{new}/{drift}'");
+    let cases = [
+        ("引用符と full path の ack", ack.clone(), no_task.as_str(), false),
+        ("cd を前置した ack", format!("cd '/r' && {ack}"), &no_task, false),
+        ("cd を前置した task の書き込み", format!("cd '/r' && '{inbox}' ack --run 'r1' --task-id t --result 'x' '{new}/{info}'"), &wrote, false),
+        // ここから下は今までどおり差し戻す
+        ("task が残る通知", ack.clone(), &open_task, true),
+        ("担当の報告", ack.replace(drift, info), &info_out, true),
+        ("別の msg を移した出力", ack.replace("732471", "732472"), &no_task, true),
+        ("後ろに続く command", format!("{ack} && true"), &no_task, true),
+        ("cd の後に 2 つの command", format!("cd '/r' && true && {ack}"), &no_task, true),
+        ("相対 path の cd", format!("cd r && {ack}"), &no_task, true),
+        ("置換を含む cd", format!("cd \"/$(x)\" && {ack}"), &no_task, true),
+        ("偽の script", format!("cd '/r' && {}", ack.replace(&inbox, "/x/run-inbox.sh")), &no_task, true),
+    ];
+    let got: Vec<_> = cases.iter().map(|(name, cmd, out, _)| (*name, blocked(cmd.clone(), out))).collect();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let want: Vec<_> = cases.iter().map(|(name, _, _, block)| (*name, *block)).collect();
+    assert_eq!(got, want);
 }
 
 #[test]
