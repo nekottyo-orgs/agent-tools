@@ -1659,19 +1659,42 @@ fn drop_leading_cd(raw: &mut Vec<String>) {
     }
 }
 
+/// shell_tokens の区切り方がシェルと一致する command だけを通す。展開の入れ子、`$'…'`、コメント、
+/// 引用符の外の改行は区切りの位置を変えるので、読まずに差し戻す側へ倒す。
+fn is_plain_command(cmd: &str) -> bool {
+    let b = cmd.as_bytes();
+    let (mut quote, mut i) = (0, 0);
+    while i < b.len() {
+        let next = b.get(i + 1).copied().unwrap_or(0);
+        match (quote, b[i]) {
+            (b'\'', c) => {
+                if c == b'\'' {
+                    quote = 0;
+                }
+            }
+            (0, b'\\') if next == b'\n' => return false,
+            (_, b'\\') => i += 1,
+            (_, b'`') => return false,
+            (0, b'$') if matches!(next, b'\'' | b'"') => return false,
+            (_, b'$') if matches!(next, b'(' | b'[' | b'{') && !cmd[i..].starts_with("${HOME}/") => return false,
+            (b'"', b'"') => quote = 0,
+            (0, b'\'' | b'"') => quote = b[i],
+            (0, b'\n' | b'(' | b')') => return false,
+            (0, b'#') if i == 0 || b" \t;&|<>".contains(&b[i - 1]) => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    quote == 0
+}
+
 fn is_ack_only(cmd: &str, home: &str, canonical: &[String]) -> bool {
-    if cmd.contains('\n') {
+    if cmd.contains('\n') || !is_plain_command(cmd) {
         return false;
     }
     let mut raw = shell_tokens(cmd);
     drop_leading_cd(&mut raw);
     if raw.iter().any(|t| is_separator_tok(t)) {
-        return false;
-    }
-    // $'…' の中の \' は shell_tokens が閉じ引用符と読むので、語ごと受け付けない
-    if raw.iter().any(|t| {
-        !t.starts_with('\'') && ["$(", "$'", "`", ")"].iter().any(|s| t.contains(s))
-    }) {
         return false;
     }
     let nr = drop_redirects(&raw);
@@ -1718,44 +1741,8 @@ fn is_periodic_ack(cmd: &str, home: &str, canonical: &[String]) -> bool {
     true
 }
 
-fn strip_quoted_spans(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'"' {
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\\' && i + 1 < b.len() {
-                    i += 2;
-                } else if b[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push('Q');
-        } else if b[i] == b'\'' {
-            i += 1;
-            while i < b.len() && b[i] != b'\'' {
-                i += 1;
-            }
-            if i < b.len() {
-                i += 1;
-            }
-            out.push('Q');
-        } else {
-            let ch = s[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
 fn is_inbox_task_call(cmd: &str, home: &str, canonical: &[String]) -> bool {
-    if strip_quoted_spans(cmd).contains('\n') {
+    if !is_plain_command(cmd) {
         return false;
     }
     let mut raw = shell_tokens(cmd);
@@ -1764,11 +1751,6 @@ fn is_inbox_task_call(cmd: &str, home: &str, canonical: &[String]) -> bool {
         return false;
     }
     let nr = drop_redirects(&raw);
-    if nr.iter().any(|t| {
-        !t.starts_with('\'') && (t.contains("$(") || t.contains("$'") || t.contains('`'))
-    }) {
-        return false;
-    }
     let t: Vec<&str> = nr.iter().map(|s| dequote(s)).collect();
     if t.len() < 3 {
         return false;
