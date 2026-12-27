@@ -326,19 +326,30 @@ impl<'a> Gate<'a> {
             // hook の環境には無い指定なので、確かめる PR と依頼先の PR が別になる
             let repo_from_env = url_repo.is_none()
                 && (cmd.contains("GH_HOST=") || (repo_flag.is_none() && cmd.contains("GH_REPO=")));
+            // hook は移動前の repo で確かめるので、移動先の repo の PR を見ない
+            let repo_from_cd = url_repo.is_none()
+                && repo_flag.is_none()
+                && cmdpos_line(
+                    &cmd,
+                    r"(^|[[:space:]])(cd|pushd)([[:space:]]|$)",
+                    Mode::Execute,
+                )
+                .is_some();
             let repo_opt = url_repo.or(repo_flag).unwrap_or_default();
             // 変数のままの repo は引けず、確認なしで通る
             let unreadable = !repo_opt.is_empty()
                 && !static_regex(r"^([A-Za-z0-9.-]+/)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
                     .is_match(&repo_opt);
-            if repo_from_env || unreadable {
+            if repo_from_env || repo_from_cd || unreadable {
                 return self.deny(
                     session,
                     REVIEWER_WITHOUT_NUMBER.to_string(),
                     "reviewer_without_number",
                 );
             }
-            let missing = self.evaluate_conditions(&pr, &repo_opt, session);
+            let Some(missing) = self.evaluate_conditions(&pr, &repo_opt, session) else {
+                continue;
+            };
             if !missing.is_empty() {
                 return self.deny_with_conditions(session, &pr, &missing);
             }
@@ -519,17 +530,16 @@ impl<'a> Gate<'a> {
             return None;
         }
         let pr = jq_empty(ti.get("pullNumber"));
-        if pr.is_empty() {
-            return None;
-        }
         let owner = jq_empty(ti.get("owner"));
         let name = jq_empty(ti.get("repo"));
-        let repo_opt = if !owner.is_empty() && !name.is_empty() {
-            format!("{owner}/{name}")
-        } else {
-            String::new()
-        };
-        let missing = self.evaluate_conditions(&pr, &repo_opt, session);
+        if pr.is_empty() || owner.is_empty() || name.is_empty() {
+            return self.deny(
+                session,
+                REVIEWER_WITHOUT_NUMBER.to_string(),
+                "reviewer_without_number",
+            );
+        }
+        let missing = self.evaluate_conditions(&pr, &format!("{owner}/{name}"), session)?;
         if !missing.is_empty() {
             return self.deny_with_conditions(session, &pr, &missing);
         }
@@ -979,7 +989,8 @@ impl<'a> Gate<'a> {
             .join(format!("pr-{number}.md"))
     }
 
-    fn evaluate_conditions(&self, pr: &str, repo: &str, session: &str) -> String {
+    /// 条件を引けなければ、理由を記録して `None` を返す (呼び出し側は確認なしで通す)。
+    fn evaluate_conditions(&self, pr: &str, repo: &str, session: &str) -> Option<String> {
         let mut args: Vec<String> = vec!["pr".into(), "view".into(), pr.into()];
         if !repo.is_empty() {
             args.push("--repo".into());
@@ -992,14 +1003,14 @@ impl<'a> Gate<'a> {
             Some(s) => s,
             None => {
                 self.allow(session, "conditions_unavailable");
-                return String::new();
+                return None;
             }
         };
         let pr_value: Value = match serde_json::from_str(&pr_json) {
             Ok(v) => v,
             Err(_) => {
                 self.allow(session, "conditions_unavailable");
-                return String::new();
+                return None;
             }
         };
 
@@ -1104,7 +1115,7 @@ impl<'a> Gate<'a> {
             }
         }
 
-        missing.join("\n")
+        Some(missing.join("\n"))
     }
 }
 
@@ -1646,7 +1657,8 @@ mod tests {
         std::fs::create_dir_all(dir.join("reviews")).unwrap();
         let env = Env {
             gh_program: "gh".into(),
-            gh_timeout: Duration::from_secs(1),
+            // macOS は書いた直後の script の初回起動に 1 秒以上かかることがある
+            gh_timeout: Duration::from_secs(30),
             gh_host: "github.com".into(),
             home: dir.to_string_lossy().into_owned(),
             tmpdir: String::new(),
@@ -2112,6 +2124,11 @@ mod tests {
                 "@github.com/o/r/pull/5 --add-reviewer alice"
             ),
             "gh pr edit \"https://github.com/$OWNER/$NAME/pull/5\" --add-reviewer alice",
+            "GH_HOST=github.com gh pr edit 5 -R o/r --add-reviewer alice",
+            "cd ../other && gh pr edit 5 --add-reviewer alice",
+            "cd ../other; gh pr edit 5 --add-reviewer alice",
+            "(cd ../other && gh pr edit 5 --add-reviewer alice)",
+            "pushd ../other && gh pr edit 5 --add-reviewer alice",
         ] {
             assert_eq!(
                 run_logged(&t.env, &gh, &input("Bash", json!({"command": command}))),
@@ -2147,11 +2164,60 @@ mod tests {
                 None
             });
             assert_eq!(
-                run_logged(&t.env, &gh, &input("Bash", json!({"command": command})))[0],
-                events("allow", "conditions_unavailable")[0],
+                run_logged(&t.env, &gh, &input("Bash", json!({"command": command}))),
+                events("allow", "conditions_unavailable"),
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn edit_after_cd_with_explicit_repo_is_checked() {
+        let t = test_env();
+        for command in [
+            "cd ../other && gh pr edit 5 -R o/r --add-reviewer alice",
+            "cd ../other && gh pr edit https://github.com/o/r/pull/5 --add-reviewer alice",
+        ] {
+            let gh = FnGh(|_: &[String]| None);
+            assert_eq!(
+                run_logged(&t.env, &gh, &input("Bash", json!({"command": command}))),
+                events("allow", "conditions_unavailable"),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_human_reviewer_without_target_is_denied() {
+        let t = test_env();
+        let gh = FnGh(|_: &[String]| None);
+        let tool = "mcp__plugin_github_github__update_pull_request";
+        for target in [
+            json!({"owner": "o", "repo": "r", "reviewers": ["alice"]}),
+            json!({"owner": "o", "pullNumber": 5, "reviewers": ["alice"]}),
+            json!({"repo": "r", "pullNumber": 5, "reviewers": ["alice"]}),
+        ] {
+            assert_eq!(
+                run_logged(&t.env, &gh, &input(tool, target.clone())),
+                events("deny", "reviewer_without_number"),
+                "{target}"
+            );
+        }
+        assert_eq!(
+            run_logged(
+                &t.env,
+                &gh,
+                &input(
+                    tool,
+                    json!({"owner": "o", "repo": "r", "pullNumber": 5, "reviewers": ["alice"]})
+                )
+            ),
+            events("allow", "conditions_unavailable")
+        );
+        assert_eq!(
+            run(&t.env, &gh, &input(tool, json!({"owner": "o", "repo": "r", "title": "x"}))),
+            None
+        );
     }
 
     #[test]
