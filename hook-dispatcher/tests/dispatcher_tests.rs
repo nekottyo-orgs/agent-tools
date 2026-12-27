@@ -1114,6 +1114,7 @@ fn missing_watch_does_not_select_first_run() {
             .env("HERDR_PANE_ID", "p1")
             .env("FRONTDESK_WATCH_GATE_RUN_INBOX", &stub)
             .env("FRONTDESK_WATCH_GATE_PGREP", probe)
+            .env("DECISION_INBOX_BIN", "false")
             .stdin(Stdio::from(std::fs::File::open(&input).unwrap()))
             .output()
             .unwrap();
@@ -1137,6 +1138,163 @@ fn missing_watch_does_not_select_first_run() {
 }
 
 #[test]
+fn frontdesk_gates_pass_only_registered_workers_in_the_same_pane() {
+    use std::process::{Command, Stdio};
+    let dir = std::env::temp_dir().join(format!("desk-session-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let status = dir.join("run-inbox.sh");
+    std::fs::write(&status, "echo '{\"run\":\"r1\"}'\n").unwrap();
+    let transcript = dir.join("t.jsonl");
+    std::fs::write(
+        &transcript,
+        concat!(
+            r#"{"type":"user","message":{"role":"user","content":"x"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"herdr agent prompt w1:p1 x"}}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let cue = |name: &str, body: &str| {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let listed = cue(
+        "cue-ok",
+        r#"[ "$*" = "session list --open-only" ] || exit 1
+echo '{"sessions":[{"role":"frontdesk","native_session_id":"desk"},{"role":"worker","native_session_id":"w"},{"role":"cue_worker","native_session_id":"cw"}]}'"#,
+    );
+    // 担当の一覧を出したうえで失敗する。終了コードを見ない判定なら通ってしまう
+    let failing = cue(
+        "cue-ng",
+        r#"echo '{"sessions":[{"role":"worker","native_session_id":"w"}]}'; exit 1"#,
+    );
+    let run = |module: &str, session: &str, cue: &std::path::Path| {
+        let input = dir.join("input");
+        std::fs::write(
+            &input,
+            format!(r#"{{"hook_event_name":"Stop","session_id":"{session}","transcript_path":{transcript:?}}}"#),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_hook-dispatcher"))
+            .args(["--event", "Stop", "--module", module])
+            .env("HOME", &dir)
+            .env("HERDR_PANE_ID", "p1")
+            .env("HERDR_RUNS_DIR", &dir)
+            .env("HOOK_LOG_FILE", dir.join("events.jsonl"))
+            .env("FRONTDESK_WATCH_GATE_RUN_INBOX", &status)
+            .env("FRONTDESK_WATCH_GATE_PGREP", "false")
+            .env("BOARD_UPDATE_GATE_RUN_INBOX", &status)
+            .env("DECISION_INBOX_BIN", cue)
+            .stdin(Stdio::from(std::fs::File::open(&input).unwrap()))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().contains("block")
+    };
+    let mut got = Vec::new();
+    for module in ["frontdesk-watch-gate", "board-update-gate"] {
+        for (session, cue) in [
+            ("desk", &listed),
+            ("w", &listed),
+            ("cw", &listed),
+            // 登録の無い session と、登録を引けないときは今までどおり差し戻す
+            ("unknown", &listed),
+            ("w", &failing),
+        ] {
+            got.push(run(module, session, cue));
+        }
+    }
+    let log = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(got, [true, false, false, true, true].repeat(2));
+    assert_eq!(log.matches("registered_worker").count(), 4, "{log}");
+}
+
+#[test]
+fn board_update_gate_reads_acks_as_the_front_desk_writes_them() {
+    use std::process::{Command, Stdio};
+    let dir = std::env::temp_dir().join(format!("board-ack-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let inbox = dir.join("run-inbox.sh");
+    std::fs::write(&inbox, "echo '{\"run\":\"r1\"}'\n").unwrap();
+    let inbox = inbox.display().to_string();
+    let new = dir.join("inbox/new").display().to_string();
+    let drift = "1-1798050064732471-drift-unknown-a.msg";
+    let info = "1-1798050064732471-info-w1:p1-a.msg";
+    let no_task = format!("判定: cur へ移動 1 件 [{drift}]\nperiodic: drift {drift}\ntask (from unknown): 無し。理由を書く");
+    let open_task = no_task.replace("無し。理由を書く", "t1 [worker] x");
+    let info_out = format!("判定: cur へ移動 1 件 [{info}]\ntask (from w1:p1): 無し。理由を書く");
+    let wrote = format!("判定: cur へ移動 1 件 [{info}]\ncue-task: {{\"id\":\"t\",\"title\":\"t\",\"created_at\":\"c\",\"updated_at\":\"u\"}}");
+    let blocked = |cmd: String, out: &str| {
+        let transcript = dir.join("t.jsonl");
+        std::fs::write(
+            &transcript,
+            [
+                r#"{"type":"user","message":{"role":"user","content":"x"}}"#.to_string(),
+                format!(r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"c1","name":"Bash","input":{{"command":{cmd:?}}}}}]}}}}"#),
+                format!(r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"c1","content":{out:?}}}]}}}}"#),
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let input = dir.join("input");
+        std::fs::write(
+            &input,
+            format!(r#"{{"hook_event_name":"Stop","session_id":"desk","transcript_path":{transcript:?}}}"#),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_hook-dispatcher"))
+            .args(["--event", "Stop", "--module", "board-update-gate"])
+            .env("HOME", &dir)
+            .env("HERDR_PANE_ID", "p1")
+            .env("HOOK_LOG_FILE", dir.join("events.jsonl"))
+            .env("BOARD_UPDATE_GATE_RUN_INBOX", &inbox)
+            .env("DECISION_INBOX_BIN", "false")
+            .stdin(Stdio::from(std::fs::File::open(&input).unwrap()))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().contains("block")
+    };
+    let ack = format!("'{inbox}' ack --run 'r1' --no-reply '停止 (人の操作) の通知' '{new}/{drift}'");
+    let cases = [
+        ("引用符と full path の ack", ack.clone(), no_task.as_str(), false),
+        ("cd を前置した ack", format!("cd '/r' && {ack}"), &no_task, false),
+        ("cd を前置した task の書き込み", format!("cd '/r' && '{inbox}' ack --run 'r1' --task-id t --result 'x' '{new}/{info}'"), &wrote, false),
+        ("= でつないだ引用符の値", format!("'{inbox}' ack --run r1 --task-id t --result='x y' '{new}/{info}'"), &wrote, false),
+        // ここから下は今までどおり差し戻す
+        ("task が残る通知", ack.clone(), &open_task, true),
+        ("担当の報告", ack.replace(drift, info), &info_out, true),
+        ("別の msg を移した出力", ack.replace("732471", "732472"), &no_task, true),
+        ("後ろに続く command", format!("{ack} && true"), &no_task, true),
+        ("cd の後に 2 つの command", format!("cd '/r' && true && {ack}"), &no_task, true),
+        ("相対 path の cd", format!("cd r && {ack}"), &no_task, true),
+        ("置換を含む cd", format!("cd \"/$(x)\" && {ack}"), &no_task, true),
+        ("バッククォートの置換を含む cd", format!("cd \"/`x`\" && {ack}"), &no_task, true),
+        ("&& 以外でつないだ cd", format!("cd '/r' || {ack}"), &no_task, true),
+        ("置換を含む理由", format!("'{inbox}' ack --run r1 --no-reply \"$(x)\" '{new}/{drift}'"), &no_task, true),
+        ("語の途中で開く引用符", format!("'{inbox}' ack --run r1 --no-reply a' >'$(true) '/d'/{drift}"), &no_task, true),
+        ("二重引用符の中の単一引用符", format!("'{inbox}' ack --run r1 --no-reply a\"'\"x' >'$(true) '/d'/{drift}"), &no_task, true),
+        ("エスケープした引用符", format!("'{inbox}' ack --run r1 --no-reply \\'' >'$(true) '/d'/{drift}"), &no_task, true),
+        ("$'' の中の引用符", format!("'{inbox}' ack --run r1 --no-reply $'\\''' >'$(true) '/d'/{drift}"), &no_task, true),
+        ("引用符の外の区切り", format!("'{inbox}' ack --run r1 --no-reply a' >'; true '/d'/{drift}"), &no_task, true),
+        ("task の書き込みに混ざる置換", format!("'{inbox}' ack --run r1 --task-id t --result a' >'$(true) '{new}/{info}'"), &wrote, true),
+        ("偽の script", format!("cd '/r' && {}", ack.replace(&inbox, "/x/run-inbox.sh")), &no_task, true),
+    ];
+    let got: Vec<_> = cases.iter().map(|(name, cmd, out, _)| (*name, blocked(cmd.clone(), out))).collect();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let want: Vec<_> = cases.iter().map(|(name, _, _, block)| (*name, *block)).collect();
+    assert_eq!(got, want);
+}
+
+#[test]
 fn kanban_stop_gate_counts_one_file_edited_via_old_and_new_paths_once() {
     use std::process::{Command, Stdio};
     let dir = std::env::temp_dir().join(format!("kanban-state-{}", std::process::id()));
@@ -1152,7 +1310,7 @@ fn kanban_stop_gate_counts_one_file_edited_via_old_and_new_paths_once() {
         format!(r#"{{"session_id":"s","transcript_path":{transcript:?}}}"#),
     )
     .unwrap();
-    let run = |paths: &[&str]| {
+    let run = |paths: &[&str], state_dir: Option<&str>| {
         let lines: String = paths
             .iter()
             .map(|p| {
@@ -1163,12 +1321,18 @@ fn kanban_stop_gate_counts_one_file_edited_via_old_and_new_paths_once() {
         std::fs::write(&transcript, lines).unwrap();
         // 差し戻しの記録が前の回から残ると同じ内容は黙るので、回ごとに repo root を分ける
         let root = dir.join(format!("repo{}-{}", paths.len(), paths[0].len()));
-        let out = Command::new(env!("CARGO_BIN_EXE_hook-dispatcher"))
-            .args(["--event", "Stop", "--module", "kanban-stop-gate"])
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hook-dispatcher"));
+        cmd.args(["--event", "Stop", "--module", "kanban-stop-gate"])
             .env("HOME", &dir)
             .env("HOOK_DISPATCHER_REPO_ROOT", root)
+            .env_remove("HERDR_ENV")
+            .env_remove("KANBAN_GATE_FP_DIR")
             .env_remove("KANBAN_GATE_KANBAN_DIR")
-            .env_remove("KANBAN_GATE_KANBAN_STATE_DIR")
+            .env_remove("KANBAN_GATE_KANBAN_STATE_DIR");
+        if let Some(state_dir) = state_dir {
+            cmd.env("KANBAN_GATE_KANBAN_STATE_DIR", dir.join(state_dir));
+        }
+        let out = cmd
             .stdin(Stdio::from(std::fs::File::open(&input).unwrap()))
             .output()
             .unwrap();
@@ -1176,7 +1340,15 @@ fn kanban_stop_gate_counts_one_file_edited_via_old_and_new_paths_once() {
         String::from_utf8(out.stdout).unwrap()
     };
     let (old, new) = (".agents/kanban/t.md", ".agents/state/kanban/t.md");
-    let outs = [run(&[old]), run(&[new]), run(&[old, new])];
+    let moved = "moved/kanban/t.md";
+    std::fs::create_dir_all(dir.join("moved/kanban")).unwrap();
+    std::fs::write(dir.join(moved), "## Todo\n- [ ] a\n").unwrap();
+    let outs = [
+        run(&[old], None),
+        run(&[new], None),
+        run(&[old, new], None),
+        run(&[moved], Some("moved/kanban")),
+    ];
     std::fs::remove_dir_all(&dir).unwrap();
     for out in outs {
         assert_eq!(out.matches("t.md").count(), 1, "{out}");

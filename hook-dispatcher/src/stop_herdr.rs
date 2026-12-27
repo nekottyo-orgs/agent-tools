@@ -736,6 +736,30 @@ pub(crate) fn contains_word(s: &str, word: &str) -> bool {
 // 3. board-update-gate
 // ---------------------------------------------------------------------------
 
+/// 窓口と同じ pane の環境変数を継いだ担当の session か。sessions 表で担当と分かるときだけ true にし、
+/// 登録が無いときや引けないときは false (窓口の差し戻しを落とさない)。
+/// 登録済みの窓口と session が違うことは条件にしない。窓口の行は入れ替わりの間に古いまま残る。
+fn is_registered_worker(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && run_cmd_timeout(
+            &env_or("DECISION_INBOX_BIN", "decision-inbox"),
+            &["session", "list", "--open-only"],
+            None,
+            Duration::from_secs(1),
+        )
+        .ok()
+        .filter(|o| o.status_code == Some(0))
+        .and_then(|o| parse_json_lenient(&o.stdout).ok())
+        .is_some_and(|v| {
+            v.get_array("sessions").is_some_and(|sessions| {
+                sessions.iter().any(|s| {
+                    s.get_str("native_session_id") == Some(session_id)
+                        && matches!(s.get_str("role"), Some("worker" | "cue_worker"))
+                })
+            })
+        })
+}
+
 pub struct BoardUpdateGate;
 
 impl HookModule for BoardUpdateGate {
@@ -842,6 +866,16 @@ impl HookModule for BoardUpdateGate {
                 }
                 if turn_verdict == BoardVerdict::Allow {
                     hook_log_event("board-update-gate", "Stop", "allow", "task_write", session_id);
+                    return Ok(ModuleOutput::Silent);
+                }
+                if is_registered_worker(session_id) {
+                    hook_log_event(
+                        "board-update-gate",
+                        "Stop",
+                        "allow",
+                        "registered_worker",
+                        session_id,
+                    );
                     return Ok(ModuleOutput::Silent);
                 }
                 hook_log_event(
@@ -1418,10 +1452,21 @@ fn shell_tokens(s: &str) -> Vec<String> {
             continue;
         }
         let start = i;
-        while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b';' | b'&' | b'|' | b'<' | b'>')
+        let mut quote = 0;
+        while i < b.len()
+            && (quote != 0
+                || (!b[i].is_ascii_whitespace() && !matches!(b[i], b';' | b'&' | b'|' | b'<' | b'>')))
         {
+            if b[i] == b'\\' && quote != b'\'' {
+                i += 1;
+            } else if quote == b[i] {
+                quote = 0;
+            } else if quote == 0 && matches!(b[i], b'\'' | b'"') {
+                quote = b[i];
+            }
             i += 1;
         }
+        i = i.min(b.len());
         tokens.push(s[start..i].to_string());
     }
     tokens
@@ -1542,7 +1587,7 @@ fn find_run_inbox_subcmd_pos(s: &str, subcmd: &str) -> Vec<usize> {
     let mut pos = 0;
     while let Some(rel) = s[pos..].find("run-inbox.sh") {
         let mut idx = pos + rel + "run-inbox.sh".len();
-        if s.as_bytes().get(idx) == Some(&b'"') {
+        if matches!(s.as_bytes().get(idx), Some(b'"' | b'\'')) {
             idx += 1;
         }
         let ws = s[idx..]
@@ -1590,7 +1635,8 @@ fn ack_targets(cmd: &str) -> Option<Vec<String>> {
         {
             continue;
         } else {
-            msgs.push(t.to_string());
+            // 窓口は msg を full path で渡し、run-inbox.sh は file 名で受領を報告する。照合は file 名でそろえる。
+            msgs.push(t.rsplit('/').next().unwrap_or(t).to_string());
         }
     }
     msgs.sort();
@@ -1603,18 +1649,29 @@ fn ack_targets(cmd: &str) -> Option<Vec<String>> {
     }
 }
 
+/// 先頭の `cd <絶対パス> &&` を外す。cwd を指定した呼び出しに実行側が付ける形で、正規パスの
+/// 判定は cwd に依存せず、cd が失敗すれば後ろの出力も出ないので、単独の呼び出しと同じに扱える。
+fn drop_leading_cd(raw: &mut Vec<String>) {
+    let literal_cd = matches!(raw.as_slice(), [cd, dir, sep, ..]
+        if cd == "cd" && sep == "&&" && dequote(dir).starts_with('/') && !dir.contains(['$', '`']));
+    if literal_cd {
+        raw.drain(..3);
+    }
+}
+
 fn is_ack_only(cmd: &str, home: &str, canonical: &[String]) -> bool {
     if cmd.contains('\n') {
         return false;
     }
-    let raw = shell_tokens(cmd);
+    let mut raw = shell_tokens(cmd);
+    drop_leading_cd(&mut raw);
     if raw.iter().any(|t| is_separator_tok(t)) {
         return false;
     }
-    if raw
-        .iter()
-        .any(|t| t.contains("$(") || t.contains('`') || t.contains(')'))
-    {
+    // $'…' の中の \' は shell_tokens が閉じ引用符と読むので、語ごと受け付けない
+    if raw.iter().any(|t| {
+        !t.starts_with('\'') && ["$(", "$'", "`", ")"].iter().any(|s| t.contains(s))
+    }) {
         return false;
     }
     let nr = drop_redirects(&raw);
@@ -1701,7 +1758,8 @@ fn is_inbox_task_call(cmd: &str, home: &str, canonical: &[String]) -> bool {
     if strip_quoted_spans(cmd).contains('\n') {
         return false;
     }
-    let raw = shell_tokens(cmd);
+    let mut raw = shell_tokens(cmd);
+    drop_leading_cd(&mut raw);
     if raw.iter().any(|t| is_separator_tok(t)) {
         return false;
     }
@@ -2115,6 +2173,16 @@ impl HookModule for FrontdeskWatchGate {
         }
 
         let candidates = runs.join(",");
+        if is_registered_worker(session_id) {
+            hook_log_event(
+                "frontdesk-watch-gate",
+                "Stop",
+                "allow",
+                &format!("registered_worker run={candidates}"),
+                session_id,
+            );
+            return Ok(ModuleOutput::Silent);
+        }
         let (state, summary) = if probe_failed {
             ("probe_failed", "受信待ちを pgrep で確認できない")
         } else {
