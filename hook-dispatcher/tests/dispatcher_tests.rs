@@ -1152,7 +1152,7 @@ fn kanban_stop_gate_counts_one_file_edited_via_old_and_new_paths_once() {
         format!(r#"{{"session_id":"s","transcript_path":{transcript:?}}}"#),
     )
     .unwrap();
-    let run = |paths: &[&str]| {
+    let run = |paths: &[&str], state_dir: Option<&str>| {
         let lines: String = paths
             .iter()
             .map(|p| {
@@ -1163,12 +1163,18 @@ fn kanban_stop_gate_counts_one_file_edited_via_old_and_new_paths_once() {
         std::fs::write(&transcript, lines).unwrap();
         // 差し戻しの記録が前の回から残ると同じ内容は黙るので、回ごとに repo root を分ける
         let root = dir.join(format!("repo{}-{}", paths.len(), paths[0].len()));
-        let out = Command::new(env!("CARGO_BIN_EXE_hook-dispatcher"))
-            .args(["--event", "Stop", "--module", "kanban-stop-gate"])
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hook-dispatcher"));
+        cmd.args(["--event", "Stop", "--module", "kanban-stop-gate"])
             .env("HOME", &dir)
             .env("HOOK_DISPATCHER_REPO_ROOT", root)
+            .env_remove("HERDR_ENV")
+            .env_remove("KANBAN_GATE_FP_DIR")
             .env_remove("KANBAN_GATE_KANBAN_DIR")
-            .env_remove("KANBAN_GATE_KANBAN_STATE_DIR")
+            .env_remove("KANBAN_GATE_KANBAN_STATE_DIR");
+        if let Some(state_dir) = state_dir {
+            cmd.env("KANBAN_GATE_KANBAN_STATE_DIR", dir.join(state_dir));
+        }
+        let out = cmd
             .stdin(Stdio::from(std::fs::File::open(&input).unwrap()))
             .output()
             .unwrap();
@@ -1176,7 +1182,15 @@ fn kanban_stop_gate_counts_one_file_edited_via_old_and_new_paths_once() {
         String::from_utf8(out.stdout).unwrap()
     };
     let (old, new) = (".agents/kanban/t.md", ".agents/state/kanban/t.md");
-    let outs = [run(&[old]), run(&[new]), run(&[old, new])];
+    let moved = "moved/kanban/t.md";
+    std::fs::create_dir_all(dir.join("moved/kanban")).unwrap();
+    std::fs::write(dir.join(moved), "## Todo\n- [ ] a\n").unwrap();
+    let outs = [
+        run(&[old], None),
+        run(&[new], None),
+        run(&[old, new], None),
+        run(&[moved], Some("moved/kanban")),
+    ];
     std::fs::remove_dir_all(&dir).unwrap();
     for out in outs {
         assert_eq!(out.matches("t.md").count(), 1, "{out}");
