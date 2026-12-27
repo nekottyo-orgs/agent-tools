@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.2.10](https://github.com/nekottyo-orgs/agent-tools/compare/bash-gates/v0.2.9...bash-gates/v0.2.10) - 2026-12-27
+
+### Changes
+- test(bash-gates): 子の異常終了の記録を固定する by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/183
+
 ## [v0.2.9](https://github.com/nekottyo-orgs/agent-tools/compare/bash-gates/v0.2.8...bash-gates/v0.2.9) - 2026-12-26
 
 ### Changes
