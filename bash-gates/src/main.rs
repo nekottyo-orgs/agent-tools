@@ -24,7 +24,7 @@
 //   BASH_GATES_DIR       子 hook の置き場 (既定はこのバイナリから見た hooks/)
 //   BASH_GATES_MANIFEST  manifest (hooks-registration.json) のパス
 //   BASH_GATES_FRESH     設定されていれば source との新旧比較を飛ばす (bash-gates.sh がビルド直後に 1 を付ける)
-//   HOOK_LOG_FILE        子の異常終了を記録する hook-events.jsonl のパス
+//   HOOK_LOG_FILE        子の起動失敗・timeout・signal 終了を記録する hook-events.jsonl のパス
 //
 // 終了コード: 0。判定は stdout の JSON で返す。stale で bash-gates.sh へ exec したときは、その終了コード。
 
