@@ -1114,6 +1114,7 @@ fn missing_watch_does_not_select_first_run() {
             .env("HERDR_PANE_ID", "p1")
             .env("FRONTDESK_WATCH_GATE_RUN_INBOX", &stub)
             .env("FRONTDESK_WATCH_GATE_PGREP", probe)
+            .env("DECISION_INBOX_BIN", "false")
             .stdin(Stdio::from(std::fs::File::open(&input).unwrap()))
             .output()
             .unwrap();
@@ -1134,6 +1135,80 @@ fn missing_watch_does_not_select_first_run() {
             && !text.contains("watch --run old"),
         "{text}"
     );
+}
+
+#[test]
+fn frontdesk_gates_pass_only_registered_workers_in_the_same_pane() {
+    use std::process::{Command, Stdio};
+    let dir = std::env::temp_dir().join(format!("desk-session-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let status = dir.join("run-inbox.sh");
+    std::fs::write(&status, "echo '{\"run\":\"r1\"}'\n").unwrap();
+    let transcript = dir.join("t.jsonl");
+    std::fs::write(
+        &transcript,
+        concat!(
+            r#"{"type":"user","message":{"role":"user","content":"x"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"herdr agent prompt w1:p1 x"}}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let cue = |name: &str, body: &str| {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let listed = cue(
+        "cue-ok",
+        r#"[ "$*" = "session list --open-only" ] || exit 1
+echo '{"sessions":[{"role":"frontdesk","native_session_id":"desk"},{"role":"worker","native_session_id":"w"},{"role":"cue_worker","native_session_id":"cw"}]}'"#,
+    );
+    let failing = cue("cue-ng", "exit 1");
+    let run = |module: &str, session: &str, cue: &std::path::Path| {
+        let input = dir.join("input");
+        std::fs::write(
+            &input,
+            format!(r#"{{"hook_event_name":"Stop","session_id":"{session}","transcript_path":{transcript:?}}}"#),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_hook-dispatcher"))
+            .args(["--event", "Stop", "--module", module])
+            .env("HOME", &dir)
+            .env("HERDR_PANE_ID", "p1")
+            .env("HERDR_RUNS_DIR", &dir)
+            .env("HOOK_LOG_FILE", dir.join("events.jsonl"))
+            .env("FRONTDESK_WATCH_GATE_RUN_INBOX", &status)
+            .env("FRONTDESK_WATCH_GATE_PGREP", "false")
+            .env("BOARD_UPDATE_GATE_RUN_INBOX", &status)
+            .env("DECISION_INBOX_BIN", cue)
+            .stdin(Stdio::from(std::fs::File::open(&input).unwrap()))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().contains("block")
+    };
+    let mut got = Vec::new();
+    for module in ["frontdesk-watch-gate", "board-update-gate"] {
+        for (session, cue) in [
+            ("desk", &listed),
+            ("w", &listed),
+            ("cw", &listed),
+            // 登録の無い session と、登録を引けないときは今までどおり差し戻す
+            ("unknown", &listed),
+            ("w", &failing),
+        ] {
+            got.push(run(module, session, cue));
+        }
+    }
+    let log = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(got, [true, false, false, true, true].repeat(2));
+    assert_eq!(log.matches("registered_worker").count(), 4, "{log}");
 }
 
 #[test]

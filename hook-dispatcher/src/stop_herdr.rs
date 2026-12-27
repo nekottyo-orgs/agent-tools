@@ -736,6 +736,30 @@ pub(crate) fn contains_word(s: &str, word: &str) -> bool {
 // 3. board-update-gate
 // ---------------------------------------------------------------------------
 
+/// 窓口と同じ pane の環境変数を継いだ担当の session か。sessions 表で担当と分かるときだけ true にし、
+/// 登録が無いときや引けないときは false (窓口の差し戻しを落とさない)。
+/// 登録済みの窓口と session が違うことは条件にしない。窓口の行は入れ替わりの間に古いまま残る。
+fn is_registered_worker(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && run_cmd_timeout(
+            &env_or("DECISION_INBOX_BIN", "decision-inbox"),
+            &["session", "list", "--open-only"],
+            None,
+            Duration::from_secs(1),
+        )
+        .ok()
+        .filter(|o| o.status_code == Some(0))
+        .and_then(|o| parse_json_lenient(&o.stdout).ok())
+        .is_some_and(|v| {
+            v.get_array("sessions").is_some_and(|sessions| {
+                sessions.iter().any(|s| {
+                    s.get_str("native_session_id") == Some(session_id)
+                        && matches!(s.get_str("role"), Some("worker" | "cue_worker"))
+                })
+            })
+        })
+}
+
 pub struct BoardUpdateGate;
 
 impl HookModule for BoardUpdateGate {
@@ -842,6 +866,16 @@ impl HookModule for BoardUpdateGate {
                 }
                 if turn_verdict == BoardVerdict::Allow {
                     hook_log_event("board-update-gate", "Stop", "allow", "task_write", session_id);
+                    return Ok(ModuleOutput::Silent);
+                }
+                if is_registered_worker(session_id) {
+                    hook_log_event(
+                        "board-update-gate",
+                        "Stop",
+                        "allow",
+                        "registered_worker",
+                        session_id,
+                    );
                     return Ok(ModuleOutput::Silent);
                 }
                 hook_log_event(
@@ -2115,6 +2149,16 @@ impl HookModule for FrontdeskWatchGate {
         }
 
         let candidates = runs.join(",");
+        if is_registered_worker(session_id) {
+            hook_log_event(
+                "frontdesk-watch-gate",
+                "Stop",
+                "allow",
+                &format!("registered_worker run={candidates}"),
+                session_id,
+            );
+            return Ok(ModuleOutput::Silent);
+        }
         let (state, summary) = if probe_failed {
             ("probe_failed", "受信待ちを pgrep で確認できない")
         } else {
