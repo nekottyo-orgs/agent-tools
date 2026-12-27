@@ -94,11 +94,12 @@ Bash の PreToolUse gate 群を 1 つのプロセス `bash-gates` で受ける�
 
 ### 環境変数
 
-テストを隔離するために、次の 3 つを読む。
+テストを隔離するために、次の 4 つを読む。
 
 - `BASH_GATES_DIR`: 子の hook の置き場
 - `BASH_GATES_MANIFEST`: manifest の path
 - `BASH_GATES_FRESH`: 設定されていれば source との新旧の比較を飛ばす
+- `HOOK_LOG_FILE`: 子の異常終了を記録する hook-events.jsonl の path
 
 ### 検証
 

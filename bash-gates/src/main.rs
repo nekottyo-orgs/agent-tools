@@ -24,6 +24,7 @@
 //   BASH_GATES_DIR       子 hook の置き場 (既定はこのバイナリから見た hooks/)
 //   BASH_GATES_MANIFEST  manifest (hooks-registration.json) のパス
 //   BASH_GATES_FRESH     設定されていれば source との新旧比較を飛ばす (bash-gates.sh がビルド直後に 1 を付ける)
+//   HOOK_LOG_FILE        子の異常終了を記録する hook-events.jsonl のパス
 //
 // 終了コード: 0。判定は stdout の JSON で返す。stale で bash-gates.sh へ exec したときは、その終了コード。
 
@@ -6371,7 +6372,8 @@ mod tests {
             .collect();
 
         let root_path = root.path().to_path_buf();
-        let outcomes = run_children_with(&hooks, &tmp, &stdin_path, &entries, Duration::from_millis(300), |i, task| {
+        let mut logged: Vec<(String, String, String, String)> = Vec::new();
+        let outcomes = run_children_with_log(&hooks, &tmp, &stdin_path, &entries, Duration::from_millis(300), |i, task| {
             if i == 1 {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let ready = |name: &str| {
@@ -6386,13 +6388,18 @@ mod tests {
                 return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "simulated thread limit"));
             }
             std::thread::Builder::new().spawn(task)
-        });
+        }, |h, ev, d, r, _sid| logged.push((h.into(), ev.into(), d.into(), r.into())));
 
         let denied = outcomes.iter().flatten().any(|o| {
             o.decision.as_deref() == Some("deny") && o.reason.contains("監視スレッドを起動できない")
         });
         assert!(denied, "thread spawn 失敗時は deny を返すべき");
         assert!(!root.path().join("c.pid").exists(), "失敗後の子は起動されないべき");
+        assert_eq!(
+            logged,
+            [("b".into(), "PreToolUse".into(), "deny".into(), "monitor_spawn_failed".into())],
+            "監視スレッドを起動できなかった子だけを 1 行記録すべき"
+        );
 
         for name in ["a", "b"] {
             let pid: libc::pid_t = fs::read_to_string(root.path().join(format!("{name}.pid")))
