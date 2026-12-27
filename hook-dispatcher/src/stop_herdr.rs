@@ -1475,13 +1475,14 @@ fn shell_tokens(s: &str) -> Vec<String> {
 fn match_redirect(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     let mut pos = 0;
-    if b.first() == Some(&b'&') {
+    // シェルが 1 語と読むのは `&>` だけで、`&2>` や `&<` の `&` は区切り
+    if s.starts_with("&>") {
         pos += 1;
     }
     while pos < b.len() && b[pos].is_ascii_digit() {
         pos += 1;
     }
-    // Note: if only '&' or digits without '>'/'<', not a redirect
+    // Note: if only digits without '>'/'<', not a redirect
     let rest = &s[pos..];
     for op in ["<<<", "<<", ">>", "<>", ">|", "<&", ">&", ">", "<"] {
         if rest.starts_with(op) {
@@ -1672,7 +1673,7 @@ fn is_plain_command(cmd: &str) -> bool {
                     quote = 0;
                 }
             }
-            (0, b'\\') if next == b'\n' => return false,
+            (_, b'\\') if next == b'\n' => return false,
             (_, b'\\') => i += 1,
             (_, b'`') => return false,
             (0, b'$') if matches!(next, b'\'' | b'"') => return false,
@@ -2794,6 +2795,54 @@ impl HookModule for WorkerInboxStop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 単独の受領と読んだ command を bash に実行させ、後ろの command (MARK) が動かないことを確かめる。
+    /// 区切り方の一致は読解だけでは漏れたので、生成した入力で実シェルと照合する。
+    #[test]
+    fn accepted_acks_run_no_other_command_in_bash() {
+        const PARTS: [&str; 31] = [
+            "'", "\"", "\\", "$", "(", ")", "{", "}", "`", "#", " ", "\n", "&", ">", "<", "2", "x", "\\\n", "[",
+            "${HOME}/", "; MARK ", "& MARK ", "\nMARK ", "(echo \"'\")", "\"$\\\n(echo \"'\")\"",
+            "a\"${x-\"'\"}\"", "$'\\''", "$(MARK)", "<(MARK)", "`MARK`", "; MARK \\'",
+        ];
+        let canonical = ["/r/run-inbox.sh".to_string()];
+        let mut seed: u64 = 1;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let mut cmds = Vec::new();
+        for _ in 0..400_000 {
+            let mut body = String::new();
+            for _ in 0..=next(9) {
+                body.push_str(PARTS[next(PARTS.len())]);
+            }
+            let cmd = format!("/r/run-inbox.sh ack --task-id t --result {body} '/m'");
+            if body.contains("MARK")
+                && (is_inbox_task_call(&cmd, "/h", &canonical) || is_ack_only(&cmd, "/h", &canonical))
+            {
+                cmds.push(cmd);
+            }
+        }
+        assert!(cmds.len() > 1000, "照合した入力が少なすぎる: {}", cmds.len());
+        // 照合が動いていれば、この 1 件だけが検出される
+        cmds.push("MARK".to_string());
+        let dir = std::env::temp_dir().join(format!("ack-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cmds"), cmds.join("\0") + "\0").unwrap();
+        let script = r#"function /r/run-inbox.sh { :; }
+            MARK() { printf '%s\0' "$c" >&9; }
+            while IFS= read -r -d '' c <&8; do (eval "$c"; wait) </dev/null >/dev/null 2>&1; done 8<cmds 9>hits"#;
+        std::process::Command::new("bash")
+            .args(["--norc", "--noprofile", "-c", script])
+            .current_dir(&dir)
+            .env("HOME", "/h")
+            .status()
+            .unwrap();
+        let hits = std::fs::read_to_string(dir.join("hits")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(hits.split_terminator('\0').collect::<Vec<_>>(), ["MARK"]);
+    }
 
     #[test]
     fn has_cue_ref_in_message_handles_multibyte_boundaries_without_panic() {

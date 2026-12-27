@@ -1269,6 +1269,8 @@ fn board_update_gate_reads_acks_as_the_front_desk_writes_them() {
         ("cd を前置した ack", format!("cd '/r' && {ack}"), &no_task, false),
         ("cd を前置した task の書き込み", format!("cd '/r' && '{inbox}' ack --run 'r1' --task-id t --result 'x' '{new}/{info}'"), &wrote, false),
         ("= でつないだ引用符の値", format!("'{inbox}' ack --run r1 --task-id t --result='x y' --remaining PR#1 '{new}/{info}'"), &wrote, false),
+        ("二重引用符の中の括弧", format!("'{inbox}' ack --run r1 --no-reply \"停止 (人の操作)\" '{new}/{drift}'"), &no_task, false),
+        ("${HOME}/ の展開", format!("'{inbox}' ack --run r1 --task-id t --result \"${{HOME}}/x\" '{new}/{info}'"), &wrote, false),
         // ここから下は今までどおり差し戻す
         ("task が残る通知", ack.clone(), &open_task, true),
         ("担当の報告", ack.replace(drift, info), &info_out, true),
