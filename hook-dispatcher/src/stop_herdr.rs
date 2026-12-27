@@ -1452,10 +1452,21 @@ fn shell_tokens(s: &str) -> Vec<String> {
             continue;
         }
         let start = i;
-        while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b';' | b'&' | b'|' | b'<' | b'>')
+        let mut quote = 0;
+        while i < b.len()
+            && (quote != 0
+                || (!b[i].is_ascii_whitespace() && !matches!(b[i], b';' | b'&' | b'|' | b'<' | b'>')))
         {
+            if b[i] == b'\\' && quote != b'\'' {
+                i += 1;
+            } else if quote == b[i] {
+                quote = 0;
+            } else if quote == 0 && matches!(b[i], b'\'' | b'"') {
+                quote = b[i];
+            }
             i += 1;
         }
+        i = i.min(b.len());
         tokens.push(s[start..i].to_string());
     }
     tokens
@@ -1657,17 +1668,10 @@ fn is_ack_only(cmd: &str, home: &str, canonical: &[String]) -> bool {
     if raw.iter().any(|t| is_separator_tok(t)) {
         return false;
     }
-    // 語の途中で開く引用符は shell_tokens が追わず、後ろの置換を引用符の中と読み違える
+    // $'…' の中の \' は shell_tokens が閉じ引用符と読むので、語ごと受け付けない
     if raw.iter().any(|t| {
-        !t.starts_with(['\'', '"'])
-            && ['\'', '"'].iter().any(|q| t.matches(*q).count() % 2 == 1)
+        !t.starts_with('\'') && ["$(", "$'", "`", ")"].iter().any(|s| t.contains(s))
     }) {
-        return false;
-    }
-    if raw
-        .iter()
-        .any(|t| !t.starts_with('\'') && (t.contains("$(") || t.contains('`') || t.contains(')')))
-    {
         return false;
     }
     let nr = drop_redirects(&raw);
