@@ -5464,7 +5464,6 @@ fn run_children(hooks: &Path, tmp: &Path, stdin_path: &Path, picked: &[Entry]) -
     )
 }
 
-#[cfg(test)]
 fn run_children_with_log<S, L>(
     hooks: &Path,
     tmp: &Path,
