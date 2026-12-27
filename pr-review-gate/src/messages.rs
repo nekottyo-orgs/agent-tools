@@ -57,10 +57,11 @@ pub fn merge_unpinned(repo: &str, number: &str) -> String {
     )
 }
 
-pub const REVIEWER_WITHOUT_NUMBER: &str = "人間の reviewer を足す PR の番号か repo を読めず (変数のまま、GH_REPO での指定など)、レビュー可能かを確かめられない。
+pub const REVIEWER_WITHOUT_NUMBER: &str = "人間の reviewer を足す PR の番号か repo を読めず (変数のまま、GH_REPO や GH_HOST での指定、同じコマンドに cd か pushd があって -R も PR の URL も無いなど)、レビュー可能かを確かめられない。
 
 対処:
-  - gh pr edit <番号> -R <owner>/<repo> --add-reviewer <人> のように、番号と -R を文字で書いて再実行する。
+  - GH_HOST と GH_REPO の指定があれば外し、gh pr edit <番号> -R <owner>/<repo> --add-reviewer <人> のように、番号と -R を文字で書いて再実行する (github.com 以外は -R <host>/<owner>/<repo>)。PR の URL でもよい。
+  - MCP の update_pull_request では、owner、repo、pullNumber をすべて渡す。
   - Copilot にレビューを依頼するだけなら止まらない (--add-reviewer @copilot)。
   - ユーザーが明示的に許可した場合に限り、コマンド先頭に REVIEW_REQUEST_OK=1 を付けて再実行してよい。
 決定の経緯: adr/093-pr-review-request-gate.md";
