@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.1.6](https://github.com/nekottyo-orgs/agent-tools/compare/pr-review-gate/v0.1.5...pr-review-gate/v0.1.6) - 2026-12-27
+
+### Changes
+- fix(pr-review-gate): reviewer を足す PR を確かめられない経路を塞ぐ by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/182
+
 ## [v0.1.5](https://github.com/nekottyo-orgs/agent-tools/compare/pr-review-gate/v0.1.4...pr-review-gate/v0.1.5) - 2026-12-26
 
 ### Changes
