@@ -1657,6 +1657,13 @@ fn is_ack_only(cmd: &str, home: &str, canonical: &[String]) -> bool {
     if raw.iter().any(|t| is_separator_tok(t)) {
         return false;
     }
+    // 語の途中で開く引用符は shell_tokens が追わず、後ろの置換を引用符の中と読み違える
+    if raw.iter().any(|t| {
+        !t.starts_with(['\'', '"'])
+            && ['\'', '"'].iter().any(|q| t.matches(*q).count() % 2 == 1)
+    }) {
+        return false;
+    }
     if raw
         .iter()
         .any(|t| !t.starts_with('\'') && (t.contains("$(") || t.contains('`') || t.contains(')')))

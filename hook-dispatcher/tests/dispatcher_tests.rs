@@ -1276,6 +1276,10 @@ fn board_update_gate_reads_acks_as_the_front_desk_writes_them() {
         ("cd の後に 2 つの command", format!("cd '/r' && true && {ack}"), &no_task, true),
         ("相対 path の cd", format!("cd r && {ack}"), &no_task, true),
         ("置換を含む cd", format!("cd \"/$(x)\" && {ack}"), &no_task, true),
+        ("バッククォートの置換を含む cd", format!("cd \"/`x`\" && {ack}"), &no_task, true),
+        ("&& 以外でつないだ cd", format!("cd '/r' || {ack}"), &no_task, true),
+        ("置換を含む理由", format!("'{inbox}' ack --run r1 --no-reply \"$(x)\" '{new}/{drift}'"), &no_task, true),
+        ("語の途中で開く引用符", format!("'{inbox}' ack --run r1 --no-reply a' >'$(true) '/d'/{drift}"), &no_task, true),
         ("偽の script", format!("cd '/r' && {}", ack.replace(&inbox, "/x/run-inbox.sh")), &no_task, true),
     ];
     let got: Vec<_> = cases.iter().map(|(name, cmd, out, _)| (*name, blocked(cmd.clone(), out))).collect();
