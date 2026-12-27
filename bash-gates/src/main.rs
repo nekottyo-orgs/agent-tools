@@ -5465,20 +5465,6 @@ fn run_children(hooks: &Path, tmp: &Path, stdin_path: &Path, picked: &[Entry]) -
 }
 
 #[cfg(test)]
-fn run_children_with<S>(
-    hooks: &Path,
-    tmp: &Path,
-    stdin_path: &Path,
-    picked: &[Entry],
-    reap_grace: Duration,
-    spawn_thread: S,
-) -> Vec<Option<Outcome>>
-where
-    S: FnMut(usize, Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
-{
-    run_children_with_log(hooks, tmp, stdin_path, picked, reap_grace, spawn_thread, |_, _, _, _, _| {})
-}
-
 fn run_children_with_log<S, L>(
     hooks: &Path,
     tmp: &Path,
@@ -6356,7 +6342,8 @@ mod tests {
             fs::set_permissions(&script, perms).unwrap();
         }
 
-        let entries: Vec<Entry> = ["a.sh", "b.sh", "c.sh"]
+        // missing.sh は作らない。監視スレッドの失敗より前にあった起動失敗の記録も確かめる
+        let entries: Vec<Entry> = ["missing.sh", "a.sh", "b.sh", "c.sh"]
             .iter()
             .map(|c| Entry {
                 command: (*c).into(),
@@ -6374,7 +6361,7 @@ mod tests {
         let root_path = root.path().to_path_buf();
         let mut logged: Vec<(String, String, String, String)> = Vec::new();
         let outcomes = run_children_with_log(&hooks, &tmp, &stdin_path, &entries, Duration::from_millis(300), |i, task| {
-            if i == 1 {
+            if i == 2 {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let ready = |name: &str| {
                     fs::read_to_string(root_path.join(format!("{name}.pid")))
@@ -6397,8 +6384,11 @@ mod tests {
         assert!(!root.path().join("c.pid").exists(), "失敗後の子は起動されないべき");
         assert_eq!(
             logged,
-            [("b".into(), "PreToolUse".into(), "deny".into(), "monitor_spawn_failed".into())],
-            "監視スレッドを起動できなかった子だけを 1 行記録すべき"
+            [
+                ("missing".into(), "PreToolUse".into(), "deny".into(), "spawn_failed".into()),
+                ("b".into(), "PreToolUse".into(), "deny".into(), "monitor_spawn_failed".into()),
+            ],
+            "起動できなかった子と、監視スレッドを起動できなかった子を 1 行ずつ記録すべき"
         );
 
         for name in ["a", "b"] {
