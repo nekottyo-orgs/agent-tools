@@ -1974,6 +1974,18 @@ assert_eq "slow" "$(jq -r '.hook' <<<"$rec")" "11d. hook 名が slow"
 assert_eq "allow" "$(jq -r '.decision' <<<"$rec")" "11d. fail_open の decision が allow"
 assert_eq "timeout:1s" "$(jq -r '.reason' <<<"$rec")" "11d. reason が timeout:1s"
 
+# 11d-2. signal 終了 (fail_open): allow (空出力) かつ decision=allow でちょうど 1 行記録
+reset; echo "TERM" >"$CTL/a.sig"
+before="$(log_lines)"
+out="$(BASH_GATES_MANIFEST="$TMP_ROOT/open.json" run_sid 'git status' 'opensig123')"
+after="$(log_lines)"
+assert_empty "$out" "11d-2. signal 終了 (fail_open) は allow (空出力)"
+assert_eq 1 "$((after - before))" "11d-2. fail_open の signal 終了でも hook-events.jsonl がちょうど 1 行増える"
+rec="$(tail -1 "$HOOK_LOG")"
+assert_eq "a" "$(jq -r '.hook' <<<"$rec")" "11d-2. hook 名が a"
+assert_eq "allow" "$(jq -r '.decision' <<<"$rec")" "11d-2. fail_open の decision が allow"
+assert_eq "signal:15" "$(jq -r '.reason' <<<"$rec")" "11d-2. reason が signal:15"
+
 # 11e. 境界値: timeout (1秒) 直前で終了する子は採用され、異常記録は 0 行増
 reset; echo 0.4 >"$CTL/slow.sleep"; decision slow deny "ギリギリ完了"
 before="$(log_lines)"

@@ -24,6 +24,7 @@
 //   BASH_GATES_DIR       子 hook の置き場 (既定はこのバイナリから見た hooks/)
 //   BASH_GATES_MANIFEST  manifest (hooks-registration.json) のパス
 //   BASH_GATES_FRESH     設定されていれば source との新旧比較を飛ばす (bash-gates.sh がビルド直後に 1 を付ける)
+//   HOOK_LOG_FILE        子の起動失敗・timeout・signal 終了を記録する hook-events.jsonl のパス
 //
 // 終了コード: 0。判定は stdout の JSON で返す。stale で bash-gates.sh へ exec したときは、その終了コード。
 
@@ -5463,21 +5464,6 @@ fn run_children(hooks: &Path, tmp: &Path, stdin_path: &Path, picked: &[Entry]) -
     )
 }
 
-#[cfg(test)]
-fn run_children_with<S>(
-    hooks: &Path,
-    tmp: &Path,
-    stdin_path: &Path,
-    picked: &[Entry],
-    reap_grace: Duration,
-    spawn_thread: S,
-) -> Vec<Option<Outcome>>
-where
-    S: FnMut(usize, Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
-{
-    run_children_with_log(hooks, tmp, stdin_path, picked, reap_grace, spawn_thread, |_, _, _, _, _| {})
-}
-
 fn run_children_with_log<S, L>(
     hooks: &Path,
     tmp: &Path,
@@ -6355,7 +6341,8 @@ mod tests {
             fs::set_permissions(&script, perms).unwrap();
         }
 
-        let entries: Vec<Entry> = ["a.sh", "b.sh", "c.sh"]
+        // missing.sh は作らない。監視スレッドの失敗より前にあった起動失敗の記録も確かめる
+        let entries: Vec<Entry> = ["missing.sh", "a.sh", "b.sh", "c.sh"]
             .iter()
             .map(|c| Entry {
                 command: (*c).into(),
@@ -6371,8 +6358,9 @@ mod tests {
             .collect();
 
         let root_path = root.path().to_path_buf();
-        let outcomes = run_children_with(&hooks, &tmp, &stdin_path, &entries, Duration::from_millis(300), |i, task| {
-            if i == 1 {
+        let mut logged: Vec<(String, String, String, String)> = Vec::new();
+        let outcomes = run_children_with_log(&hooks, &tmp, &stdin_path, &entries, Duration::from_millis(300), |i, task| {
+            if i == 2 {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let ready = |name: &str| {
                     fs::read_to_string(root_path.join(format!("{name}.pid")))
@@ -6386,13 +6374,21 @@ mod tests {
                 return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "simulated thread limit"));
             }
             std::thread::Builder::new().spawn(task)
-        });
+        }, |h, ev, d, r, _sid| logged.push((h.into(), ev.into(), d.into(), r.into())));
 
         let denied = outcomes.iter().flatten().any(|o| {
             o.decision.as_deref() == Some("deny") && o.reason.contains("監視スレッドを起動できない")
         });
         assert!(denied, "thread spawn 失敗時は deny を返すべき");
         assert!(!root.path().join("c.pid").exists(), "失敗後の子は起動されないべき");
+        assert_eq!(
+            logged,
+            [
+                ("missing".into(), "PreToolUse".into(), "deny".into(), "spawn_failed".into()),
+                ("b".into(), "PreToolUse".into(), "deny".into(), "monitor_spawn_failed".into()),
+            ],
+            "起動できなかった子と、監視スレッドを起動できなかった子を 1 行ずつ記録すべき"
+        );
 
         for name in ["a", "b"] {
             let pid: libc::pid_t = fs::read_to_string(root.path().join(format!("{name}.pid")))
