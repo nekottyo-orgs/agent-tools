@@ -1361,3 +1361,61 @@ fn kanban_stop_gate_counts_one_file_edited_via_old_and_new_paths_once() {
         assert_eq!(out.matches("t.md").count(), 1, "{out}");
     }
 }
+
+#[test]
+fn run_inbox_timeout_is_recorded_by_every_gate_that_asks() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let dir = std::env::temp_dir().join(format!("run-inbox-timeout-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let inbox = dir.join("run-inbox.sh");
+    std::fs::write(&inbox, "exec sleep 10\n").unwrap();
+    let transcript = dir.join("t.jsonl");
+    // watch-escalation-gate は監視の通知で起きた turn でしか窓口を確かめない
+    std::fs::write(
+        &transcript,
+        concat!(
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"<command-message>watch-my-pr-reviews</command-message>\\n<command-name>/watch-my-pr-reviews</command-name>\"}}\n",
+            "{\"type\":\"user\",\"origin\":{\"kind\":\"task-notification\"},\"timestamp\":\"2026-12-17T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"<task-notification>\\n<task-id>b1</task-id>\\n<summary>Monitor event: \\\"x\\\"</summary>\"}}\n",
+        ),
+    )
+    .unwrap();
+    let payload = format!(
+        r#"{{"hook_event_name":"Stop","session_id":"s1","transcript_path":{transcript:?},"stop_hook_active":false,"last_assistant_message":"これでよいですか？"}}"#
+    );
+    let gates = [
+        ("cue-question-gate", "CUE_QUESTION_GATE_RUN_INBOX"),
+        ("board-update-gate", "BOARD_UPDATE_GATE_RUN_INBOX"),
+        ("frontdesk-watch-gate", "FRONTDESK_WATCH_GATE_RUN_INBOX"),
+        ("watch-escalation-gate", "WATCH_ESCALATION_GATE_RUN_INBOX"),
+    ];
+    // 各 gate が時間切れまで待つので、同時に起動する
+    let children: Vec<_> = gates
+        .iter()
+        .map(|(gate, var)| {
+            let log = dir.join(format!("{gate}.jsonl"));
+            let mut child = Command::new(env!("CARGO_BIN_EXE_hook-dispatcher"))
+                .args(["--event", "Stop", "--module", gate])
+                .env("HOME", &dir)
+                .env("HERDR_PANE_ID", "p1")
+                .env(var, &inbox)
+                .env("HOOK_LOG_FILE", &log)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+            (*gate, log, child)
+        })
+        .collect();
+    for (gate, log, child) in children {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{gate}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("block"), "{gate}");
+        let log = std::fs::read_to_string(log).unwrap_or_default();
+        assert!(log.contains(&format!(r#""hook":"{gate}","event":"Stop","decision":"skip","reason":"run_inbox_timeout""#)), "{gate}: {log}");
+        assert_eq!(log.lines().count(), 1, "{gate}: {log}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -4,7 +4,7 @@ use crate::common::{
     body_lines, codex_stop_turn, codex_watch_blocks, env_non_empty, env_or, escape_posix_ere,
     find_executable, first_jsonl_object, home_dir, is_claude_sdk_cli, is_safe_path_component,
     message_text_of, posix_cksum, question_matches,
-    repo_root, run_cmd_timeout, utc_now_secs, CodexTurnCheck, QuestionMode,
+    repo_root, run_cmd_timeout, utc_now_secs, CmdOutput, CodexTurnCheck, QuestionMode,
 };
 use crate::hook_log::hook_log_event;
 use crate::json::{parse_json_lenient, JsonValue};
@@ -21,6 +21,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+
+/// 窓口かどうかを run-inbox.sh に聞く。起動失敗と時間切れは None で、呼び出し元は通す。
+/// 時間切れは差し戻しを取りこぼしうるので記録する (件数には差し戻し対象でない turn と窓口でない pane も含む)。
+fn ask_run_inbox(hook: &str, session_id: &str, args: &[&str]) -> Option<CmdOutput> {
+    let out = run_cmd_timeout("bash", args, None, Duration::from_secs(3)).ok()?;
+    if out.timed_out {
+        hook_log_event(hook, "Stop", "skip", "run_inbox_timeout", session_id);
+        return None;
+    }
+    Some(out)
+}
 
 // ---------------------------------------------------------------------------
 // 1. kanban-stop-gate
@@ -573,7 +584,7 @@ impl HookModule for CueQuestionGate {
         if !Path::new(&run_inbox).is_file() {
             return Ok(ModuleOutput::Silent);
         }
-        let Ok(st) = run_cmd_timeout("bash", &[&run_inbox, "status"], None, Duration::from_secs(3))
+        let Some(st) = ask_run_inbox("cue-question-gate", session_id, &[&run_inbox, "status"])
         else {
             return Ok(ModuleOutput::Silent);
         };
@@ -815,7 +826,7 @@ impl HookModule for BoardUpdateGate {
             CodexTurnCheck::Ignore | CodexTurnCheck::Unverified => return Ok(ModuleOutput::Silent),
         };
 
-        let Ok(st) = run_cmd_timeout("bash", &[&run_inbox, "status"], None, Duration::from_secs(3))
+        let Some(st) = ask_run_inbox("board-update-gate", session_id, &[&run_inbox, "status"])
         else {
             return Ok(ModuleOutput::Silent);
         };
@@ -1984,11 +1995,10 @@ impl HookModule for FrontdeskWatchGate {
             return Ok(ModuleOutput::Silent);
         }
 
-        let Ok(st) = run_cmd_timeout(
-            "bash",
+        let Some(st) = ask_run_inbox(
+            "frontdesk-watch-gate",
+            session_id,
             &[&run_inbox, "status", "--json"],
-            None,
-            Duration::from_secs(3),
         ) else {
             return Ok(ModuleOutput::Silent);
         };
@@ -2366,7 +2376,8 @@ impl HookModule for WatchEscalationGate {
         if !Path::new(&run_inbox).is_file() {
             return Ok(ModuleOutput::Silent);
         }
-        let Ok(act) = run_cmd_timeout("bash", &[&run_inbox, "active"], None, Duration::from_secs(3))
+        let Some(act) =
+            ask_run_inbox("watch-escalation-gate", session_id, &[&run_inbox, "active"])
         else {
             return Ok(ModuleOutput::Silent);
         };
