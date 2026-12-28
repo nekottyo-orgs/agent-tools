@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.1.7](https://github.com/nekottyo-orgs/agent-tools/compare/hook-dispatcher/v0.1.6...hook-dispatcher/v0.1.7) - 2026-12-28
+
+### Changes
+- fix(hook-dispatcher): 窓口確認の時間切れを記録する by @nekottyo in https://github.com/nekottyo-orgs/agent-tools/pull/189
+
 ## [v0.1.6](https://github.com/nekottyo-orgs/agent-tools/compare/hook-dispatcher/v0.1.5...hook-dispatcher/v0.1.6) - 2026-12-27
 
 ### Changes
