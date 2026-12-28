@@ -23,7 +23,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// 窓口かどうかを run-inbox.sh に聞く。起動失敗と時間切れは None で、呼び出し元は通す。
-/// 時間切れは差し戻しの取りこぼしになるので、回数を数えられるよう記録する。
+/// 時間切れは差し戻しを取りこぼしうるので記録する (件数には差し戻し対象でない turn と窓口でない pane も含む)。
 fn ask_run_inbox(hook: &str, session_id: &str, args: &[&str]) -> Option<CmdOutput> {
     let out = run_cmd_timeout("bash", args, None, Duration::from_secs(3)).ok()?;
     if out.timed_out {

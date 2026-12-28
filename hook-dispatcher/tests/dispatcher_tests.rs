@@ -1415,6 +1415,7 @@ fn run_inbox_timeout_is_recorded_by_every_gate_that_asks() {
         assert!(!String::from_utf8_lossy(&out.stdout).contains("block"), "{gate}");
         let log = std::fs::read_to_string(log).unwrap_or_default();
         assert!(log.contains(&format!(r#""hook":"{gate}","event":"Stop","decision":"skip","reason":"run_inbox_timeout""#)), "{gate}: {log}");
+        assert_eq!(log.lines().count(), 1, "{gate}: {log}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
