@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "hook-dispatcher"
-version = "0.1.6"
+version = "0.1.7"
 
 [[package]]
 name = "inbox-core"
